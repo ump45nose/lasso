@@ -7,6 +7,7 @@ import { syntaxTree } from '@codemirror/language';
 import { Decoration, EditorView, keymap, placeholder, ViewPlugin, WidgetType, type DecorationSet, type ViewUpdate } from '@codemirror/view';
 import { GFM } from '@lezer/markdown';
 import { CodeXml, Copy, Image as ImageIcon, Pin, Trash2, ZoomIn } from '../icons';
+import './note-editor.css';
 
 const externalChange = Annotation.define<boolean>();
 const IMAGE_MD_RE = /!\[([^\]\n]*)\]\((?:<([^>\n]+)>|([^\s)\n]+))(?:\s+"[^"\n]*")?\)/g;
@@ -451,20 +452,28 @@ const liveMarkdown = ViewPlugin.fromClass(class {
           if (state.doc.sliceString(end, end + 1) === ' ') end++;
           hide(node.from, end);
         } else if (name === 'ListMark' && node.node.parent?.parent?.name === 'BulletList') {
-          decorations.push(Decoration.replace({ widget: new ListBullet() }).range(node.from, node.to));
-        } else if (['HeaderMark', 'EmphasisMark', 'StrikethroughMark', 'CodeMark', 'QuoteMark'].includes(name) && !(name === 'CodeMark' && node.node.parent?.name === 'FencedCode')) {
-          let end = node.to;
-          if (name === 'HeaderMark' || name === 'QuoteMark') {
-            if (state.doc.sliceString(end, end + 1) === ' ') end++;
+          const nextChar = state.doc.sliceString(node.to, node.to + 1);
+          if (nextChar === ' ' || nextChar === '\t') {
+            decorations.push(Decoration.replace({ widget: new ListBullet() }).range(node.from, node.to + 1));
           }
-          hide(node.from, end);
+        } else if (['HeaderMark', 'EmphasisMark', 'StrikethroughMark', 'CodeMark', 'QuoteMark'].includes(name) && !(name === 'CodeMark' && node.node.parent?.name === 'FencedCode')) {
+          if (name === 'HeaderMark' || name === 'QuoteMark') {
+            if (state.doc.sliceString(node.to, node.to + 1) === ' ') {
+              hide(node.from, node.to + 1);
+            }
+          } else {
+            hide(node.from, node.to);
+          }
         } else if (name === 'Link') {
           const text = state.doc.sliceString(node.from, node.to);
           const close = text.lastIndexOf('](');
           if (text.startsWith('[') && close >= 0) { hide(node.from, node.from + 1); hide(node.from + close, node.to); }
         } else if (name === 'TaskMarker') {
-          const checked = /[xX]/.test(state.doc.sliceString(node.from, node.to));
-          decorations.push(Decoration.replace({ widget: new TaskCheckbox(checked, node.from) }).range(node.from, node.to));
+          const nextChar = state.doc.sliceString(node.to, node.to + 1);
+          if (nextChar === ' ' || nextChar === '\t') {
+            const checked = /[xX]/.test(state.doc.sliceString(node.from, node.to));
+            decorations.push(Decoration.replace({ widget: new TaskCheckbox(checked, node.from) }).range(node.from, node.to + 1));
+          }
         }
       }});
     }
@@ -472,25 +481,18 @@ const liveMarkdown = ViewPlugin.fromClass(class {
   }
 }, { decorations: plugin => plugin.decorations });
 
-// Recognize a freshly typed marker even when the browser batches keystrokes.
-const smartListInput = EditorState.transactionFilter.of(transaction => {
-  if (!transaction.docChanged || transaction.annotation(externalChange) || transaction.isUserEvent('undo') || transaction.isUserEvent('redo')) return transaction;
-  const selection = transaction.newSelection;
-  if (selection.ranges.length !== 1 || !selection.main.empty) return transaction;
-  const pos = selection.main.head;
-  const line = transaction.newDoc.lineAt(pos);
-  const oldPos = transaction.startState.selection.main.head;
-  const oldLine = transaction.startState.doc.lineAt(oldPos);
-  const oldMarker = /^(\s*(?:-|\d+[.)])(?: \[[ xX]\])?) $/.exec(oldLine.text);
-  const compact = oldMarker && line.text.startsWith(oldMarker[1]) && /^\S/.test(line.text.slice(oldMarker[1].length));
-  const marker = pos === line.to && /^\s*(?:-|\d+[.)])$/.test(line.text);
-  if (!marker && !compact) return transaction;
-  for (let node = syntaxTree(transaction.startState).resolveInner(oldPos, -1); node; node = node.parent!) {
-    if (node.name === 'FencedCode' || node.name === 'CodeBlock') return transaction;
+const continueMarkdownMarkup = insertNewlineContinueMarkupCommand({ nonTightLists: false });
+
+function handleMarkdownEnter(view: EditorView): boolean {
+  const { state } = view;
+  const sel = state.selection.main;
+  if (sel.empty) {
+    const line = state.doc.lineAt(sel.head);
+    // Standard Markdown: only continue/exit list or quote markup when a space follows the marker.
+    if (/^\s*(?:[-+*]|\d+[.)]|>)$/.test(line.text)) return false;
   }
-  const insertAt = compact ? line.from + oldMarker[1].length : pos;
-  return [transaction, { changes: { from: insertAt, insert: ' ' }, selection: EditorSelection.cursor(pos + 1), sequential: true }];
-});
+  return continueMarkdownMarkup(view);
+}
 
 function extractClipboardImages(data: DataTransfer | null): File[] {
   if (!data) return [];
@@ -548,9 +550,9 @@ export function NoteEditor({
               return true;
             }
           },
-          { key: 'Shift-Enter', run: insertNewlineContinueMarkupCommand({ nonTightLists: false }) }
+          { key: 'Shift-Enter', run: handleMarkdownEnter }
         ]
-      : [{ key: 'Enter', run: insertNewlineContinueMarkupCommand({ nonTightLists: false }) }];
+      : [{ key: 'Enter', run: handleMarkdownEnter }];
     const imageExtensions = enableImagePreview
       ? [
           imageActionFacet.of((action, image) => callbacks.current.onImageAction?.(action, image)),
@@ -562,7 +564,7 @@ export function NoteEditor({
       state: EditorState.create({ doc: value, extensions: [
         history(), markdown({ extensions: [GFM], addKeymap: false }), keymap.of([...submitKey, { key: 'Backspace', run: deleteMarkupBackward }, ...defaultKeymap, ...historyKeymap]),
         EditorView.lineWrapping, EditorView.contentAttributes.of({ 'aria-label': ariaLabel, spellcheck: 'false' }),
-        placeholder(placeholderText), smartListInput, liveMarkdown, ...imageExtensions,
+        placeholder(placeholderText), liveMarkdown, ...imageExtensions,
         EditorView.updateListener.of(update => { if (update.docChanged && !update.transactions.some(transaction => transaction.annotation(externalChange))) callbacks.current.onChange(update.state.doc.toString()); }),
         EditorView.domEventHandlers({
           blur: () => { callbacks.current.onBlur?.(); },

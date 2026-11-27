@@ -15,6 +15,7 @@ import type {
   NookReminderPrefs,
   NookReviewBadge,
   NotchFullscreenMode,
+  NotchRightClickDismiss,
   PomodoroSettings,
   SelectionContext,
   Settings,
@@ -560,6 +561,7 @@ export class NotchIsland {
   private mode: IslandMode = 'idle';
   private islandEnabled = true;
   private fullscreenMode: NotchFullscreenMode = 'hide';
+  private rightClickDismiss: NotchRightClickDismiss = 'single';
   private primaryFullscreen = false;
   private fullscreenHidden = false;
   private pomodoro: IslandState['pomodoro'] = null;
@@ -613,6 +615,7 @@ export class NotchIsland {
     this.refreshNookData();
 
     this.fullscreenMode = callbacks.settings().notchFullscreenMode ?? 'hide';
+    this.rightClickDismiss = callbacks.settings().notchRightClickDismiss ?? 'single';
     this.window = createIslandWindow(WIN_W, WIN_H, { focusable: false, fullscreenable: false, enableLargerThanScreen: true });
     this.setMousePassthrough(true);
     this.window.setAlwaysOnTop(true, 'screen-saver', 2);
@@ -1008,6 +1011,7 @@ export class NotchIsland {
             anchorX: geo.anchorX ? Math.round(geo.anchorX) : undefined
           }
         : { hasNotch: false, width: 156, height: 28, menuBarHeight: 28, leftSafeWidth: 132, rightSafeWidth: 56 },
+      notchRightClickDismiss: this.rightClickDismiss,
       nookPrefs: { ...this.nookPrefs },
       copyTranslateEnabled: this.copyTranslateEnabled,
       menu: this.callbacks.getMenuState?.(),
@@ -1092,6 +1096,7 @@ export class NotchIsland {
 
     this.nookPrefs = { ...settings.nookPrefs };
     this.pomodoroPrefs = { ...settings.pomodoro };
+    this.rightClickDismiss = settings.notchRightClickDismiss ?? 'single';
     const nextEnabled = settings.notchIslandEnabled !== false;
     const nextFullscreenMode: NotchFullscreenMode = settings.notchFullscreenMode ?? 'hide';
     const fullscreenModeChanged = this.fullscreenMode !== nextFullscreenMode;

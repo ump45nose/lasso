@@ -82,7 +82,15 @@ function compactWingAlertMeta(alerts: IslandAlertItem[]): string {
 
 function IslandAlertCard({ item }: { item: IslandAlertItem }) {
   return (
-    <div className="isl-blk alert isl-alert-card">
+    <div
+      className="isl-blk alert isl-alert-card"
+      title="右键直接已读"
+      onContextMenu={event => {
+        event.preventDefault();
+        event.stopPropagation();
+        void window.island.dismissAlert(item.id);
+      }}
+    >
       <div className="isl-alert-head">
         <span className="isl-dot-clay" aria-hidden="true" />
         <span className="isl-alert-title trunc">{item.title}</span>
@@ -452,6 +460,14 @@ export function NotchIsland() {
     window.island.setMode(modeRef.current === 'board' ? resolveCollapsedMode() : 'board');
   }
 
+  function handleAlertCapsuleContextMenu(event: React.MouseEvent) {
+    if (wingKind !== 'nook-alert' || alerts.length === 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const dismissMode = state?.notchRightClickDismiss ?? 'single';
+    void window.island.dismissAlert(dismissMode === 'all' ? '*' : alerts[0].id);
+  }
+
   function openWingHover() {
     if (alerts.length > 0 && (mode === 'idle' || mode === 'focus')) window.island.setMode('nook-alert');
     else if (mode === 'focus' && pomodoro?.active) window.island.setMode('focus-hover');
@@ -665,6 +681,7 @@ export function NotchIsland() {
               onPointerMove={moveAnchor}
               onPointerLeave={leaveAnchor}
               onClick={toggleBoard}
+              onContextMenu={handleAlertCapsuleContextMenu}
             />
           )}
         </AnimatePresence>
@@ -774,7 +791,13 @@ export function NotchIsland() {
                         type="button"
                         className="isl-wing-hit"
                         aria-label="Nook 紧迫提醒"
+                        title={
+                          (state.notchRightClickDismiss ?? 'single') === 'all'
+                            ? '右键全部已读'
+                            : '右键已读当前条'
+                        }
                         onClick={toggleBoard}
+                        onContextMenu={handleAlertCapsuleContextMenu}
                       >
                         <span className="isl-wing isl-wing-left">
                           <span className="isl-dot-clay" />

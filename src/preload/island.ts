@@ -44,6 +44,7 @@ const api: IslandAPI = {
   selectNote: id => ipcRenderer.invoke('notes:select', id),
   saveNote: (id, content) => ipcRenderer.invoke('notes:save', id, content),
   createNote: title => ipcRenderer.invoke('notes:create', title),
+  renameNote: (name, nextTitle) => ipcRenderer.invoke('notes:rename', name, nextTitle),
   deleteNote: name => ipcRenderer.invoke('notes:delete', name),
   setNotesPinned: pinned => ipcRenderer.invoke('notes:set-pinned', pinned),
   pinNoteToDesktop: id => ipcRenderer.invoke('notes:pin', id),

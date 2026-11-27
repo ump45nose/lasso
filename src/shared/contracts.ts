@@ -98,10 +98,12 @@ export interface PomodoroSettings {
 }
 
 export type NotchFullscreenMode = 'hide' | 'show' | 'clock';
+export type NotchRightClickDismiss = 'single' | 'all';
 
 export interface SuiteSettings {
   notchIslandEnabled: boolean;
   notchFullscreenMode: NotchFullscreenMode;
+  notchRightClickDismiss: NotchRightClickDismiss;
   windowDragSnap: boolean;
   snapDwellMs: number;
   finderTriggers: { middleClick: boolean; rightHold: boolean };
@@ -129,6 +131,7 @@ export interface Settings {
   translation: TranslationSettings;
   notchIslandEnabled: boolean;
   notchFullscreenMode: NotchFullscreenMode;
+  notchRightClickDismiss: NotchRightClickDismiss;
   windowDragSnap: boolean;
   snapDwellMs: number;
   finderTriggers: { middleClick: boolean; rightHold: boolean };
@@ -438,6 +441,7 @@ export interface IslandState {
   mode: IslandMode;
   fullscreenClock?: boolean;
   notch?: { hasNotch: boolean; width: number; height: number; menuBarHeight: number; leftSafeWidth?: number; rightSafeWidth?: number; anchorX?: number };
+  notchRightClickDismiss?: NotchRightClickDismiss;
   nookPrefs: NookReminderPrefs;
   copyTranslateEnabled: boolean;
   menu?: IslandMenuState;
@@ -658,6 +662,7 @@ export interface IslandAPI {
   selectNote(id: string): Promise<EdgeNotesState | undefined>;
   saveNote(id: string, content: string): Promise<void>;
   createNote(title?: string): Promise<void>;
+  renameNote(name: string, nextTitle: string): Promise<{ state?: EdgeNotesState; error: string | null }>;
   deleteNote(name: string): Promise<EdgeNotesState>;
   setNotesPinned(pinned: boolean): Promise<EdgeNotesState>;
   pinNoteToDesktop(id: string): Promise<void>;

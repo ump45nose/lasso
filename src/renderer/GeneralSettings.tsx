@@ -10,6 +10,7 @@ import {
   type FinderTerminalApp,
   type GeneralSettings as GeneralPreferences,
   type NotchFullscreenMode,
+  type NotchRightClickDismiss,
   type ShellState,
   type SuiteSettings
 } from '../shared/contracts';
@@ -1062,6 +1063,21 @@ export function DesktopSuitePane({ state, notify }: { state: ShellState; notify:
                       ['hide', '不显示'],
                       ['show', '显示'],
                       ['clock', '黑底时间']
+                    ]}
+                  />
+                </div>
+                <div className="l-set-row">
+                  <div className="l-set-row-main">
+                    <div className="l-set-row-name">右键刘海通知</div>
+                    <div className="l-set-row-sub">右键收起态提醒胶囊时已读当前条或全部通知；单张通知卡片右键始终已读该条</div>
+                  </div>
+                  <Segmented
+                    label="右键刘海通知行为"
+                    value={settings.notchRightClickDismiss ?? 'single'}
+                    onChange={(notchRightClickDismiss: NotchRightClickDismiss) => void saveSuite({ notchRightClickDismiss })}
+                    options={[
+                      ['single', '仅当前条'],
+                      ['all', '全部已读']
                     ]}
                   />
                 </div>

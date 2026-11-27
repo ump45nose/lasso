@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { Check, ChevronDown, Copy, ExternalLink, FileText, Image as ImageIcon, Lock, LockOpen, Pin, Plus, Search, Trash2, X } from '../icons';
+import { Check, ChevronDown, Copy, ExternalLink, FileText, Image as ImageIcon, Lock, LockOpen, Pencil, Pin, Plus, Search, Trash2, X } from '../icons';
 import type { EdgeNotesState, IslandAPI, NotesResizeEdge } from '../../shared/contracts';
 import { useAppearance } from '../fonts';
 import { dropdown, ease, fade, pop, spring, useSurfaceReveal } from '../motion';
@@ -31,6 +31,8 @@ export function EdgeNotes() {
   const [pickerOpen, setPickerOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const [renaming, setRenaming] = useState<{ file: string; scope: 'header' | 'menu' } | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
   const [lightbox, setLightbox] = useState<NoteImageRef | null>(null);
   const [lightboxCopied, setLightboxCopied] = useState(false);
   const [imageNotice, setImageNotice] = useState<string | null>(null);
@@ -47,6 +49,7 @@ export function EdgeNotes() {
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dragDepthRef = useRef(0);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
   const editorRef = useRef<EditorView | null>(null);
   const winRef = useRef<HTMLElement | null>(null);
   const resizingRef = useRef(false);
@@ -152,6 +155,9 @@ export function EdgeNotes() {
       } else if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'n') {
         event.preventDefault();
         await openNewPicker();
+      } else if (event.key === 'Escape' && renaming) {
+        event.preventDefault();
+        setRenaming(null);
       } else if (event.key === 'Escape' && pickerOpen) {
         event.preventDefault();
         setPickerOpen(false);
@@ -163,7 +169,7 @@ export function EdgeNotes() {
       stopNew();
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [pickerOpen, lightbox, flushSave]);
+  }, [pickerOpen, lightbox, renaming, flushSave]);
 
   const handlePasteImage = useCallback(
     async (file: { bytes: Uint8Array; name?: string; mimeType?: string } | null) => {
@@ -295,6 +301,7 @@ export function EdgeNotes() {
     event.stopPropagation();
     if (confirmDelete !== fileName) {
       setConfirmDelete(fileName);
+      setRenaming(null);
       return;
     }
     const request = ++fileRequestRef.current;
@@ -303,6 +310,50 @@ export function EdgeNotes() {
     setConfirmDelete(null);
     const next = await window.island.deleteNote(fileName);
     if (next && request === fileRequestRef.current) applyNote(next);
+  }
+
+  function startRename(fileName: string, scope: 'header' | 'menu', event?: React.MouseEvent) {
+    event?.stopPropagation();
+    if (fileName === SCRATCHPAD) return;
+    setConfirmDelete(null);
+    if (scope === 'header') setPickerOpen(false);
+    setRenaming({ file: fileName, scope });
+    setRenameDraft(fileName.replace(/\.md$/i, ''));
+    setTimeout(() => {
+      renameInputRef.current?.focus();
+      renameInputRef.current?.select();
+    }, 20);
+  }
+
+  function cancelRename(event?: React.MouseEvent) {
+    event?.stopPropagation();
+    setRenaming(null);
+  }
+
+  async function commitRename(event?: React.MouseEvent | React.FormEvent) {
+    event?.preventDefault();
+    event?.stopPropagation();
+    if (!renaming) return;
+    const target = renaming.file;
+    const nextTitle = renameDraft.trim();
+    if (!nextTitle) {
+      showNotice('请输入新的笔记名称');
+      renameInputRef.current?.focus();
+      return;
+    }
+    const request = ++fileRequestRef.current;
+    await flushSave();
+    if (request !== fileRequestRef.current) return;
+    const res = await window.island.renameNote(target, nextTitle);
+    if (request !== fileRequestRef.current) return;
+    if (res.error) {
+      showNotice(res.error);
+      renameInputRef.current?.focus();
+      renameInputRef.current?.select();
+      return;
+    }
+    setRenaming(null);
+    if (res.state) applyNote(res.state);
   }
 
   function onResizePointerDown(edge: NotesResizeEdge, event: React.PointerEvent<HTMLDivElement>) {
@@ -351,21 +402,47 @@ export function EdgeNotes() {
       >
         <header className="en-wbar">
           <div className="en-picker-wrap" onClick={e => e.stopPropagation()}>
-            <button
-              type="button"
-              className={'en-switch sk-wiggle' + (pickerOpen ? ' open' : '')}
-              aria-label="切换或搜索笔记"
-              aria-expanded={pickerOpen}
-              onClick={() => {
-                setPickerOpen(o => !o);
-                setConfirmDelete(null);
-                setTimeout(() => searchInputRef.current?.focus(), 20);
-              }}
-            >
-              <FileText size={15} />
-              <span className="trunc">{activeFile}</span>
-              <ChevronDown size={13} className="en-caret" />
-            </button>
+            {renaming?.scope === 'header' && renaming.file === activeFile ? (
+              <form className="en-head-rename" onSubmit={e => void commitRename(e)}>
+                <input
+                  ref={renameInputRef}
+                  type="text"
+                  aria-label="重命名当前笔记"
+                  value={renameDraft}
+                  onChange={e => setRenameDraft(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === 'Escape') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setRenaming(null);
+                    }
+                  }}
+                />
+                <button type="submit" className="en-mi-act" aria-label="确认重命名" title="确认重命名 (Enter)">
+                  <Check size={13} />
+                </button>
+                <button type="button" className="en-mi-act" aria-label="取消重命名" title="取消 (Esc)" onClick={cancelRename}>
+                  <X size={13} />
+                </button>
+              </form>
+            ) : (
+              <button
+                type="button"
+                className={'en-switch sk-wiggle' + (pickerOpen ? ' open' : '')}
+                aria-label="切换或搜索笔记"
+                aria-expanded={pickerOpen}
+                onClick={() => {
+                  setPickerOpen(o => !o);
+                  setConfirmDelete(null);
+                  setRenaming(null);
+                  setTimeout(() => searchInputRef.current?.focus(), 20);
+                }}
+              >
+                <FileText size={15} />
+                <span className="trunc">{activeFile}</span>
+                <ChevronDown size={13} className="en-caret" />
+              </button>
+            )}
 
             <AnimatePresence>
               {pickerOpen && (
@@ -426,12 +503,45 @@ export function EdgeNotes() {
                     {otherNotes.map(note => {
                       const selected = activeFile === note.fileName;
                       const armed = confirmDelete === note.fileName;
+                      const isRenaming = renaming?.scope === 'menu' && renaming.file === note.fileName;
+                      if (isRenaming) {
+                        return (
+                          <form
+                            key={note.fileName}
+                            className="en-mi-edit"
+                            onClick={e => e.stopPropagation()}
+                            onSubmit={e => void commitRename(e)}
+                          >
+                            <FileText size={14} className="en-mi-ic" />
+                            <input
+                              ref={renameInputRef}
+                              type="text"
+                              aria-label={`重命名 ${note.fileName}`}
+                              value={renameDraft}
+                              onChange={e => setRenameDraft(e.target.value)}
+                              onKeyDown={e => {
+                                if (e.key === 'Escape') {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  setRenaming(null);
+                                }
+                              }}
+                            />
+                            <button type="submit" className="en-mi-act" aria-label="确认重命名" title="确认重命名 (Enter)">
+                              <Check size={13} />
+                            </button>
+                            <button type="button" className="en-mi-act" aria-label="取消重命名" title="取消 (Esc)" onClick={cancelRename}>
+                              <X size={13} />
+                            </button>
+                          </form>
+                        );
+                      }
                       return (
                         <div
                           key={note.fileName}
                           role="menuitem"
                           tabIndex={0}
-                          className={'en-mi' + (selected ? ' active' : '')}
+                          className={'en-mi' + (selected ? ' active' : '') + (armed ? ' armed' : '')}
                           onClick={() => void pickNote(note.fileName)}
                           onKeyDown={e => {
                             if (e.key === 'Enter' || e.key === ' ') {
@@ -443,15 +553,28 @@ export function EdgeNotes() {
                           <FileText size={14} className="en-mi-ic" />
                           <span className="trunc grow">{note.fileName}</span>
                           {!armed && note.updatedAt && <span className="en-mi-date mono">{formatShortDate(note.updatedAt)}</span>}
-                          <button
-                            type="button"
-                            className={'en-mi-del' + (armed ? ' armed' : '')}
-                            aria-label={armed ? `确认删除 ${note.fileName}` : `删除 ${note.fileName}`}
-                            onClick={e => void onDelete(e, note.fileName)}
-                          >
-                            <Trash2 size={13} />
-                            {armed && <span>确认删除？</span>}
-                          </button>
+                          <span className="en-mi-acts" onClick={e => e.stopPropagation()}>
+                            {!armed && (
+                              <button
+                                type="button"
+                                className="en-mi-act"
+                                aria-label={`重命名 ${note.fileName}`}
+                                title="重命名"
+                                onClick={e => startRename(note.fileName, 'menu', e)}
+                              >
+                                <Pencil size={12} />
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className={'en-mi-del' + (armed ? ' armed' : '')}
+                              aria-label={armed ? `确认删除 ${note.fileName}` : `删除 ${note.fileName}`}
+                              onClick={e => void onDelete(e, note.fileName)}
+                            >
+                              <Trash2 size={13} />
+                              {armed && <span>确认删除？</span>}
+                            </button>
+                          </span>
                         </div>
                       );
                     })}
@@ -467,6 +590,18 @@ export function EdgeNotes() {
               )}
             </AnimatePresence>
           </div>
+
+          {activeFile !== SCRATCHPAD && renaming?.scope !== 'header' && (
+            <button
+              type="button"
+              className="en-ib"
+              aria-label="重命名当前笔记"
+              title="重命名当前笔记"
+              onClick={e => startRename(activeFile, 'header', e)}
+            >
+              <Pencil size={13} />
+            </button>
+          )}
 
           <span className="grow" />
 

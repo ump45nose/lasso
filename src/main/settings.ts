@@ -105,7 +105,7 @@ export function normalizeActionBarConfig(value: unknown, hideLegacyTranslate = f
 
 export function normalizeSuiteSettings(value: Partial<Settings>, defaults: Settings): Pick<
   Settings,
-  'notchIslandEnabled' | 'notchFullscreenMode' | 'windowDragSnap' | 'snapDwellMs' | 'finderTriggers' | 'finderTerminal' | 'finderEditor' | 'clipboardMaxItems' | 'nookPrefs' | 'pomodoro'
+  'notchIslandEnabled' | 'notchFullscreenMode' | 'notchRightClickDismiss' | 'windowDragSnap' | 'snapDwellMs' | 'finderTriggers' | 'finderTerminal' | 'finderEditor' | 'clipboardMaxItems' | 'nookPrefs' | 'pomodoro'
 > {
   const rawNook: Partial<NookReminderPrefs> = value.nookPrefs && typeof value.nookPrefs === 'object' ? value.nookPrefs : {};
   const nookPrefs: NookReminderPrefs = {
@@ -121,6 +121,9 @@ export function normalizeSuiteSettings(value: Partial<Settings>, defaults: Setti
     notchFullscreenMode: ['hide', 'show', 'clock'].includes(value.notchFullscreenMode as string)
       ? value.notchFullscreenMode!
       : defaults.notchFullscreenMode,
+    notchRightClickDismiss: value.notchRightClickDismiss === 'all' || value.notchRightClickDismiss === 'single'
+      ? value.notchRightClickDismiss
+      : defaults.notchRightClickDismiss,
     windowDragSnap: typeof value.windowDragSnap === 'boolean' ? value.windowDragSnap : defaults.windowDragSnap,
     snapDwellMs: typeof value.snapDwellMs === 'number' && Number.isFinite(value.snapDwellMs)
       ? Math.max(80, Math.min(1200, Math.round(value.snapDwellMs)))
@@ -156,6 +159,7 @@ export function defaultSettings(): Settings {
     translation: translationDefaults(),
     notchIslandEnabled: true,
     notchFullscreenMode: 'hide',
+    notchRightClickDismiss: 'single',
     windowDragSnap: true,
     snapDwellMs: 250,
     finderTriggers: { middleClick: true, rightHold: true },

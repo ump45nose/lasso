@@ -2,7 +2,7 @@ import { app, clipboard, ClipboardItem, ipcMain, nativeImage, protocol, screen, 
 import type { BrowserWindow, Display, IpcMainEvent, IpcMainInvokeEvent, NativeImage, Point, Rectangle } from 'electron';
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, extname, join } from 'node:path';
@@ -319,6 +319,40 @@ export class EdgeNotes {
       this.state.activeFile = file;
       this.reload();
       this.publish();
+    });
+    ipcMain.handle('notes:rename', (event, name: string, nextTitle: string) => {
+      check(event);
+      this.reload();
+      const file = this.noteFile(name);
+      if (!file) return { error: '便签不存在' };
+      if (file === SCRATCHPAD) return { error: 'Scratchpad.md 不能重命名' };
+      if (typeof nextTitle !== 'string') return { error: '请输入新的笔记名称' };
+      const cleaned = nextTitle
+        .trim()
+        .replace(/\.md$/i, '')
+        .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '-')
+        .replace(/^\.+/, '')
+        .trim();
+      if (!cleaned) return { error: '请输入有效的笔记名称' };
+      const nextFile = `${cleaned}.md`;
+      if (basename(nextFile) !== nextFile) return { error: '笔记名称包含非法路径字符' };
+      if (nextFile.toLowerCase() === SCRATCHPAD.toLowerCase()) return { error: '不能重命名为 Scratchpad.md' };
+      if (nextFile === file) return { state: this.snapshot(), error: null };
+      const conflict = this.state.files.some(existing => existing !== file && existing.toLowerCase() === nextFile.toLowerCase());
+      const sourcePath = join(this.state.notesDir, file);
+      const targetPath = join(this.state.notesDir, nextFile);
+      if (conflict || (nextFile.toLowerCase() !== file.toLowerCase() && existsSync(targetPath))) {
+        return { error: `已存在同名笔记「${nextFile}」` };
+      }
+      try {
+        renameSync(sourcePath, targetPath);
+      } catch (error) {
+        return { error: error instanceof Error ? error.message : '重命名失败' };
+      }
+      if (this.state.activeFile === file) this.state.activeFile = nextFile;
+      this.reload();
+      this.publish();
+      return { state: this.snapshot(), error: null };
     });
     ipcMain.handle('notes:delete', (event, name: string) => {
       check(event);

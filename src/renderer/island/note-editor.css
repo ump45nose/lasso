@@ -1,0 +1,60 @@
+/* CodeMirror 6 core layout rules kept in bundled CSS so strict CSP `style-src 'self'` never drops style-mod rules. */
+.cm-editor {
+  position: relative;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+}
+.cm-scroller {
+  display: flex;
+  align-items: flex-start;
+  height: 100%;
+  overflow-x: auto;
+  position: relative;
+  z-index: 0;
+  overflow-anchor: none;
+}
+.cm-content {
+  margin: 0;
+  flex-grow: 2;
+  flex-shrink: 0;
+  display: block;
+  white-space: pre;
+  word-wrap: normal;
+  box-sizing: border-box;
+  min-height: 100%;
+  outline: none;
+}
+.cm-content[contenteditable="true"] {
+  -webkit-user-modify: read-write-plaintext-only;
+}
+.cm-lineWrapping {
+  white-space: break-spaces;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  flex-shrink: 1;
+}
+.cm-line {
+  display: block;
+}
+.cm-layer {
+  user-select: none;
+  position: absolute;
+  left: 0;
+  top: 0;
+  contain: size style;
+}
+.cm-layer > * {
+  position: absolute;
+}
+.cm-cursorLayer {
+  pointer-events: none;
+}
+.cm-announced {
+  position: fixed;
+  top: -10000px;
+}
+.cm-placeholder {
+  display: inline-block;
+  pointer-events: none;
+}
