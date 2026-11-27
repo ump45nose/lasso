@@ -1,7 +1,7 @@
 import { validateRegionPreset, type RegionPreset } from './capture-regions';
 import type { CaptureMode } from './capture';
 import { recordingDefaults, migrateRecordingSettings, validateRecordingSettings, type RecordingSettings } from './recording';
-import { captureHistoryDefaults, pinWorkspaceDefaults, validateCaptureHistoryPolicy, validatePinWorkspaceSettings, type CaptureHistoryPolicy, type PinWorkspaceSettings } from './history-sync';
+import { captureHistoryDefaults, isValidPinBorderColor, isValidPinBorderWidth, pinWorkspaceDefaults, validateCaptureHistoryPolicy, validatePinWorkspaceSettings, type CaptureHistoryPolicy, type PinWorkspaceSettings } from './history-sync';
 export type ScreenshotKind = CaptureMode | 'scroll';
 export const screenshotKinds: ScreenshotKind[] = ['rect', 'area', 'window', 'front', 'screen', 'scroll'];
 export type ScreenshotOutputFormat = 'png' | 'jpeg' | 'webp' | 'bmp' | 'pdf';
@@ -88,7 +88,12 @@ export function migrateScreenshotSettings(value: Partial<ScreenshotSettings> | u
     ...defaults, ...value,
     recording: migrateRecordingSettings(value?.recording),
     history: { ...defaults.history, ...value?.history },
-    pinWorkspace: { ...defaults.pinWorkspace, ...value?.pinWorkspace },
+    pinWorkspace: {
+      ...defaults.pinWorkspace,
+      ...value?.pinWorkspace,
+      borderWidth: isValidPinBorderWidth(value?.pinWorkspace?.borderWidth) ? value.pinWorkspace.borderWidth : defaults.pinWorkspace.borderWidth,
+      borderColor: isValidPinBorderColor(value?.pinWorkspace?.borderColor) ? value.pinWorkspace.borderColor : defaults.pinWorkspace.borderColor
+    },
     quickSaveDirectory: value?.quickSaveDirectory ?? value?.directory ?? directory,
     annotationMemory: {
       ...defaults.annotationMemory, ...value?.annotationMemory,

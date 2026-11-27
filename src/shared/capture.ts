@@ -2,7 +2,7 @@ import type { DesktopAPI, Preset, Settings } from './contracts';
 import type { ScreenshotSettings } from './screenshot-settings';
 import type { CaptureDisplayBinding } from './capture-efficiency';
 import type { RegionPreset } from './capture-regions';
-import type { PinContentPayload, PinGroup, PinKind, PinWheelAction, PinWorkspaceState } from './history-sync';
+import type { PinBorderStyle, PinContentPayload, PinGroup, PinKind, PinWheelAction, PinWorkspaceState } from './history-sync';
 import type { AnnotationStyleMemory, ScreenshotExportContentMode, ScreenshotKind, ScreenshotOutputFormat } from './screenshot-settings';
 import type { IntelligenceKind, IntelligenceResult } from './intelligence';
 export interface CaptureRect { x: number; y: number; width: number; height: number }
@@ -45,7 +45,7 @@ export type ScrollCaptureAction = ScrollSimpleAction | { type: ScrollSimpleActio
 export interface EditableRegion { display:CaptureDisplayBinding; sourceSize:{width:number;height:number}; initialCrop:CaptureRect; currentCrop:CaptureRect; ratio:number|null }
 export type EditorPresetSummary = Pick<Preset, 'id' | 'name' | 'target' | 'kind'>;
 export interface ScreenshotState { presets?: EditorPresetSummary[]; regionPresets?: RegionPreset[]; screenshotSettings?: ScreenshotSettings; toolbarTools?: string[]; mouseActions?: Settings['mouseActions']; checkpoint?: EditorCheckpoint; editableRegion?:EditableRegion; copyIntent?:number; captureKind?: ScreenshotKind; presentation?: 'inline' | 'window'; pixelScale?: { x: number; y: number }; saveFormat?: ScreenshotOutputFormat; annotationMemory?: AnnotationStyleMemory; editorShortcuts?: Record<string, string>; outputStatus?: string; outputError?: string; id: string; editId: string; imageCrop?: CaptureRect; imageFrame?: string; backdropFrame?: string; placement?: CaptureRect; mode?: 'rect' | 'area' | 'window' | 'scroll'; windows?: CaptureWindow[]; width: number; height: number; pixelWidth: number; pixelHeight: number; candidates: RegionCandidate[]; phase: 'selecting' | 'result' | 'scrolling' | 'review'; scroll?: ScrollCaptureState; selection: CaptureRect | null; origin?: 'screen' | 'clipboard' | 'pin'; pinId?: string; annotations?: AnnotationSnapshot }
-export interface PinState { id: string; revision: number; image: string; width: number; height: number; lines: OCRLine[]; status: string; topmost: boolean; opacity: number; passthrough: boolean; editing?: boolean; editId?: string; kind?: PinKind; title?: string; groupId?: string; locked?: boolean; thumbnail?: boolean; zoomPercent?: number; wheelAction?: PinWheelAction; groups?: PinGroup[]; payload?: PinContentPayload; presets?: EditorPresetSummary[] }
+export interface PinState { id: string; revision: number; image: string; width: number; height: number; lines: OCRLine[]; status: string; topmost: boolean; opacity: number; passthrough: boolean; editing?: boolean; editId?: string; kind?: PinKind; title?: string; groupId?: string; locked?: boolean; thumbnail?: boolean; zoomPercent?: number; wheelAction?: PinWheelAction; groups?: PinGroup[]; payload?: PinContentPayload; presets?: EditorPresetSummary[]; borderWidth?: number; borderColor?: string; borderCustom?: boolean }
 export interface PinSource { presets?: EditorPresetSummary[]; screenshotSettings?: ScreenshotSettings; toolbarTools?: string[]; mouseActions?: Settings['mouseActions']; editId: string; width: number; height: number; bgra: Uint8Array; annotations: AnnotationSnapshot; pixelScale?: { x: number; y: number }; saveFormat: ScreenshotOutputFormat; annotationMemory?: AnnotationStyleMemory; editorShortcuts?: Record<string, string> }
 export type PinAction = 'recognize' | 'edit' | 'image' | 'copy' | 'close' | 'hide' | 'topmost' | 'opacity' | 'zoom-in' | 'zoom-out' | 'passthrough' | 'lock' | 'thumbnail' | 'reset-zoom' | 'save' | 'quick-save' | 'copy-file' | 'copy-path';
 /** Pin opacity steps; the options row cycles through them. */
@@ -61,6 +61,7 @@ export interface PinAPI {
   setOpacity(opacity: number): Promise<{ error: string | null }>;
   setZoom(factor: number): Promise<{ error: string | null }>;
   setGroup(groupId: string): Promise<{ error: string | null }>;
+  setBorder(border: PinBorderStyle | null): Promise<{ error: string | null }>;
   updateText(text: string): Promise<{ error: string | null }>;
   startDrag(): void;
   drag(): void;

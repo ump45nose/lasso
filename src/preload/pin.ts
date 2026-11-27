@@ -9,6 +9,7 @@ const api: PinAPI = {
   setOpacity:opacity=>ipcRenderer.invoke('pin:set-opacity',opacity),
   setZoom:factor=>ipcRenderer.invoke('pin:set-zoom',factor),
   setGroup:groupId=>ipcRenderer.invoke('pin:set-group',groupId),
+  setBorder:border=>ipcRenderer.invoke('pin:set-border',border),
   updateText:text=>ipcRenderer.invoke('pin:update-text',text),
   text:(text,send,revision,presetId)=>ipcRenderer.invoke('pin:text',text,send,revision,presetId),
   fastText:(text,revision,rect)=>ipcRenderer.invoke('pin:fast-text',text,revision,rect),

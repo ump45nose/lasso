@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode, type PointerEvent } from 'react';
+import { createContext, useContext, useEffect, useRef, useState, type CSSProperties, type ReactNode, type PointerEvent } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { AnimatePresence, motion } from 'motion/react';
@@ -27,6 +27,7 @@ import {
   Pause,
   PenLine,
   Pin,
+  Pipette,
   Play,
   RotateCcw,
   Save,
@@ -38,7 +39,7 @@ import {
 } from '../icons';
 import type { PinAPI, PinAction, PinState, PinWorkspaceAPI } from '../../shared/capture';
 import { presetTargetLabels } from '../../shared/contracts';
-import type { PinGroup, PinWorkspaceState } from '../../shared/history-sync';
+import { PIN_BORDER_MAX_WIDTH, PIN_BORDER_PRESET_COLORS, type PinBorderStyle, type PinGroup, type PinWorkspaceState } from '../../shared/history-sync';
 import { formatMarkdownBreaks } from '../../shared/translation-markdown';
 import { collapse, fade, spring } from '../motion';
 import { Badge } from '../targets';
@@ -185,6 +186,8 @@ export function Pinned() {
   const [zoomDraft, setZoomDraft] = useState('100');
   const [playback, setPlayback] = useState<PinPlayback>({ source: null, frame: 0, paused: false });
   const zoomInput = useRef<HTMLInputElement>(null);
+  const colorInput = useRef<HTMLInputElement>(null);
+  const pickingColor = useRef(false);
   const root = useRef<HTMLElement>(null);
   const viewport = useRef<HTMLDivElement>(null);
   const layer = useRef<HTMLDivElement>(null);
@@ -232,6 +235,16 @@ export function Pinned() {
     current.current = next;
     setState(next);
     void run(field === 'opacity' ? window.pin.setOpacity(value) : window.pin.setZoom(value / 100));
+  }
+  function updateBorder(next: PinBorderStyle | null) {
+    const pin = current.current;
+    if (!pin) return;
+    if (next) {
+      const optimistic = { ...pin, borderWidth: next.width, borderColor: next.color, borderCustom: true };
+      current.current = optimistic;
+      setState(optimistic);
+    }
+    void run(window.pin.setBorder(next));
   }
 
   useEffect(() => {
@@ -281,6 +294,16 @@ export function Pinned() {
     clearSelection();
     setDraft(state?.payload?.text || '');
   }, [state?.id, state?.revision]);
+
+  useEffect(() => {
+    const input = colorInput.current;
+    if (!options || !input) return;
+    const done = () => {
+      pickingColor.current = false;
+    };
+    input.addEventListener('change', done);
+    return () => input.removeEventListener('change', done);
+  }, [options]);
 
   useEffect(() => {
     if (document.activeElement !== zoomInput.current) setZoomDraft(String(state?.zoomPercent ?? 100));
@@ -337,6 +360,7 @@ export function Pinned() {
           clearSelection();
           setPickText(false);
         }
+        pickingColor.current = false;
         setOptions(false);
         setAskOpen(false);
         return;
@@ -413,8 +437,8 @@ export function Pinned() {
   };
   const dragHandlers = {
     onPointerDown: startDrag,
-    onPointerMove: () => {
-      if (dragging) window.pin.drag();
+    onPointerMove: (event: PointerEvent<HTMLElement>) => {
+      if (dragging && event.currentTarget.hasPointerCapture(event.pointerId)) window.pin.drag();
     },
     onPointerUp: stopDrag,
     onPointerCancel: stopDrag,
@@ -424,18 +448,41 @@ export function Pinned() {
   const presets = state.presets ?? [];
   const isTextTarget = kind === 'text' || Boolean(text);
   const availablePresets = isTextTarget ? presets.filter(p => p.kind !== 'image') : presets;
+  const borderWidth = state.borderWidth ?? 0;
+  const borderColor = state.borderColor || PIN_BORDER_PRESET_COLORS[0];
+  const hasBorder = borderWidth > 0;
+  const borderPresetMatched = PIN_BORDER_PRESET_COLORS.some(color => color.toLowerCase() === borderColor.toLowerCase());
 
   return (
     <TipContext.Provider value={setTip}>
       <section
         ref={root}
-        className={'pin pin-' + kind + (focused ? ' focused' : '') + (state.locked ? ' locked' : '') + (state.thumbnail ? ' thumbnail' : '')}
+        className={'pin pin-' + kind + (focused ? ' focused' : '') + (hasBorder ? ' has-border' : '') + (state.locked ? ' locked' : '') + (state.thumbnail ? ' thumbnail' : '')}
+        style={hasBorder ? ({ '--pin-border-width': `${borderWidth}px`, '--pin-border-color': borderColor } as CSSProperties) : undefined}
         aria-label="悬浮贴图"
+        onPointerDown={e => {
+          if (e.target === e.currentTarget) startDrag(e);
+        }}
+        onPointerMove={e => {
+          if (dragging && e.currentTarget.hasPointerCapture(e.pointerId)) window.pin.drag();
+        }}
+        onPointerUp={e => {
+          if (e.currentTarget.hasPointerCapture(e.pointerId)) stopDrag();
+        }}
+        onPointerCancel={e => {
+          if (e.currentTarget.hasPointerCapture(e.pointerId)) stopDrag();
+        }}
+        onLostPointerCapture={e => {
+          if (e.target === e.currentTarget) stopDrag();
+        }}
         onContextMenu={e => {
           e.preventDefault();
           setHover(true);
           setAskOpen(false);
-          setOptions(o => !o);
+          setOptions(o => {
+            if (o) pickingColor.current = false;
+            return !o;
+          });
         }}
         onPointerEnter={() => {
           clearTimeout(leaveTimer.current);
@@ -444,7 +491,7 @@ export function Pinned() {
         onPointerLeave={() => {
           leaveTimer.current = setTimeout(() => {
             setHover(false);
-            if (!state.thumbnail) {
+            if (!state.thumbnail && !pickingColor.current) {
               setOptions(false);
               setAskOpen(false);
             }
@@ -472,6 +519,7 @@ export function Pinned() {
           void run(window.pinWorkspace.dropFiles(Array.from(e.dataTransfer.files), e.dataTransfer.getData('text/plain'), state.groupId));
         }}
       >
+        <div className="pin-content">
         {state.thumbnail ? (
           <div
             className="pin-thumbnail"
@@ -701,7 +749,10 @@ export function Pinned() {
                     active={options}
                     onClick={() => {
                       setAskOpen(false);
-                      setOptions(on => !on);
+                      setOptions(on => {
+                        if (on) pickingColor.current = false;
+                        return !on;
+                      });
                     }}
                   >
                     <Ellipsis />
@@ -825,6 +876,65 @@ export function Pinned() {
                       100%
                     </Tool>
                   </label>
+                  <label className="pin-control">
+                    <span>边框</span>
+                    <input
+                      aria-label="边框粗细"
+                      type="range"
+                      min="0"
+                      max={PIN_BORDER_MAX_WIDTH}
+                      step="1"
+                      value={borderWidth}
+                      onChange={e => updateBorder({ width: Number(e.target.value), color: borderColor })}
+                    />
+                    <output className="mono">{borderWidth}px</output>
+                  </label>
+                  <div className="pin-control pin-border-row">
+                    <span>颜色</span>
+                    <div className="pin-border-swatches" role="radiogroup" aria-label="边框颜色">
+                      {PIN_BORDER_PRESET_COLORS.map(color => (
+                        <button
+                          key={color}
+                          type="button"
+                          role="radio"
+                          className="pin-swatch"
+                          aria-checked={hasBorder && borderColor.toLowerCase() === color.toLowerCase()}
+                          aria-label={`边框颜色 ${color}`}
+                          style={{ '--swatch': color } as CSSProperties}
+                          onClick={() => updateBorder({ width: borderWidth || 2, color })}
+                        />
+                      ))}
+                      <label
+                        className={'pin-swatch pin-swatch-custom' + (hasBorder && !borderPresetMatched ? ' active' : '')}
+                        style={!borderPresetMatched ? ({ '--swatch': borderColor } as CSSProperties) : undefined}
+                        title="自定义颜色"
+                      >
+                        {borderPresetMatched && <Pipette />}
+                        <input
+                          ref={colorInput}
+                          type="color"
+                          aria-label="自定义边框颜色"
+                          value={borderColor}
+                          onClick={() => {
+                            pickingColor.current = true;
+                          }}
+                          onBlur={() => {
+                            pickingColor.current = false;
+                          }}
+                          onChange={e => updateBorder({ width: borderWidth || 2, color: e.target.value.toUpperCase() })}
+                        />
+                      </label>
+                    </div>
+                    <Tool
+                      label={state.borderCustom ? '恢复跟随全局边框' : '当前跟随全局边框'}
+                      className="pin-border-reset"
+                      disabled={!state.borderCustom}
+                      onClick={() => updateBorder(null)}
+                    >
+                      <RotateCcw />
+                      <span>默认</span>
+                    </Tool>
+                  </div>
                   <GroupPicker groups={state.groups || []} value={state.groupId} onChange={id => void run(window.pin.setGroup(id))} />
                 </motion.div>
               )}
@@ -854,6 +964,7 @@ export function Pinned() {
             </motion.div>
           )}
         </AnimatePresence>
+        </div>
       </section>
     </TipContext.Provider>
   );

@@ -17,7 +17,7 @@ interface ConfigAccess { readSettings(): Settings; writeSettings(settings: Setti
 const configDefaults = (): WebDavConfig => ({ enabled: false, url: '', remotePath: 'Lasso/config.json', username: '', autoSync: false });
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const MAX_CONFIG_BYTES = 8 * 1024 * 1024;
-const portableKeys = ['themeMode','iconStyle','toolbarTools','mouseActions','autoCheckUpdates','windowDragSnap','snapDwellMs','finderTriggers','finderTerminal','finderEditor','clipboardMaxItems','nookPrefs','pomodoro','actionBar','defaultApiChat','memory', 'vision', 'screenshot', 'shortcut', 'captureShortcuts', 'actionShortcuts', 'editorShortcuts', 'ignoredApps', 'lastTarget', 'selectionEnabled', 'clipboardFallback', 'appPrompts', 'fonts'];
+const portableKeys = ['themeMode','iconStyle','toolbarTools','mouseActions','autoCheckUpdates','notchFullscreenMode','notchRightClickDismiss','windowDragSnap','snapDwellMs','finderTriggers','finderTerminal','finderEditor','clipboardMaxItems','nookPrefs','pomodoro','actionBar','defaultApiChat','memory', 'vision', 'screenshot', 'shortcut', 'captureShortcuts', 'actionShortcuts', 'editorShortcuts', 'ignoredApps', 'lastTarget', 'selectionEnabled', 'clipboardFallback', 'appPrompts', 'fonts'];
 const presetKeys = ['id', 'name', 'template', 'target', 'connectionId', 'mode', 'needsSelection', 'enabled', 'model', 'effort', 'temporaryChat', 'kind', 'image'];
 const pick = (value: Record<string, unknown>, keys: string[]) => Object.fromEntries(keys.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
 const fields = (value: unknown, keys: string[]): unknown => record(value) ? pick(value, keys) : value;
@@ -36,7 +36,7 @@ function portableSettings(value: Record<string, unknown>) {
     if ('regionPresets' in screenshot) screenshot.regionPresets = rows(screenshot.regionPresets, ['id', 'name', 'width', 'height', 'ratio', 'delay']);
     if ('recording' in screenshot) screenshot.recording = fields(screenshot.recording, ['fps', 'quality', 'format', 'countdown', 'systemAudio', 'microphone', 'showKeystrokes', 'showMouseClicks', 'cameraOverlay', 'cameraPosition']);
     if ('history' in screenshot) screenshot.history = fields(screenshot.history, ['enabled', 'maxItems', 'maxDays', 'maxBytesMB']);
-    if (record(screenshot.pinWorkspace)) { const pins = pick(screenshot.pinWorkspace, ['restoreOnLaunch', 'floatingToolbar', 'wheelAction', 'activeGroupId', 'groups']); if ('groups' in pins) pins.groups = rows(pins.groups, ['id', 'name', 'color', 'visible']); screenshot.pinWorkspace = pins; }
+    if (record(screenshot.pinWorkspace)) { const pins = pick(screenshot.pinWorkspace, ['restoreOnLaunch', 'floatingToolbar', 'wheelAction', 'activeGroupId', 'groups', 'borderWidth', 'borderColor']); if ('groups' in pins) pins.groups = rows(pins.groups, ['id', 'name', 'color', 'visible']); screenshot.pinWorkspace = pins; }
     if (record(screenshot.annotationMemory)) { const memory = pick(screenshot.annotationMemory, ['rememberToolStyles', 'lastTool', 'defaultStyle', 'perTool']); if ('defaultStyle' in memory) memory.defaultStyle = fields(memory.defaultStyle, styleKeys); if ('perTool' in memory) memory.perTool = mapFields(memory.perTool, styleKeys); screenshot.annotationMemory = memory; }
   }
   return portable(settings) as Record<string, unknown>;

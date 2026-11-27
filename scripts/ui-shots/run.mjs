@@ -662,6 +662,38 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
       await wait(300);
       names.push(await save(isl, 'v4-b4-island-alert'));
 
+      // Verify right-click read on collapsed alert capsule (single vs all) via real IPC
+      const { ipcMain } = global.uiShots;
+      const origDismissHandler = ipcMain._invokeHandlers.get('island:dismiss-alert');
+      const dismissedIds = [];
+      ipcMain.removeHandler('island:dismiss-alert');
+      ipcMain.handle('island:dismiss-alert', (_event, alertId) => {
+        dismissedIds.push(alertId ?? '');
+      });
+      try {
+        await page(
+          isl,
+          `document.querySelector('.isl-menubar-wings.mode-nook-alert .isl-wing-hit')?.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 }))`
+        );
+        await wait(120);
+        if (dismissedIds.length !== 1 || !dismissedIds[0] || dismissedIds[0] === '*') {
+          throw Error('B4 Island right-click alert capsule (single mode) failed: ' + JSON.stringify(dismissedIds));
+        }
+        isl.webContents.send('island:changed', { ...islFixtures.alertCapsule, notchRightClickDismiss: 'all' });
+        await wait(150);
+        await page(
+          isl,
+          `document.querySelector('.isl-menubar-wings.mode-nook-alert .isl-wing-hit')?.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 }))`
+        );
+        await wait(120);
+        if (dismissedIds.length !== 2 || dismissedIds[1] !== '*') {
+          throw Error('B4 Island right-click alert capsule (all mode) failed: ' + JSON.stringify(dismissedIds));
+        }
+      } finally {
+        ipcMain.removeHandler('island:dismiss-alert');
+        if (origDismissHandler) ipcMain._invokeHandlers.set('island:dismiss-alert', origDismissHandler);
+      }
+
       isl.setSize(440, 740);
       await page(isl, `window.island.setMode('board')`);
       await wait(150);
@@ -910,8 +942,35 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
       await ready(notesWin, `!document.querySelector('.en-lightbox')`);
       await page(notesWin, `document.querySelector('.en-img-bar button[aria-label="删除图片"]').click()`);
       await ready(notesWin, `!document.querySelector('.en-img-card') && !document.querySelector('.en-foot')?.textContent?.includes('图')`);
+      await ready(notesWin, `document.querySelector('.en-saved')?.textContent?.includes('已保存')`);
 
-      // B6 EdgeNotes dropdown picker: menu items must be non-draggable and switch notes cleanly.
+      // B6 EdgeNotes standard Markdown list behavior check (#3): bare '-' stays literal, '- ' turns into bullet
+      await page(notesWin, `window.island.saveNote('Scratchpad.md', '-\\n')`);
+      await ready(notesWin, `document.querySelector('.cm-content')?.textContent?.trim() === '-'`);
+      if (await page(notesWin, `document.querySelectorAll('.en-md-bullet').length !== 0`)) {
+        throw Error('B6 EdgeNotes bare "-" should stay literal in standard Markdown mode');
+      }
+      // B6 EdgeNotes long content scrolling check (#6)
+      const longLines = ['# 超长便签滚动验证', '', ...Array.from({ length: 64 }, (_, i) => `- 第 ${i + 1} 条记录：用于验证便签内容超出窗口高度后可顺畅上下滚动`)].join('\n');
+      await page(notesWin, `window.island.saveNote('Scratchpad.md', ${JSON.stringify(longLines)})`);
+      await ready(notesWin, `document.querySelector('.cm-content')?.textContent?.includes('第 1 条记录') && document.querySelectorAll('.en-md-bullet').length > 0`);
+      const scrollCheck = await page(
+        notesWin,
+        `(() => {
+          const scroller = document.querySelector('.en-editor .cm-scroller');
+          if (!scroller) return { ok: false, reason: 'missing scroller' };
+          const before = { clientHeight: scroller.clientHeight, scrollHeight: scroller.scrollHeight, scrollTop: scroller.scrollTop };
+          scroller.scrollTop = 320;
+          const afterTop = scroller.scrollTop;
+          scroller.scrollTop = 0;
+          return { ok: before.scrollHeight > before.clientHeight + 100 && afterTop >= 200, before, afterTop };
+        })()`
+      );
+      if (!scrollCheck.ok) {
+        throw Error('B6 EdgeNotes long note failed to scroll: ' + JSON.stringify(scrollCheck));
+      }
+
+      // B6 EdgeNotes dropdown picker & inline rename (#2): menu items must be non-draggable and switch/rename notes cleanly.
       await page(notesWin, `window.island.createNote('release-v4')`);
       await ready(notesWin, `document.querySelector('.en-switch')?.textContent?.includes('release-v4.md')`);
       await page(notesWin, `window.island.saveNote('release-v4.md', '# release-v4\\n\\n第二篇笔记内容')`);
@@ -925,12 +984,27 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
       })()`))) {
         throw Error('B6 EdgeNotes dropdown items must have -webkit-app-region: no-drag so clicks are not swallowed by window drag');
       }
+      // Inline rename release-v4.md -> release-v5.md (filename only, body unchanged)
+      await page(notesWin, `document.querySelector('button[aria-label="重命名 release-v4.md"]').click()`);
+      await ready(notesWin, `Boolean(document.querySelector('.en-mi-edit input'))`);
+      names.push(await save(notesWin, 'v4-b6-notes-rename'));
+      await page(notesWin, `document.querySelector('.en-mi-edit button[aria-label="取消重命名"]').click()`);
+      await ready(notesWin, `!document.querySelector('.en-mi-edit')`);
+      const renameRes = await page(notesWin, `window.island.renameNote('release-v4.md', 'release-v5')`);
+      if (renameRes.error || renameRes.state?.activeFile !== 'release-v5.md' || !renameRes.state?.content?.startsWith('# release-v4')) {
+        throw Error('B6 EdgeNotes renameNote failed: ' + JSON.stringify(renameRes));
+      }
+      const scratchRenameErr = await page(notesWin, `window.island.renameNote('Scratchpad.md', 'Other')`);
+      if (!scratchRenameErr.error) {
+        throw Error('B6 EdgeNotes should reject renaming Scratchpad.md');
+      }
+      await ready(notesWin, `[...document.querySelectorAll('.en-menu-list .en-mi')].some(el => el.textContent.includes('release-v5.md'))`);
       await page(notesWin, `[...document.querySelectorAll('.en-menu-list .en-mi')].find(el => el.textContent.includes('Scratchpad.md')).click()`);
-      await ready(notesWin, `!document.querySelector('.en-menu') && document.querySelector('.en-switch')?.textContent?.includes('Scratchpad.md') && document.querySelector('.cm-content')?.textContent?.includes('界面配色参考')`);
+      await ready(notesWin, `!document.querySelector('.en-menu') && document.querySelector('.en-switch')?.textContent?.includes('Scratchpad.md')`);
       await page(notesWin, `document.querySelector('.en-switch').click()`);
       await ready(notesWin, `Boolean(document.querySelector('.en-menu .en-mi'))`);
-      await page(notesWin, `[...document.querySelectorAll('.en-menu-list .en-mi')].find(el => el.textContent.includes('release-v4.md')).click()`);
-      await ready(notesWin, `!document.querySelector('.en-menu') && document.querySelector('.en-switch')?.textContent?.includes('release-v4.md') && document.querySelector('.cm-content')?.textContent?.includes('第二篇笔记内容')`);
+      await page(notesWin, `[...document.querySelectorAll('.en-menu-list .en-mi')].find(el => el.textContent.includes('release-v5.md')).click()`);
+      await ready(notesWin, `!document.querySelector('.en-menu') && document.querySelector('.en-switch')?.textContent?.includes('release-v5.md') && document.querySelector('.cm-content')?.textContent?.includes('第二篇笔记内容')`);
       notesWin.hide();
 
       // B7 Finder Action Panel (400px Ink)
@@ -1161,8 +1235,8 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
         if (recOrig[idx]) ipcMain.handle(ch, recOrig[idx]);
       });
 
-      // B8E: Pin Hover Bar
-      const pinData = {
+      // B8E: Pin Hover Bar & Custom Border Options
+      let pinData = {
         id: 'v4-pin-1',
         revision: 0,
         image: artImage.resize({ width: 380, height: 240 }).toDataURL(),
@@ -1179,6 +1253,9 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
         groups: [{ id: 'default', name: '默认分组', color: '#D97757', visible: true }],
         zoomPercent: 100,
         wheelAction: 'zoom',
+        borderWidth: 0,
+        borderColor: '#D97757',
+        borderCustom: false,
         locked: false,
         thumbnail: false,
         presets: (await page(m, 'window.desktop.getState()')).presets
@@ -1187,6 +1264,15 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
       ipcMain.handle('ui-shots:pin', () => pinData);
       ipcMain.removeHandler('ui-shots:pin-action');
       ipcMain.handle('ui-shots:pin-action', () => ({ error: null }));
+      ipcMain.removeHandler('ui-shots:pin-update');
+      ipcMain.handle('ui-shots:pin-update', (_event, field, value) => {
+        if (field === 'border') {
+          pinData = value
+            ? { ...pinData, borderWidth: value.width, borderColor: value.color, borderCustom: true }
+            : { ...pinData, borderWidth: 0, borderColor: '#D97757', borderCustom: false };
+        }
+        return { error: null };
+      });
       const pw = new BrowserWindow({
         x: 100,
         y: 100,
@@ -1202,6 +1288,15 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
       await move(pw, 190, 120);
       await move(pw, 195, 120);
       names.push(await save(pw, 'v4-b8e-pin-hover'));
+
+      // Outward-expanded 4px custom border + options panel open
+      pinData = { ...pinData, borderWidth: 4, borderColor: '#337CC1', borderCustom: true };
+      pw.setBounds({ x: 96, y: 96, width: 388, height: 248 });
+      pw.webContents.send('ui-shots:pin-changed', pinData);
+      await wait(200);
+      await page(pw, `document.querySelector('[aria-label="更多选项"]')?.click()`);
+      await wait(350);
+      names.push(await save(pw, 'v4-b8e-pin-border-options'));
       pw.destroy();
 
       // B8F: Standalone AI 生图 Window (560×680)
@@ -1363,6 +1458,17 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
           names.push(await save(sw, 'v4-b9-2b-selection-icon-picker'));
           await page(sw, `document.querySelector('.l-icon-slot')?.click()`);
           await wait(300);
+        }
+
+        if (shotName === 'v4-b9-6-capture') {
+          await page(
+            sw,
+            `[...document.querySelectorAll('.l-set-subnav button')].find(b => b.textContent.trim() === '贴图空间')?.click()`
+          );
+          await wait(300);
+          const pinsOverflow = await page(sw, `document.documentElement.scrollWidth > innerWidth`);
+          if (pinsOverflow) throw Error('v4-b9-6b-capture-pins: horizontal overflow in standalone Settings');
+          names.push(await save(sw, 'v4-b9-6b-capture-pins'));
         }
 
         if (shotName === 'v4-b9-7-suite') {

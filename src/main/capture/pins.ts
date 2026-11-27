@@ -7,7 +7,7 @@ import { basename, dirname, extname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pinOpacities, type CaptureFrame, type CaptureRect, type ExportAction, type PinAction, type PinState } from '../../shared/capture';
 import type { AnnotationStyleMemory, ScreenshotSettings, ScreenshotOutputFormat, ScreenshotExportContentMode } from '../../shared/screenshot-settings';
-import { pinWorkspaceDefaults, validatePinWorkspaceSettings, type PinArrangeMode, type PinContentPayload, type PinKind, type PinWorkspaceSettings, type PinWorkspaceState } from '../../shared/history-sync';
+import { isValidPinBorderColor, isValidPinBorderWidth, pinWorkspaceDefaults, validatePinBorderOverride, validatePinWorkspaceSettings, type PinArrangeMode, type PinBorderStyle, type PinContentPayload, type PinKind, type PinWorkspaceSettings, type PinWorkspaceState } from '../../shared/history-sync';
 import { deserializePinnedDocument, imageDocument, serializePinnedDocument, validateAnnotations, type PinnedDocument, type SerializedPinnedDocument } from './document';
 import { FloatingPinBar } from './floating-bar';
 import { OCRService } from './ocr';
@@ -18,9 +18,9 @@ import { closeOnCommandW, fromMainFrame, result, sealLocal } from '../ipc';
 import type { IntelligenceService } from './intelligence';
 import { editorSettings, handleEditorServices, validCrop, type EditorExternal, type EditorSession } from './editor-services';
 
-type SavedPin = {id:string;document:SerializedPinnedDocument;payload:PinContentPayload;title:string;groupId:string;locked:boolean;thumbnail:boolean;topmost:boolean;visible:boolean;opacity:number;zoomPercent:number;bounds:Rectangle;normalBounds?:Rectangle};
+type SavedPin = {id:string;document:SerializedPinnedDocument;payload:PinContentPayload;title:string;groupId:string;locked:boolean;thumbnail:boolean;topmost:boolean;visible:boolean;opacity:number;zoomPercent:number;bounds:Rectangle;normalBounds?:Rectangle;border?:PinBorderStyle;borderInset?:number};
 type DiskPin=Omit<SavedPin,'document'>&{documentFile:string};
-type Pin = {win:BrowserWindow;state:PinState;document:PinnedDocument;storedDocument:SerializedPinnedDocument;ocr:OCRService;bytes:number;visible:boolean;normalBounds?:Rectangle;restBounds?:Rectangle;drag?:{cursor:{x:number;y:number};bounds:Rectangle};editorRevision:number};
+type Pin = {win:BrowserWindow;state:PinState;document:PinnedDocument;storedDocument:SerializedPinnedDocument;ocr:OCRService;bytes:number;visible:boolean;normalBounds?:Rectangle;restBounds?:Rectangle;borderOverride?:PinBorderStyle;borderInset:number;drag?:{cursor:{x:number;y:number};bounds:Rectangle};editorRevision:number};
 type PinInput = {kind:PinKind;text?:string;color?:string;filePath?:string;groupId?:string};
 type PinOptions = EditorExternal & {
   image:(image:NativeImage, presetId?: string)=>Promise<void>;
@@ -52,7 +52,23 @@ export function pinWindowSize(pixels:{width:number;height:number},pixelScale:{x:
   }
   return {width,height};
 }
-function thumbnailBounds(bounds:Rectangle,area:Rectangle){return fitToWorkArea({...bounds,width:160,height:96},area);}
+function thumbnailBounds(bounds:Rectangle,area:Rectangle,borderWidth=0){return fitToWorkArea({...bounds,width:160+borderWidth*2,height:96+borderWidth*2},area);}
+function expandBoundsForBorder(bounds:Rectangle,delta:number,borderWidth:number,area:Rectangle):Rectangle{
+  if(!delta)return fitToWorkArea(bounds,area);
+  return fitToWorkArea({
+    x:bounds.x-delta,
+    y:bounds.y-delta,
+    width:Math.max(1+borderWidth*2,bounds.width+delta*2),
+    height:Math.max(1+borderWidth*2,bounds.height+delta*2)
+  },area);
+}
+function savedBorderOverride(value:unknown):PinBorderStyle|undefined{
+  if(!value||typeof value!=='object'||Array.isArray(value))return undefined;
+  const candidate=value as Partial<PinBorderStyle>;
+  return isValidPinBorderWidth(candidate.width)&&isValidPinBorderColor(candidate.color)
+    ?{width:candidate.width,color:candidate.color.toUpperCase()}
+    :undefined;
+}
 
 export class PinManager {
   private pins=new Map<string,Pin>();
@@ -68,13 +84,20 @@ export class PinManager {
   private stopEditorServices:()=>void;
   readonly ready:Promise<void>;
   constructor(private options:PinOptions){
-    this.settings=structuredClone(options.preferences().pinWorkspace??pinWorkspaceDefaults());
+    const defaults=pinWorkspaceDefaults(),savedWorkspace=options.preferences().pinWorkspace;
+    this.settings={
+      ...defaults,
+      ...structuredClone(savedWorkspace??defaults),
+      borderWidth:isValidPinBorderWidth(savedWorkspace?.borderWidth)?savedWorkspace.borderWidth:defaults.borderWidth,
+      borderColor:isValidPinBorderColor(savedWorkspace?.borderColor)?savedWorkspace.borderColor.toUpperCase():defaults.borderColor
+    };
     ipcMain.handle('pin:state',e=>{const pin=this.owner(e);pin.state.presets=this.options.presets?.();return pin.state;});
     ipcMain.handle('pin:action',(e,action:PinAction,presetId?:string)=>{const pin=this.owner(e);return result(()=>this.action(pin,action,presetId));});
     for(const [channel,apply] of Object.entries({
       'pin:set-opacity':(pin:Pin,value:unknown)=>this.setOpacity(pin,value),
       'pin:set-zoom':(pin:Pin,value:unknown)=>this.setZoom(pin,value),
       'pin:set-group':(pin:Pin,value:unknown)=>this.setGroup(pin,value),
+      'pin:set-border':(pin:Pin,value:unknown)=>this.setBorder(pin,value),
       'pin:update-text':(pin:Pin,value:unknown)=>this.updateText(pin,value)
     }))ipcMain.handle(channel,(e,value:unknown)=>{const pin=this.owner(e);return result(()=>apply(pin,value));});
     ipcMain.handle('pin:text',(e,text:string,send:boolean,revision:number,presetId?:string)=>{const pin=this.owner(e);return result(async()=>{
@@ -137,10 +160,11 @@ export class PinManager {
   state():PinWorkspaceState {return {settings:structuredClone(this.settings),closedCount:this.closed.length,pins:[...this.pins.values()].map(pin=>({id:pin.state.id,title:pin.state.title||'贴图',kind:pin.state.kind||'image',groupId:pin.state.groupId||this.settings.activeGroupId,locked:!!pin.state.locked,thumbnail:!!pin.state.thumbnail,visible:!pin.win.isDestroyed()&&pin.win.isVisible(),opacity:pin.state.opacity}))};}
   async saveWorkspace(settings:PinWorkspaceSettings){
     await this.ready;validatePinWorkspaceSettings(settings);
-    const next=structuredClone(settings);this.options.saveWorkspaceSettings(next);this.settings=next;
+    const next=structuredClone(settings);next.borderColor=next.borderColor.toUpperCase();
+    this.options.saveWorkspaceSettings(next);this.settings=next;
     for(const pin of this.pins.values()){
       if(!next.groups.some(group=>group.id===pin.state.groupId))pin.state.groupId=next.activeGroupId;
-      pin.state.groups=structuredClone(next.groups);pin.state.wheelAction=next.wheelAction;this.applyVisibility(pin);this.publish(pin);
+      pin.state.groups=structuredClone(next.groups);pin.state.wheelAction=next.wheelAction;this.syncPinBorder(pin);this.applyVisibility(pin);this.publish(pin);
     }
     for(const pin of this.closed)if(!next.groups.some(group=>group.id===pin.groupId))pin.groupId=next.activeGroupId;
     this.floating.setEnabled(next.floatingToolbar);this.changed();this.persist();
@@ -151,7 +175,7 @@ export class PinManager {
     if(this.persistTimer)clearTimeout(this.persistTimer);
     this.persistTimer=setTimeout(()=>{this.persistTimer=undefined;try{this.persist();}catch(error){console.error('[pins] 保存工作空间失败',error);}},150);this.persistTimer.unref();
   }
-  private snapshot(pin:Pin):SavedPin{return {id:pin.state.id,document:pin.storedDocument,payload:pin.state.payload??{kind:'image'},title:pin.state.title||'贴图',groupId:pin.state.groupId||this.settings.activeGroupId,locked:!!pin.state.locked,thumbnail:!!pin.state.thumbnail,topmost:pin.state.topmost,visible:pin.visible,opacity:pin.state.opacity,zoomPercent:pin.state.zoomPercent??100,bounds:pin.restBounds??pin.win.getBounds(),normalBounds:pin.normalBounds};}
+  private snapshot(pin:Pin):SavedPin{return {id:pin.state.id,document:pin.storedDocument,payload:pin.state.payload??{kind:'image'},title:pin.state.title||'贴图',groupId:pin.state.groupId||this.settings.activeGroupId,locked:!!pin.state.locked,thumbnail:!!pin.state.thumbnail,topmost:pin.state.topmost,visible:pin.visible,opacity:pin.state.opacity,zoomPercent:pin.state.zoomPercent??100,bounds:pin.restBounds??pin.win.getBounds(),normalBounds:pin.normalBounds,border:pin.borderOverride?{...pin.borderOverride}:undefined,borderInset:pin.borderInset};}
   private persist(){
     if(this.loading||this.disposed)return;
     mkdirSync(dirname(this.storage),{recursive:true,mode:0o700});
@@ -184,24 +208,62 @@ export class PinManager {
   }
   private group(id:unknown){if(typeof id!=='string'||!this.settings.groups.some(group=>group.id===id))throw Error('贴图分组不存在');return id;}
   private applyVisibility(pin:Pin){if(pin.visible&&this.settings.groups.find(group=>group.id===pin.state.groupId)?.visible)pin.win.showInactive();else pin.win.hide();}
+  private resolvedBorder(override?:PinBorderStyle):PinBorderStyle{
+    return override?{width:override.width,color:override.color}:{width:this.settings.borderWidth,color:this.settings.borderColor};
+  }
+  private syncPinBorder(pin:Pin){
+    const resolved=this.resolvedBorder(pin.borderOverride),prevWidth=pin.borderInset,nextWidth=resolved.width,delta=nextWidth-prevWidth;
+    pin.borderInset=nextWidth;
+    pin.state.borderWidth=nextWidth;
+    pin.state.borderColor=resolved.color;
+    pin.state.borderCustom=Boolean(pin.borderOverride);
+    if(delta&&!pin.win.isDestroyed()){
+      if(pin.state.editing){
+        if(pin.restBounds){
+          const area=screen.getDisplayMatching(pin.restBounds).workArea;
+          pin.restBounds=expandBoundsForBorder(pin.restBounds,delta,nextWidth,area);
+        }
+      }else{
+        const bounds=pin.win.getBounds(),area=screen.getDisplayMatching(bounds).workArea;
+        if(pin.state.thumbnail){
+          if(pin.normalBounds){
+            const normalArea=screen.getDisplayMatching(pin.normalBounds).workArea;
+            pin.normalBounds=expandBoundsForBorder(pin.normalBounds,delta,nextWidth,normalArea);
+          }
+          pin.win.setMinimumSize(1+nextWidth*2,1+nextWidth*2);
+          pin.win.setBounds(thumbnailBounds({...bounds,x:bounds.x-delta,y:bounds.y-delta},area,nextWidth));
+        }else{
+          pin.win.setMinimumSize(1+nextWidth*2,1+nextWidth*2);
+          pin.win.setBounds(expandBoundsForBorder(bounds,delta,nextWidth,area));
+        }
+      }
+    }
+  }
+  private setBorder(pin:Pin,value:unknown){
+    if(pin.state.editing)throw Error('请先完成贴图编辑');
+    const next=value===null?null:value as PinBorderStyle;
+    validatePinBorderOverride(next);
+    pin.borderOverride=next?{width:next.width,color:next.color.toUpperCase()}:undefined;
+    this.syncPinBorder(pin);this.publish(pin);this.changed();
+  }
   private setGroup(pin:Pin,value:unknown){pin.state.groupId=this.group(value);this.applyVisibility(pin);this.publish(pin);this.changed();}
   private setOpacity(pin:Pin,value:unknown){if(typeof value!=='number'||!Number.isFinite(value)||value<0.1||value>1)throw Error('透明度须在 10%–100% 之间');if(pin.state.editing)throw Error('请先完成贴图编辑');pin.state.opacity=value;pin.win.setOpacity(value);this.publish(pin);this.changed();}
   private setZoom(pin:Pin,value:unknown){
     if(typeof value!=='number'||!Number.isFinite(value)||value<0.1||value>5)throw Error('缩放须在 10%–500% 之间');
     if(pin.state.locked||pin.state.editing)throw Error('请先解锁或完成贴图编辑');
-    const bounds=pin.state.thumbnail?pin.normalBounds!:pin.win.getBounds(),area=screen.getDisplayMatching(bounds).workArea,base=pinWindowSize(pin.document.image.getSize(),pin.document.pixelScale,area,this.keepsSize());
-    const next=fitToWorkArea({...bounds,width:Math.max(1,Math.round(base.width*value)),height:Math.max(1,Math.round(base.height*value))},area);
-    if(pin.state.thumbnail)pin.normalBounds=next;else{pin.win.setMinimumSize(1,1);pin.win.setBounds(next);}
-    pin.state.zoomPercent=Math.round(next.width/base.width*100);this.publish(pin);this.changed();
+    const bounds=pin.state.thumbnail?pin.normalBounds!:pin.win.getBounds(),area=screen.getDisplayMatching(bounds).workArea,base=pinWindowSize(pin.document.image.getSize(),pin.document.pixelScale,area,this.keepsSize()),b=pin.borderInset;
+    const next=fitToWorkArea({...bounds,width:Math.max(1,Math.round(base.width*value))+b*2,height:Math.max(1,Math.round(base.height*value))+b*2},area);
+    if(pin.state.thumbnail)pin.normalBounds=next;else{pin.win.setMinimumSize(1+b*2,1+b*2);pin.win.setBounds(next);}
+    pin.state.zoomPercent=Math.round(Math.max(1,next.width-b*2)/base.width*100);this.publish(pin);this.changed();
   }
   private setLocked(pin:Pin,locked:boolean){if(pin.state.editing)throw Error('请先完成贴图编辑');pin.state.locked=locked;pin.drag=undefined;pin.win.setMovable(!locked);pin.win.setResizable(!locked&&!pin.state.thumbnail&&!this.keepsSize());this.publish(pin);this.changed();}
   private setThumbnail(pin:Pin,thumbnail:boolean){
     if(pin.state.editing||pin.state.locked)throw Error('请先解锁或完成贴图编辑');
     if(thumbnail===!!pin.state.thumbnail)return;
-    const bounds=pin.win.getBounds(),area=screen.getDisplayMatching(bounds).workArea;
+    const bounds=pin.win.getBounds(),area=screen.getDisplayMatching(bounds).workArea,b=pin.borderInset;
     pin.state.thumbnail=thumbnail;
-    if(thumbnail){pin.normalBounds=bounds;pin.win.setMinimumSize(1,1);pin.win.setBounds(thumbnailBounds(bounds,area));}
-    else{pin.win.setBounds(fitToWorkArea(pin.normalBounds??bounds,area));pin.normalBounds=undefined;}
+    if(thumbnail){pin.normalBounds=bounds;pin.win.setMinimumSize(1+b*2,1+b*2);pin.win.setBounds(thumbnailBounds(bounds,area,b));}
+    else{pin.win.setMinimumSize(1+b*2,1+b*2);pin.win.setBounds(fitToWorkArea(pin.normalBounds??bounds,area));pin.normalBounds=undefined;}
     pin.win.setResizable(!thumbnail&&!this.keepsSize());this.publish(pin);this.changed();
   }
   private updateText(pin:Pin,value:unknown){
@@ -266,8 +328,8 @@ export class PinManager {
     const left=Math.min(...pins.map(pin=>pin.win.getBounds().x)),top=Math.min(...pins.map(pin=>pin.win.getBounds().y));
     pins.forEach((pin,index)=>{const b=pin.win.getBounds();let next:Rectangle;
       if(mode==='align-left'||mode==='align-top')next={...b,x:mode==='align-left'?left:b.x,y:mode==='align-top'?top:b.y};
-      else{const cellW=Math.max(1,(area.width-gap*(columns+1))/columns),cellH=Math.max(1,(area.height-gap*(rows+1))/rows),scale=Math.min(1,cellW/b.width,cellH/b.height);next={x:Math.round(area.x+gap+(index%columns)*(cellW+gap)),y:Math.round(area.y+gap+Math.floor(index/columns)*(cellH+gap)),width:Math.max(1,Math.round(b.width*scale)),height:Math.max(1,Math.round(b.height*scale))};pin.win.setMinimumSize(1,1);}
-      pin.win.setBounds(pin.state.thumbnail?thumbnailBounds(next,area):fitToWorkArea(next,area));this.changed();
+      else{const cellW=Math.max(1,(area.width-gap*(columns+1))/columns),cellH=Math.max(1,(area.height-gap*(rows+1))/rows),scale=Math.min(1,cellW/b.width,cellH/b.height);next={x:Math.round(area.x+gap+(index%columns)*(cellW+gap)),y:Math.round(area.y+gap+Math.floor(index/columns)*(cellH+gap)),width:Math.max(1+pin.borderInset*2,Math.round(b.width*scale)),height:Math.max(1+pin.borderInset*2,Math.round(b.height*scale))};pin.win.setMinimumSize(1+pin.borderInset*2,1+pin.borderInset*2);}
+      pin.win.setBounds(pin.state.thumbnail?thumbnailBounds(next,area,pin.borderInset):fitToWorkArea(next,area));this.changed();
     });
   }
   saveAnnotationMemory(event:IpcMainInvokeEvent,memory:AnnotationStyleMemory){const pin=this.owner(event);if(!pin.state.editing)throw Error('贴图未在编辑');this.options.saveAnnotationMemory(memory);}
@@ -295,7 +357,7 @@ export class PinManager {
     if(pin.state.editing||(pin.state.locked&&!pin.state.thumbnail))continue;
     const bounds=pin.win.getBounds(),area=screen.getDisplayMatching(bounds).workArea;
     if(pin.normalBounds)pin.normalBounds=fitToWorkArea(pin.normalBounds,area);
-    pin.win.setBounds(pin.state.thumbnail?thumbnailBounds(bounds,area):fitToWorkArea(bounds,area));this.changed();
+    pin.win.setBounds(pin.state.thumbnail?thumbnailBounds(bounds,area,pin.borderInset):fitToWorkArea(bounds,area));this.changed();
   }};
   private publish(pin:Pin){pin.state.presets=this.options.presets?.();if(!pin.win.isDestroyed())pin.win.webContents.send('pin:changed',pin.state);}
   private animationWeight(payload:PinContentPayload,size:{width:number;height:number}){
@@ -308,10 +370,10 @@ export class PinManager {
   }
   private weight(doc:PinnedDocument){const a=doc.source.getSize(),b=doc.image.getSize();return (a.width*a.height+b.width*b.height)*4+JSON.stringify(doc.annotations).length*2;}
   private restoreImageSize(pin:Pin,origin:Rectangle){
-    const area=screen.getDisplayMatching(origin).workArea,base=pinWindowSize(pin.document.image.getSize(),pin.document.pixelScale,area,this.keepsSize()),zoom=(pin.state.zoomPercent??100)/100;
-    const bounds=fitToWorkArea({...origin,width:Math.max(1,Math.round(base.width*zoom)),height:Math.max(1,Math.round(base.height*zoom))},area);
+    const area=screen.getDisplayMatching(origin).workArea,base=pinWindowSize(pin.document.image.getSize(),pin.document.pixelScale,area,this.keepsSize()),zoom=(pin.state.zoomPercent??100)/100,b=pin.borderInset;
+    const bounds=fitToWorkArea({...origin,width:Math.max(1,Math.round(base.width*zoom))+b*2,height:Math.max(1,Math.round(base.height*zoom))+b*2},area);
     if(pin.state.thumbnail)pin.normalBounds=bounds;
-    pin.win.setMinimumSize(1,1);pin.win.setBounds(pin.state.thumbnail?thumbnailBounds(pin.win.getBounds(),area):bounds);
+    pin.win.setMinimumSize(1+b*2,1+b*2);pin.win.setBounds(pin.state.thumbnail?thumbnailBounds(pin.win.getBounds(),area,b):bounds);
   }
   async putAnimated(output:Pick<RecordingOutput,'frames'|'frameDelayMs'|'loop'>){
     await this.ready;
@@ -363,24 +425,35 @@ export class PinManager {
     }
     const pinId=saved?.id??randomUUID(),size=document.image.getSize(),area=saved?screen.getDisplayMatching(saved.bounds).workArea:screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
     const keeps=this.keepsSize(),placed=pinWindowSize(size,document.pixelScale,area,keeps);
-    const initialBounds=saved?.bounds??{x:Math.round(area.x+(area.width-placed.width)/2+(this.serial%5)*18),y:Math.round(area.y+(area.height-placed.height)/2+(this.serial%5)*18),width:placed.width,height:placed.height};
-    const bounds=saved?.thumbnail?thumbnailBounds(initialBounds,area):fitToWorkArea(initialBounds,area),zoom=(saved?.zoomPercent??100)/100;
-    const normalBounds=saved?.thumbnail?fitToWorkArea(saved.normalBounds??{...initialBounds,width:Math.max(1,Math.round(placed.width*zoom)),height:Math.max(1,Math.round(placed.height*zoom))},area):undefined;
+    const borderOverride=saved?savedBorderOverride(saved.border):undefined;
+    const resolved=this.resolvedBorder(borderOverride),borderWidth=resolved.width;
+    const savedInset=saved&&isValidPinBorderWidth(saved.borderInset)?saved.borderInset:0,delta=saved?borderWidth-savedInset:0;
+    const outerWidth=placed.width+borderWidth*2,outerHeight=placed.height+borderWidth*2;
+    const initialBounds=saved?.bounds??{x:Math.round(area.x+(area.width-outerWidth)/2+(this.serial%5)*18),y:Math.round(area.y+(area.height-outerHeight)/2+(this.serial%5)*18),width:outerWidth,height:outerHeight};
+    const bounds=saved?.thumbnail
+      ?thumbnailBounds({...initialBounds,x:initialBounds.x-delta,y:initialBounds.y-delta},area,borderWidth)
+      :saved?expandBoundsForBorder(initialBounds,delta,borderWidth,area):fitToWorkArea(initialBounds,area);
+    const zoom=(saved?.zoomPercent??100)/100;
+    const normalBounds=saved?.thumbnail
+      ?(saved.normalBounds
+        ?expandBoundsForBorder(saved.normalBounds,delta,borderWidth,area)
+        :fitToWorkArea({x:bounds.x,y:bounds.y,width:Math.max(1,Math.round(placed.width*zoom))+borderWidth*2,height:Math.max(1,Math.round(placed.height*zoom))+borderWidth*2},area))
+      :undefined;
     this.serial++;
     const title=saved?.title??(payload.kind==='text'?payload.text!.slice(0,30):payload.kind==='color'?payload.colorHex!:payload.kind==='file'?payload.fileName!:`Lasso 贴图 ${this.serial}`);
-    const win=new BrowserWindow({...bounds,minWidth:1,minHeight:1,resizable:!keeps&&!saved?.locked&&!saved?.thumbnail,frame:false,show:false,backgroundColor:'#FFFFFF',title,fullscreenable:false,webPreferences:{preload:join(__dirname,'pin-preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
+    const win=new BrowserWindow({...bounds,minWidth:1+borderWidth*2,minHeight:1+borderWidth*2,resizable:!keeps&&!saved?.locked&&!saved?.thumbnail,frame:false,show:false,backgroundColor:'#FFFFFF',title,fullscreenable:false,webPreferences:{preload:join(__dirname,'pin-preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
     win.setAlwaysOnTop(saved?.topmost??true,'floating');win.setVisibleOnAllWorkspaces(true,{visibleOnFullScreen:true});win.setOpacity(saved?.opacity??1);win.setMovable(!saved?.locked);
     win.on('focus',()=>app.focus({steal:true}));
     win.on('page-title-updated',event=>event.preventDefault());
     sealLocal(win.webContents);
     closeOnCommandW(win);
-    const pin:Pin={win,document,storedDocument:saved?.document??serializePinnedDocument(document),bytes,visible:saved?.visible??true,normalBounds,state:{id:pinId,kind:payload.kind,payload,title,groupId,locked:saved?.locked??false,thumbnail:saved?.thumbnail??false,zoomPercent:saved?.zoomPercent??100,wheelAction:this.settings.wheelAction,groups:structuredClone(this.settings.groups),revision:0,image:document.image.toDataURL(),...size,lines:[],status:payload.kind==='image'?'正在识别文字…':'',topmost:saved?.topmost??true,opacity:saved?.opacity??1,passthrough:false,editing:false},ocr:undefined!,editorRevision:0};
+    const pin:Pin={win,document,storedDocument:saved?.document??serializePinnedDocument(document),bytes,visible:saved?.visible??true,normalBounds,borderOverride,borderInset:borderWidth,state:{id:pinId,kind:payload.kind,payload,title,groupId,locked:saved?.locked??false,thumbnail:saved?.thumbnail??false,zoomPercent:saved?.zoomPercent??100,wheelAction:this.settings.wheelAction,groups:structuredClone(this.settings.groups),borderWidth:resolved.width,borderColor:resolved.color,borderCustom:Boolean(borderOverride),revision:0,image:document.image.toDataURL(),...size,lines:[],status:payload.kind==='image'?'正在识别文字…':'',topmost:saved?.topmost??true,opacity:saved?.opacity??1,passthrough:false,editing:false},ocr:undefined!,editorRevision:0};
     pin.ocr=new OCRService((ocrId,revision)=>pin.state.editing?pin.state.editId===ocrId&&pin.editorRevision===revision:this.pins.get(ocrId)===pin&&pin.state.revision===revision);
     this.pins.set(pinId,pin);
     let closing:SavedPin|undefined;
     win.on('close',()=>{if(!this.disposed)closing=this.snapshot(pin);});
     win.on('closed',()=>{pin.ocr.reset();this.pins.delete(pinId);if(closing&&!this.disposed){this.closed.push(closing);this.closed=this.closed.slice(-10);}this.changed();});
-    win.on('moved',()=>{if(pin.state.thumbnail&&pin.normalBounds){const {x,y}=win.getBounds();pin.normalBounds={...pin.normalBounds,x,y};}this.changed();});win.on('resized',()=>{if(!pin.state.editing&&!pin.state.thumbnail){const base=pinWindowSize(pin.document.image.getSize(),pin.document.pixelScale,screen.getDisplayMatching(win.getBounds()).workArea,this.keepsSize());pin.state.zoomPercent=Math.round(win.getBounds().width/base.width*100);this.publish(pin);}this.changed();});
+    win.on('moved',()=>{if(pin.state.thumbnail&&pin.normalBounds){const {x,y}=win.getBounds();pin.normalBounds={...pin.normalBounds,x,y};}this.changed();});win.on('resized',()=>{if(!pin.state.editing&&!pin.state.thumbnail){const currentBounds=win.getBounds(),base=pinWindowSize(pin.document.image.getSize(),pin.document.pixelScale,screen.getDisplayMatching(currentBounds).workArea,this.keepsSize());pin.state.zoomPercent=Math.round(Math.max(1,currentBounds.width-pin.borderInset*2)/base.width*100);this.publish(pin);}this.changed();});
     try{await win.loadFile(join(__dirname,'renderer/index.html'),{query:{surface:'pin'}});if(!win.isDestroyed()){if(saved)this.applyVisibility(pin);else this.focus(pinId);this.recognize(pin);this.changed();}return pinId;}
     catch(error){closing=undefined;if(!win.isDestroyed())win.destroy();throw error;}
   }
@@ -428,7 +501,7 @@ export class PinManager {
     pin.state.editing=false;pin.state.editId=undefined;pin.state.lines=[];pin.state.status='正在识别文字…';
     if(!pin.win.isDestroyed()){
       const keeps=this.keepsSize();
-      pin.win.setResizable(!keeps&&!pin.state.locked);pin.win.setMinimumSize(1,1);pin.win.setBackgroundColor('#FFFFFF');
+      pin.win.setResizable(!keeps&&!pin.state.locked);pin.win.setMinimumSize(1+pin.borderInset*2,1+pin.borderInset*2);pin.win.setBackgroundColor('#FFFFFF');
       this.restoreImageSize(pin,origin);
       this.focus(pin.state.id);
     }
@@ -519,5 +592,5 @@ export class PinManager {
     {label:'隐藏全部贴图',enabled:this.size>0,click:()=>this.hideAll()},
     ...[...this.pins.values()].map(pin=>({label:(!pin.win.isDestroyed()?pin.win.getTitle():pin.state.title)+(pin.state.passthrough?' · 穿透':(!pin.win.isDestroyed()&&!pin.win.isVisible())?' · 已隐藏':''),click:()=>this.restore(pin)}))
   ];}
-  dispose(){if(this.disposed)return;if(this.persistTimer)clearTimeout(this.persistTimer);this.persist();this.disposed=true;this.floating.dispose();screen.removeListener('display-removed',this.fit);screen.removeListener('display-metrics-changed',this.fit);for(const channel of ['pin:drag-start','pin:drag-move','pin:drag-end'])ipcMain.removeAllListeners(channel);this.stopEditorServices();for(const pin of [...this.pins.values()]){pin.ocr.reset();pin.win.destroy();}for(const channel of ['pin:state','pin:action','pin:text','pin:fast-text','pin:note-text','pin:source','pin:editor-export','pin:editor-action','pin:set-opacity','pin:set-zoom','pin:set-group','pin:update-text'])ipcMain.removeHandler(channel);}
+  dispose(){if(this.disposed)return;if(this.persistTimer)clearTimeout(this.persistTimer);this.persist();this.disposed=true;this.floating.dispose();screen.removeListener('display-removed',this.fit);screen.removeListener('display-metrics-changed',this.fit);for(const channel of ['pin:drag-start','pin:drag-move','pin:drag-end'])ipcMain.removeAllListeners(channel);this.stopEditorServices();for(const pin of [...this.pins.values()]){pin.ocr.reset();pin.win.destroy();}for(const channel of ['pin:state','pin:action','pin:text','pin:fast-text','pin:note-text','pin:source','pin:editor-export','pin:editor-action','pin:set-opacity','pin:set-zoom','pin:set-group','pin:set-border','pin:update-text'])ipcMain.removeHandler(channel);}
 }

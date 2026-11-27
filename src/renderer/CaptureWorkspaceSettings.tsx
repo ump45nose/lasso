@@ -1,7 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { Copy, Eye, EyeOff, Image, Lock, Pencil, Pin, Plus, RefreshCw, Search, Trash2, Unlock, X } from './icons';
-import type { CaptureHistoryPolicy, CaptureHistoryState, PinArrangeMode, PinGroup, PinWorkspaceSettings, PinWorkspaceState } from '../shared/history-sync';
-import { validatePinWorkspaceSettings } from '../shared/history-sync';
+import { PIN_BORDER_MAX_WIDTH, PIN_BORDER_PRESET_COLORS, validatePinWorkspaceSettings, type CaptureHistoryPolicy, type CaptureHistoryState, type PinArrangeMode, type PinGroup, type PinWorkspaceSettings, type PinWorkspaceState } from '../shared/history-sync';
 import { Segmented } from './motion';
 import { Switch } from './Switch';
 
@@ -367,6 +366,60 @@ export function PinWorkspace({
               ]}
               onChange={wheelAction => void commitWorkspace({ ...draft, wheelAction })}
             />
+          </div>
+          <div className="l-set-row">
+            <div className="l-set-row-main">
+              <div className="l-set-row-name">默认边框粗细</div>
+              <div className="l-set-row-sub">向外扩展贴图窗口边缘，不遮挡内容像素；未单独设置的贴图即时跟随</div>
+            </div>
+            <div className="l-pin-border-width">
+              <input
+                className="l-shot-quality"
+                aria-label="默认贴图边框粗细"
+                type="range"
+                min="0"
+                max={PIN_BORDER_MAX_WIDTH}
+                step="1"
+                disabled={busy}
+                value={draft.borderWidth}
+                onChange={e => void commitWorkspace({ ...draft, borderWidth: Number(e.target.value) })}
+              />
+              <output className="mono">{draft.borderWidth} px</output>
+            </div>
+          </div>
+          <div className="l-set-row">
+            <div className="l-set-row-main">
+              <div className="l-set-row-name">默认边框颜色</div>
+              <div className="l-set-row-sub">预设色点或自定义色值；单张贴图可在右键选项中单独覆盖</div>
+            </div>
+            <div className="l-pin-border-palette">
+              <div className="l-pin-swatches" role="radiogroup" aria-label="默认贴图边框颜色">
+                {PIN_BORDER_PRESET_COLORS.map(color => (
+                  <button
+                    key={color}
+                    type="button"
+                    role="radio"
+                    className="l-pin-swatch"
+                    aria-checked={draft.borderColor.toLowerCase() === color.toLowerCase()}
+                    aria-label={`默认边框颜色 ${color}`}
+                    disabled={busy}
+                    style={{ '--swatch': color } as CSSProperties}
+                    onClick={() => void commitWorkspace({ ...draft, borderColor: color })}
+                  />
+                ))}
+              </div>
+              <label className="l-pin-color-well" title="自定义默认边框颜色">
+                <span className="l-shot-swatch" style={{ backgroundColor: draft.borderColor }} />
+                <code className="mono">{draft.borderColor.toUpperCase()}</code>
+                <input
+                  type="color"
+                  aria-label="自定义默认贴图边框颜色"
+                  disabled={busy}
+                  value={draft.borderColor}
+                  onChange={e => void commitWorkspace({ ...draft, borderColor: e.target.value.toUpperCase() })}
+                />
+              </label>
+            </div>
           </div>
         </div>
       </div>
