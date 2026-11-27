@@ -30,25 +30,3 @@ if (found.status === 0) {
     console.log(`${identity} 已导入登录钥匙串，私钥不可导出，仅授权 codesign 使用。`);
   } finally { rmSync(scratch, { recursive: true, force: true }); }
 }
-
-// Trust the self-signed leaf certificate for code signing so macOS Keychain keeps
-// "Always Allow" ACL entries across rebuilds/reinstalls signed with the same cert.
-const trustScratch = mkdtempSync(join(tmpdir(), 'lasso-trust-'));
-chmodSync(trustScratch, 0o700);
-try {
-  const certPath = join(trustScratch, 'certificate.pem');
-  const certPem = execFileSync('/usr/bin/security', ['find-certificate', '-c', identity, '-p', keychain], { encoding: 'utf8' });
-  writeFileSync(certPath, certPem, { mode: 0o600 });
-  const verified = spawnSync('/usr/bin/security', ['verify-cert', '-c', certPath, '-p', 'codeSign'], { stdio: 'ignore' });
-  if (verified.status === 0) {
-    console.log(`${identity} 已具备代码签名信任，重装后可复用钥匙串授权。`);
-  } else {
-    console.log(`正在将 ${identity} 加入当前用户代码签名信任（系统将弹出一次身份验证）…`);
-    execFileSync('/usr/bin/security', ['add-trusted-cert', '-r', 'trustAsRoot', '-p', 'codeSign', '-k', keychain, certPath], { stdio: 'inherit' });
-    const rechecked = spawnSync('/usr/bin/security', ['verify-cert', '-c', certPath, '-p', 'codeSign'], { stdio: 'ignore' });
-    if (rechecked.status !== 0) {
-      throw new Error(`${identity} 代码签名信任校验仍未通过，请在「钥匙串访问」中确认该证书的代码签名信任已设为「始终信任」。`);
-    }
-    console.log(`${identity} 已加入代码签名信任。下次打开重签后的 Lasso 若提示访问「Lasso Safe Storage」，点一次「始终允许」后重装不再弹窗。`);
-  }
-} finally { rmSync(trustScratch, { recursive: true, force: true }); }

@@ -1,4 +1,5 @@
-import { app, BrowserWindow, clipboard, ClipboardItem, dialog, ipcMain, nativeImage, safeStorage, screen } from 'electron';
+import { app, BrowserWindow, clipboard, ClipboardItem, dialog, ipcMain, nativeImage, screen } from 'electron';
+import { createLocalSecrets } from './local-secrets';
 import type { IpcMainInvokeEvent, NativeImage } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
@@ -43,11 +44,7 @@ export class MediaWindow {
   ) {
     app.on('before-quit', this.beforeQuit);
     this.service = new MediaService(directory, {
-      secrets: {
-        available: () => safeStorage.isEncryptionAvailable(),
-        encrypt: value => safeStorage.encryptString(value),
-        decrypt: value => safeStorage.decryptString(value)
-      },
+      secrets: createLocalSecrets(app.getPath('userData')),
       normalizeImage: bytes => {
         const image = nativeImage.createFromBuffer(bytes), size = image.getSize();
         if (image.isEmpty() || size.width < 1 || size.height < 1 || size.width * size.height > 40_000_000) {

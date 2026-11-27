@@ -4,10 +4,11 @@ import { join } from 'node:path';
 import type { CaptureRect } from '../../shared/capture';
 import { normalizeVisionConfig, validateVisionConfig, visionDefaults, type IntelligenceRequest, type IntelligenceResult, type TranslationBlock, type VisionServiceConfig, type VisionServiceInput } from '../../shared/intelligence';
 import { writeFileAtomic } from '../files';
+import type { SecretBox } from '../local-secrets';
 import type { MediaService } from '../media-service';
 
 export interface IntelligenceServiceAdapters {
-  secrets: { available(): boolean; encrypt(value: string): Buffer; decrypt(value: Buffer): string };
+  secrets: SecretBox;
   mediaConnection(): { baseURL: string; hasCredential: boolean };
   mediaCredential: () => string | undefined;
   mediaService?: MediaService;
@@ -122,9 +123,17 @@ export class IntelligenceService {
   }
   private credential(config: SavedConfig): string | undefined {
     if (!config.credential) return undefined;
-    if (!this.adapters.secrets.available()) throw Error('系统安全存储不可用，无法读取智能识别凭据');
-    try { return this.adapters.secrets.decrypt(Buffer.from(config.credential, 'base64')); }
+    if (!this.adapters.secrets.available()) throw Error('本地凭据存储不可用，无法读取智能识别凭据');
+    const raw = Buffer.from(config.credential, 'base64');
+    let plain: string;
+    try { plain = this.adapters.secrets.decrypt(raw); }
     catch { throw Error('无法解密智能识别凭据，请重新保存'); }
+    if (this.adapters.secrets.needsMigration?.(raw)) {
+      const next = { ...this.config, credential: this.adapters.secrets.encrypt(plain).toString('base64') };
+      writeFileAtomic(join(this.directory, 'config.json'), JSON.stringify(next, null, 2) + '\n');
+      this.config = next;
+    }
+    return plain;
   }
 }
 

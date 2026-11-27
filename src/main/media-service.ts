@@ -5,6 +5,7 @@ import { DEFAULT_OPENAI_CONNECTION_ID, DEFAULT_TRANSLATION_MODEL, validImageOpti
 import type { Preset, Settings } from '../shared/contracts';
 import type { VisionServiceConfig } from '../shared/intelligence';
 import { writeFileAtomic } from './files';
+import type { SecretBox } from './local-secrets';
 
 /** Appearance comes from the host's current settings and is never stored with image jobs. */
 export interface MediaServiceState { jobs: MediaJob[]; reference: MediaReference | null }
@@ -18,8 +19,8 @@ export interface ChatCompletionMessage {
 }
 
 export interface MediaServiceAdapters {
-  /** The host supplies Electron safeStorage; no credential crosses into the renderer. */
-  secrets: { available(): boolean; encrypt(value: string): Buffer; decrypt(value: Buffer): string };
+  /** Local 0600 key encryption (with one-time legacy safeStorage migration); no credential crosses into the renderer. */
+  secrets: SecretBox;
   normalizeImage(buffer: Buffer): NormalizedMediaImage;
   changed: (state: MediaServiceState) => void;
   references?: () => { presets: readonly Preset[]; translation: Settings['translation']; vision: Settings['vision']; defaultApiChat?: Settings['defaultApiChat'] };
@@ -458,9 +459,35 @@ export class MediaService {
   }
   private decryptCredential(config: SavedConnection): string | undefined {
     if (!config.credential) return undefined;
-    if (!this.adapters.secrets.available()) throw Error('系统安全存储不可用，无法读取 API 密钥');
-    try { return this.adapters.secrets.decrypt(Buffer.from(config.credential, 'base64')); }
+    if (!this.adapters.secrets.available()) throw Error('本地凭据存储不可用，无法读取 API 密钥');
+    const raw = Buffer.from(config.credential, 'base64');
+    let plain: string;
+    try { plain = this.adapters.secrets.decrypt(raw); }
     catch { throw Error('无法解密 API 密钥，请在设置中重新保存'); }
+    if (this.adapters.secrets.needsMigration?.(raw)) {
+      this.migrateLegacyCredentials(config.id, plain);
+    }
+    return plain;
+  }
+  private migrateLegacyCredentials(unlockedId: string, unlockedPlain: string): void {
+    let changed = false;
+    const migrated = this.config.connections.map(item => {
+      if (!item.credential) return item;
+      if (item.id === unlockedId) {
+        changed = true;
+        return { ...item, credential: this.adapters.secrets.encrypt(unlockedPlain).toString('base64') };
+      }
+      const raw = Buffer.from(item.credential, 'base64');
+      if (!this.adapters.secrets.needsMigration?.(raw)) return item;
+      try {
+        const plain = this.adapters.secrets.decrypt(raw);
+        changed = true;
+        return { ...item, credential: this.adapters.secrets.encrypt(plain).toString('base64') };
+      } catch {
+        return item;
+      }
+    });
+    if (changed) this.persistConnections(migrated);
   }
   private validateConfig(input: MediaConfigInput) {
     if (!input || typeof input.baseURL !== 'string') throw Error('图片服务配置无效');

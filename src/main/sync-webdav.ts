@@ -105,7 +105,6 @@ export class WebDavSyncService {
     this.saved = next; this.persist(); this.scheduleAutoSync(); return this.config();
   }
   private savePassword(password: string) {
-    if (safeStorage.isEncryptionAvailable()) { writeFileAtomic(this.path('webdav-secret.json'), JSON.stringify({ mode: 'system', value: safeStorage.encryptString(password).toString('base64') })); rmSync(this.path('webdav-secret.key'), { force: true }); return; }
     const keyPath = this.path('webdav-secret.key'), key = existsSync(keyPath) ? readFileSync(keyPath) : randomBytes(32);
     writeFileAtomic(keyPath, key);
     const iv = randomBytes(12), cipher = createCipheriv('aes-256-gcm', key, iv), encrypted = Buffer.concat([cipher.update(password, 'utf8'), cipher.final()]);
@@ -115,7 +114,11 @@ export class WebDavSyncService {
     if (!existsSync(this.path('webdav-secret.json'))) return '';
     try {
       const secret = JSON.parse(readFileSync(this.path('webdav-secret.json'), 'utf8'));
-      if (secret.mode === 'system') return safeStorage.decryptString(Buffer.from(secret.value, 'base64'));
+      if (secret.mode === 'system') {
+        const plain = safeStorage.decryptString(Buffer.from(secret.value, 'base64'));
+        this.savePassword(plain);
+        return plain;
+      }
       if (secret.mode !== 'local') throw Error();
       const cipher = createDecipheriv('aes-256-gcm', readFileSync(this.path('webdav-secret.key')), Buffer.from(secret.iv, 'base64'));
       cipher.setAuthTag(Buffer.from(secret.tag, 'base64'));

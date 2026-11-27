@@ -15,7 +15,6 @@ import {
   dialog,
   shell,
   systemPreferences,
-  safeStorage,
   nativeTheme
 } from 'electron';
 import type { IpcMainInvokeEvent, NativeImage, Rectangle, WebContents } from 'electron';
@@ -30,6 +29,7 @@ import { prewarmNativeCapture } from './capture/native';
 import { readLocalImage } from './capture/local-images';
 import { Images } from './images';
 import { applicationIcon } from './app-icons';
+import { createLocalSecrets } from './local-secrets';
 import { MediaWindow } from './media-window';
 import { SettingsWindow } from './settings-window';
 import {
@@ -1941,11 +1941,7 @@ async function boot() {
   });
 
   intelligence = new IntelligenceService(visionDirectory, {
-    secrets: {
-      available: () => safeStorage.isEncryptionAvailable(),
-      encrypt: value => safeStorage.encryptString(value),
-      decrypt: value => safeStorage.decryptString(value)
-    },
+    secrets: createLocalSecrets(app.getPath('userData')),
     mediaConnection: () => media.service.connection(),
     mediaCredential: () => media.service.credential(),
     mediaService: media.service,
