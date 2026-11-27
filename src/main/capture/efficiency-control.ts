@@ -125,7 +125,9 @@ export class CaptureEfficiencyControl {
   }
   private matches(area: SuccessfulCaptureArea) { return this.adapter.displays().some(display => sameCaptureDisplay(area.display, display)); }
   private publish(update: Partial<CaptureEfficiencyState>) {
-    this.current = { ...this.current, ...update };
+    const next = { ...this.current, ...update };
+    if (next.phase === this.current.phase && next.remaining === this.current.remaining && next.error === this.current.error) return;
+    this.current = next;
     if (!this.disposed) for (const listener of this.listeners) listener(this.state);
   }
   private tick(pending: PendingCapture) {

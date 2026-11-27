@@ -4,7 +4,7 @@ import { regionPixels,regionPoints,validPixelRegion } from '../../shared/region-
 import { validateRegionPreset,type RegionPreset,type CustomCaptureRequest } from '../../shared/capture-regions';
 import { assertPng, contentImage, decorateScreenshot, copyFile, copyImage, copyPath, copyPng, decodeFrameImage, deliverImage, encodeScreenshot, exportMode, flattenBackground, runAfterSaveAction, saveAutomaticScreenshot } from './output';
 import { validateAnnotationMemory, type AnnotationStyleMemory, type ScreenshotSettings, type ScreenshotOutputFormat, type ScreenshotExportContentMode } from '../../shared/screenshot-settings';
-import { app, BrowserWindow, dialog, ipcMain, nativeImage, screen, shell, systemPreferences } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, nativeImage, powerMonitor, screen, shell, systemPreferences } from 'electron';
 import type { IpcMainEvent, IpcMainInvokeEvent, NativeImage } from 'electron';
 import { join } from 'node:path';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
@@ -59,6 +59,8 @@ export class CaptureManager {
   private native: NativeCapture;
   private screenFrame: NativeFrame | null=null;
   private displayFrames=new Map<number,{display:Electron.Display;frame:NativeFrame}>();
+  private pendingDisplayCaptures=new Map<number,Promise<{display:Electron.Display;frame:NativeFrame}|null>>();
+  private targetSwitchDisplayId: number | null=null;
   private ownedFrames=new Set<string>();
   private pixelSources=new Map<string,{frame:NativeFrame;rect?:CaptureRect}>();
   private handoff: (()=>Promise<void>) | null=null;
@@ -98,9 +100,10 @@ export class CaptureManager {
       return request.signal.aborted||!acquired?null:{};
     }
   },area=>{this.regionsStore.remember(area);if(this.customRequest?.presetId)this.regionsStore.place(this.customRequest.presetId,area);});
+  private systemResume=()=>{if(this.screenPermission||systemPreferences.getMediaAccessStatus('screen')==='granted')this.native.invalidate();};
   private displayAdded=()=>{this.native.invalidate();};
-  private displayRemoved=(_event:Electron.Event,display:Electron.Display)=>{if(display.id===this.displayId||this.displayFrames.has(display.id))this.displayChanged();else this.native.invalidate();};
-  private displayMetrics=(_event:Electron.Event,display:Electron.Display,metrics:string[])=>{if(metrics.some(metric=>['bounds','scaleFactor','rotation'].includes(metric))){if(display.id===this.displayId||this.displayFrames.has(display.id))this.displayChanged();else this.native.invalidate();}};
+  private displayRemoved=(_event:Electron.Event,display:Electron.Display)=>{if(display.id===this.displayId||this.displayFrames.has(display.id)||this.pendingDisplayCaptures.has(display.id))this.displayChanged();else this.native.invalidate();};
+  private displayMetrics=(_event:Electron.Event,display:Electron.Display,metrics:string[])=>{if(metrics.some(metric=>['bounds','scaleFactor','rotation'].includes(metric))){if(display.id===this.displayId||this.displayFrames.has(display.id)||this.pendingDisplayCaptures.has(display.id))this.displayChanged();else this.native.invalidate();}};
   private displayChanged(){
     this.native.invalidate();
     if(this.state?.phase==='selecting'){this.cancel();return;}
@@ -116,11 +119,12 @@ export class CaptureManager {
     this.regionsStore=new RegionStore(join(app.getPath('userData'),'capture-regions.json'),()=>this.settings().rememberRegionAcrossLaunches);
     if(this.regionsStore.last)this.efficiency.restoreArea(this.regionsStore.last);
     this.ax=nativeAx();
-    this.native=loadNativeCapture(event=>this.nativeEvent(event));
+    const initialAppearance=this.nativeAppearanceConfig();
+    this.appearanceKey=initialAppearance.key;
+    this.native=loadNativeCapture(event=>this.nativeEvent(event),initialAppearance.settings,initialAppearance.screenshot);
     this.detection=new CandidateDetection({native:this.native,ax:this.ax,state:()=>this.state,bounds:()=>this.bounds});
     this.recording=new RecordingCapture({native:this.native,ax:this.ax,settings,active:()=>this.active,before,after,configureNativeAppearance:()=>this.configureNativeAppearance(),candidateWindows:()=>this.candidateWindows()});
     this.screenPermission=systemPreferences.getMediaAccessStatus('screen')==='granted';
-    this.configureNativeAppearance();
     this.history=new CaptureHistoryStore(join(app.getPath('userData'),'capture-history'),()=>this.settings().history);
     this.pins=new PinManager({...external,image:receive,text:receiveText,suppress:()=>this.after(),changed,preferences:()=>this.settings(),generalSettings:()=>this.appearance(),saveAnnotationMemory:memory=>this.saveAnnotationMemory(memory),canEdit:()=>!this.active,intelligence:()=>this.intelligence(),saveWorkspaceSettings:pinWorkspace=>this.savePreferences({...this.settings(),pinWorkspace}),recordHistory:async(document,id)=>{await this.history.add(document,{id,captureKind:'pin'});}});
     const owns=(e:IpcMainEvent|IpcMainInvokeEvent)=>fromMainFrame(e,this.cachedWindow);
@@ -165,9 +169,10 @@ export class CaptureManager {
     screen.on('display-added',this.displayAdded);
     screen.on('display-removed',this.displayRemoved);
     screen.on('display-metrics-changed',this.displayMetrics);
+    powerMonitor.on('resume',this.systemResume);
+    powerMonitor.on('unlock-screen',this.systemResume);
     app.on('did-resign-active',this.appVisibility);
     app.on('did-become-active',this.appVisibility);
-    this.native.invalidate();
   }
   /** Keep the recent editor warm; idle sleep can release its renderer independently of capture. */
   private prepareWindow():Promise<BrowserWindow>{
@@ -228,7 +233,7 @@ export class CaptureManager {
       this.suspended={directory,bounds:win!.getBounds(),sources};
       this.win=null;this.cachedWindow=null;this.windowReady=null;this.presented=false;
       win!.destroy();this.native.hide();for(const id of this.ownedFrames)this.native.release(id);
-      this.ownedFrames.clear();this.displayFrames.clear();this.pixelSources.clear();this.screenFrame=null;this.image=null;this.imageTask=null;this.imageLoader=null;this.ocr.reset();
+      this.ownedFrames.clear();this.displayFrames.clear();this.pendingDisplayCaptures.clear();this.targetSwitchDisplayId=null;this.pixelSources.clear();this.screenFrame=null;this.image=null;this.imageTask=null;this.imageLoader=null;this.ocr.reset();
       delete s.checkpoint;this.idle.active(true);
       console.info('[memory] editor sleeping',s.id);
       this.changed();
@@ -264,7 +269,8 @@ export class CaptureManager {
   }
   closeFocused(){if(this.native.snapshot().focused){this.cancel();return true;}if(this.pins.closeFocused())return true;if(this.win&&BrowserWindow.getFocusedWindow()===this.win){this.win.close();return true;}return false;}
   supportedLanguages(): string[] { return visionOCR().supportedLanguages(); }
-  private configureNativeAppearance(){const settings=this.appearance(),{includeCursor,showCrosshair,showLoupeGrid,loupeMagnification,loupeColorFormat}=this.settings(),screenshot={includeCursor,showCrosshair,showLoupeGrid,loupeMagnification,loupeColorFormat};const key=JSON.stringify({fonts:settings.fonts,importedFonts:settings.importedFonts,...screenshot});if(key!==this.appearanceKey){this.appearanceKey=key;updateNativeAppearance(this.native,settings,screenshot);}}
+  private nativeAppearanceConfig(){const settings=this.appearance(),{includeCursor,showCrosshair,showLoupeGrid,loupeMagnification,loupeColorFormat}=this.settings(),screenshot={includeCursor,showCrosshair,showLoupeGrid,loupeMagnification,loupeColorFormat};return {settings,screenshot,key:JSON.stringify({fonts:settings.fonts,importedFonts:settings.importedFonts,...screenshot})};}
+  private configureNativeAppearance(){const {settings,screenshot,key}=this.nativeAppearanceConfig();if(key!==this.appearanceKey){this.appearanceKey=key;updateNativeAppearance(this.native,settings,screenshot);}}
   private assertCaptureDisplay(){if(!this.captureDisplay||!screen.getAllDisplays().some(display=>sameCaptureDisplay(this.captureDisplay!,bindDisplay(display))))throw new CaptureReselectRequiredError();}
   async start(mode:CaptureMode='area',request?:{area?:SuccessfulCaptureArea;signal:AbortSignal;custom?:CustomCaptureRequest}) {
     if(this.recording.busy)throw Error('请先停止当前录制');
@@ -312,34 +318,31 @@ export class CaptureManager {
       const exclude=excludedCaptureWindows(this.native);this.timing.queued=performance.now()-this.startedAt;
       const includeCursor=this.settings().includeCursor;
       const interactiveMulti=!custom&&!request?.area&&mode!=='screen';
-      const targetDisplays=interactiveMulti?screen.getAllDisplays():[display];
-      const settled=await Promise.allSettled(targetDisplays.map(async d=>({display:d,frame:await this.native.capture({displayId:d.id,bounds:d.bounds,includeCursor,exclude})})));
-      if(this.disposed||epoch!==this.epoch){for(const entry of settled)if(entry.status==='fulfilled')this.native.release(entry.value.frame.id);return false;}
+      const otherDisplays=interactiveMulti?screen.getAllDisplays().filter(d=>d.id!==display.id):[];
+      const frame=await this.native.capture({displayId:display.id,bounds:display.bounds,includeCursor,exclude});
+      if(this.disposed||epoch!==this.epoch){this.native.release(frame.id);return false;}
       this.displayFrames.clear();
-      for(const entry of settled){
-        if(entry.status==='fulfilled'){
-          this.ownedFrames.add(entry.value.frame.id);
-          this.displayFrames.set(entry.value.display.id,entry.value);
-        }
-      }
-      const cursorDisplay=interactiveMulti?screen.getDisplayNearestPoint(screen.getCursorScreenPoint()):display;
-      const activeEntry=this.displayFrames.get(cursorDisplay.id)??this.displayFrames.get(display.id);
-      if(!activeEntry){
-        const firstFailure=settled.find((entry):entry is PromiseRejectedResult=>entry.status==='rejected');
-        throw firstFailure?.reason??Error('屏幕捕获失败，请确认桌面已解锁');
-      }
-      const activeDisplay=activeEntry.display,frame=activeEntry.frame;
-      this.captureDisplay=bindDisplay(activeDisplay);
-      this.displayId=activeDisplay.id;
-      this.bounds=activeDisplay.bounds;
+      this.pendingDisplayCaptures.clear();
+      this.targetSwitchDisplayId=null;
+      this.ownedFrames.add(frame.id);
+      this.displayFrames.set(display.id,{display,frame});
+      this.captureDisplay=bindDisplay(display);
+      this.displayId=display.id;
+      this.bounds=display.bounds;
       this.assertCaptureDisplay();this.screenFrame=frame;
       this.timing.captured=performance.now()-this.startedAt;this.timing.capture=frame.captureMs;this.timing.nativeQueue=frame.queueMs;this.timing.nativeCompletion=frame.completionMs;this.timing.nativeWork=frame.workMs;
       const {candidates,windows}=this.detection.begin(mode==='rect'||mode==='screen'||request?.area?[]:this.candidateWindows(),mode!=='rect');
       Object.assign(this.state,{width:this.bounds.width,height:this.bounds.height,pixelWidth:frame.width,pixelHeight:frame.height,candidates,windows});
-      if(custom){if(custom.width>frame.width||custom.height>frame.height)throw Error('预设尺寸超过此显示器，请换显示器或编辑尺寸');if(bound){await this.select(bound.rect);return true;}this.native.show({frameId:frame.id,session:id,mode:'rect',windows:[],candidates:[],fixedSize:{width:custom.width*this.bounds.width/frame.width,height:custom.height*this.bounds.height/frame.height},displayId:activeDisplay.id,allowDisplaySwitch:false});return true;}
+      if(custom){if(custom.width>frame.width||custom.height>frame.height)throw Error('预设尺寸超过此显示器，请换显示器或编辑尺寸');if(bound){await this.select(bound.rect);return true;}this.native.show({frameId:frame.id,session:id,mode:'rect',windows:[],candidates:[],fixedSize:{width:custom.width*this.bounds.width/frame.width,height:custom.height*this.bounds.height/frame.height},displayId:display.id,allowDisplaySwitch:false});return true;}
       if(request?.area){await this.select(request.area.rect);return true;}
       if(mode==='screen'){this.state.captureKind='screen';await this.select({x:0,y:0,width:this.bounds.width,height:this.bounds.height},false);return true;}
-      this.native.show({frameId:frame.id,session:id,mode:this.state.mode!,windows,candidates,displayId:activeDisplay.id,allowDisplaySwitch:this.displayFrames.size>1});return true;
+      this.native.show({frameId:frame.id,session:id,mode:this.state.mode!,windows,candidates,displayId:display.id,allowDisplaySwitch:otherDisplays.length>0});
+      if(otherDisplays.length){
+        this.prefetchOtherDisplays(otherDisplays,{epoch,sessionId:id,includeCursor,exclude});
+        const cursorNow=screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+        if(cursorNow.id!==display.id&&this.pendingDisplayCaptures.has(cursorNow.id))this.switchDisplay(cursorNow.id);
+      }
+      return true;
     } catch(error){if(this.disposed||epoch!==this.epoch)return false;this.screenPermission=systemPreferences.getMediaAccessStatus('screen')==='granted';this.cancel(true);throw error;}
     finally{request?.signal.removeEventListener('abort',abort);this.busy=false;}
   }
@@ -391,13 +394,36 @@ export class CaptureManager {
     for(const id of new Set([s.imageFrame,s.backdropFrame]))if(id)this.dropSource(id);
     this.pendingCopy=false;
     Object.assign(s,{phase:'selecting',backdropFrame:undefined,checkpoint:undefined,copyIntent:undefined,outputError:undefined,outputStatus:undefined,editableRegion:undefined,annotations:undefined,width:this.bounds.width,height:this.bounds.height,pixelWidth:frame.width,pixelHeight:frame.height,selection:null,imageFrame:undefined,placement:undefined,mode:s.captureKind==='rect'?'rect':'area'});
-    this.publish();this.native.show({frameId:frame.id,session:s.id,mode:s.mode!,windows:[],candidates:[],displayId:this.displayId??undefined,allowDisplaySwitch:this.displayFrames.size>1});
+    this.targetSwitchDisplayId=null;
+    this.publish();this.native.show({frameId:frame.id,session:s.id,mode:s.mode!,windows:[],candidates:[],displayId:this.displayId??undefined,allowDisplaySwitch:this.canSwitchDisplay()});
   }
-  private switchDisplay(displayId:number){
-    const s=this.state;
-    if(!s||s.phase!=='selecting'||displayId===this.displayId)return;
-    const entry=this.displayFrames.get(displayId);
-    if(!entry)return;
+  private canSwitchDisplay(){return this.displayFrames.size>1||this.pendingDisplayCaptures.size>0;}
+  private prefetchOtherDisplays(displays:Electron.Display[],context:{epoch:number;sessionId:string;includeCursor:boolean;exclude:number[]}){
+    for(const other of displays){
+      let task!:Promise<{display:Electron.Display;frame:NativeFrame}|null>;
+      task=(async()=>{
+        try{
+          const frame=await this.native.capture({displayId:other.id,bounds:other.bounds,includeCursor:context.includeCursor,exclude:context.exclude});
+          const s=this.state;
+          if(this.disposed||this.suspended||context.epoch!==this.epoch||s?.id!==context.sessionId||(s.phase!=='selecting'&&s.phase!=='result')){
+            this.native.release(frame.id);
+            return null;
+          }
+          const entry={display:other,frame};
+          this.ownedFrames.add(frame.id);
+          this.displayFrames.set(other.id,entry);
+          return entry;
+        }catch(error){
+          console.warn('[capture] background display capture failed',other.id,(error as Error).message);
+          return null;
+        }finally{
+          if(this.pendingDisplayCaptures.get(other.id)===task)this.pendingDisplayCaptures.delete(other.id);
+        }
+      })();
+      this.pendingDisplayCaptures.set(other.id,task);
+    }
+  }
+  private applyDisplaySwitch(s:ScreenshotState,entry:{display:Electron.Display;frame:NativeFrame}){
     this.detection.stop();
     this.captureDisplay=bindDisplay(entry.display);
     this.displayId=entry.display.id;
@@ -405,7 +431,24 @@ export class CaptureManager {
     this.screenFrame=entry.frame;
     const {candidates,windows}=this.detection.begin(s.mode==='rect'?[]:this.candidateWindows(),s.mode!=='rect');
     Object.assign(s,{width:this.bounds.width,height:this.bounds.height,pixelWidth:entry.frame.width,pixelHeight:entry.frame.height,candidates,windows});
-    this.native.show({frameId:entry.frame.id,session:s.id,mode:s.mode!,windows,candidates,displayId:entry.display.id,allowDisplaySwitch:this.displayFrames.size>1});
+    this.native.show({frameId:entry.frame.id,session:s.id,mode:s.mode!,windows,candidates,displayId:entry.display.id,allowDisplaySwitch:this.canSwitchDisplay()});
+  }
+  private switchDisplay(displayId:number){
+    const s=this.state;
+    if(!s||s.phase!=='selecting')return;
+    this.targetSwitchDisplayId=displayId;
+    if(displayId===this.displayId)return;
+    const entry=this.displayFrames.get(displayId);
+    if(entry){this.applyDisplaySwitch(s,entry);return;}
+    const pending=this.pendingDisplayCaptures.get(displayId);
+    if(!pending)return;
+    const epoch=this.epoch;
+    void pending.then(resolved=>{
+      if(!resolved||this.disposed||epoch!==this.epoch||this.state!==s||s.phase!=='selecting')return;
+      if(this.targetSwitchDisplayId!==displayId||this.displayId===displayId)return;
+      if(screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).id!==displayId)return;
+      this.applyDisplaySwitch(s,this.displayFrames.get(displayId)??resolved);
+    });
   }
   private refreshPixelReferences(){
     const s=this.state;if(!s)return;
@@ -440,7 +483,7 @@ export class CaptureManager {
     if(event.type==='copy'){this.pendingCopy=true;if(s.phase==='result'&&this.presented){this.pendingCopy=false;s.copyIntent=(s.copyIntent??0)+1;this.publish();}return;}
     if(event.type==='last'){const area=this.efficiency.rememberedArea;if(area&&this.captureDisplay&&sameCaptureDisplay(area.display,this.captureDisplay))void this.select(area.rect).catch(error=>this.native.update({session:s.id,message:error.message}));else this.native.update({session:s.id,message:'上次区域不在当前显示器，请重新选择'});return;}
     if(event.type==='shown'){
-      this.timing.nativeReady=performance.now()-this.startedAt;console.info('[capture-timing]',JSON.stringify(this.timing));
+      if(!this.timing.nativeReady){this.timing.nativeReady=performance.now()-this.startedAt;console.info('[capture-timing]',JSON.stringify(this.timing));}
       // Native selection is already interactive. Prepare the editor in a later main-loop turn.
       setImmediate(()=>{if(this.state===s&&Object.values(this.preferences.actions).some(action=>action.show))void this.prepareWindow().catch(error=>console.warn('[memory] editor preparation',error.message));});
       void this.detection.start(this.screenFrame).catch(error=>console.warn('[capture-detection]',error));return;
@@ -509,7 +552,7 @@ export class CaptureManager {
       setWindowPresence(win,false);win.setMinimumSize(0,0);win.setResizable(false);win.setMovable(false);win.setAlwaysOnTop(true,'screen-saver');win.setVisibleOnAllWorkspaces(true,{visibleOnFullScreen:true});win.setFocusable(false);win.setBounds(controls);win.setBackgroundColor('#141413');this.publish();win.showInactive();
       for(const id of new Set([s.imageFrame,s.backdropFrame]))if(id)this.dropSource(id);s.imageFrame=undefined;s.backdropFrame=undefined;s.imageCrop=undefined;
       for(const entry of this.displayFrames.values()){this.native.release(entry.frame.id);this.ownedFrames.delete(entry.frame.id);}
-      this.displayFrames.clear();
+      this.displayFrames.clear();this.pendingDisplayCaptures.clear();this.targetSwitchDisplayId=null;
       this.native.release(frame.id);this.ownedFrames.delete(frame.id);this.screenFrame=null;
       this.publish();
       if(session.metadata.status==='limit')void this.finishScroll('已达到尺寸上限，结果已保留').catch(error=>this.scrollError(error));else session.resume();
@@ -622,11 +665,16 @@ export class CaptureManager {
     // Start reading the bound source now; later selection/scroll transitions may replace the loader.
     const original=shouldOutput||preferences.history.enabled?this.originalImage():null;
     original?.catch(()=>{});
-    if(preferences.history.enabled){
+    const recordHistory=()=>{
+      if(!original||!preferences.history.enabled)return;
       const meta={id:s.id,captureKind:s.captureKind};
-      void original!.then(image=>this.history.add({...imageDocument(image),pixelScale},meta)).catch(error=>this.notice('截图历史保存失败：'+(error as Error).message));
-    }
-    const execute=()=>{if(!original||!shouldOutput)return;void original.then(image=>this.automaticResult(s,image,preferences,actions,pixelScale,editId)).catch(error=>{if(this.state===s&&s.editId===editId){s.outputError=(error as Error).message;this.publish();}else this.notice((error as Error).message);});};
+      void original.then(image=>this.history.add({...imageDocument(image),pixelScale},meta)).catch(error=>this.notice('截图历史保存失败：'+(error as Error).message));
+    };
+    const execute=()=>{
+      recordHistory();
+      if(!original||!shouldOutput)return;
+      void original.then(image=>this.automaticResult(s,image,preferences,actions,pixelScale,editId)).catch(error=>{if(this.state===s&&s.editId===editId){s.outputError=(error as Error).message;this.publish();}else this.notice((error as Error).message);});
+    };
     if(actions.show){this.configureResult();this.automaticReady=execute;this.publish();}
     else{this.win?.hide();this.presented=false;execute();}
   }
@@ -735,7 +783,7 @@ export class CaptureManager {
     throw Error('不支持的截图操作');
   }
   private dropSource(id:string){const source=this.pixelSources.get(id);this.pixelSources.delete(id);if(source&&!Array.from(this.pixelSources.values()).some(value=>value.frame.id===source.frame.id)&&this.screenFrame?.id!==source.frame.id&&!Array.from(this.displayFrames.values()).some(entry=>entry.frame.id===source.frame.id)){this.native.release(source.frame.id);this.ownedFrames.delete(source.frame.id);}}
-  private release(restore=false){this.historyId=undefined;this.historyOCR=undefined;this.scrollRequested=false;this.sourceApp='';this.pendingCopy=false;this.customRequest=undefined;const restoreWindow=restore&&this.restoreWindow;this.restoreWindow=false;this.checkpointReply?.(null);this.checkpointReply=null;if(this.suspended){void rm(this.suspended.directory,{recursive:true,force:true});this.suspended=null;}this.native.hide();this.handoff=null;this.grabbing=false;this.imageTask=null;this.imageLoader=null;for(const id of this.ownedFrames)this.native.release(id);this.ownedFrames.clear();this.displayFrames.clear();this.pixelSources.clear();this.screenFrame=null;this.automaticReady=null;this.completedEdit=null;this.scroll?.dispose();this.scroll=null;this.scrollFinishing=false;this.scrollEditing=false;this.epoch++;this.detection.release();this.ocr.reset();this.state=null;this.image=null;this.editorKey=null;this.localSource=null;this.captureDisplay=null;this.displayId=null;this.win=null;this.presented=false;if(this.cachedWindow&&!this.cachedWindow.isDestroyed()){setWindowPresence(this.cachedWindow,false);this.cachedWindow.hide();this.cachedWindow.webContents.send('screenshot:changed',null);}this.updateIdle();this.after(restoreWindow);}
+  private release(restore=false){this.historyId=undefined;this.historyOCR=undefined;this.scrollRequested=false;this.sourceApp='';this.pendingCopy=false;this.customRequest=undefined;const restoreWindow=restore&&this.restoreWindow;this.restoreWindow=false;this.checkpointReply?.(null);this.checkpointReply=null;if(this.suspended){void rm(this.suspended.directory,{recursive:true,force:true});this.suspended=null;}this.native.hide();this.handoff=null;this.grabbing=false;this.imageTask=null;this.imageLoader=null;for(const id of this.ownedFrames)this.native.release(id);this.ownedFrames.clear();this.displayFrames.clear();this.pendingDisplayCaptures.clear();this.targetSwitchDisplayId=null;this.pixelSources.clear();this.screenFrame=null;this.automaticReady=null;this.completedEdit=null;this.scroll?.dispose();this.scroll=null;this.scrollFinishing=false;this.scrollEditing=false;this.epoch++;this.detection.release();this.ocr.reset();this.state=null;this.image=null;this.editorKey=null;this.localSource=null;this.captureDisplay=null;this.displayId=null;this.win=null;this.presented=false;if(this.cachedWindow&&!this.cachedWindow.isDestroyed()){setWindowPresence(this.cachedWindow,false);this.cachedWindow.hide();this.cachedWindow.webContents.send('screenshot:changed',null);}this.updateIdle();this.after(restoreWindow);}
   cancel(restore=false){this.release(restore);}
-  dispose(){this.recording.dispose();this.disposed=true;this.idle.dispose();app.off('did-resign-active',this.appVisibility);app.off('did-become-active',this.appVisibility);this.efficiency.dispose();this.cancel();this.cachedWindow?.destroy();this.pins.dispose();screen.removeListener('display-added',this.displayAdded);screen.removeListener('display-removed',this.displayRemoved);screen.removeListener('display-metrics-changed',this.displayMetrics);for(const name of ['screenshot:region','screenshot:last-region','screenshot:clear-region','screenshot:start-scroll','screenshot:save-region-preset','screenshot:checkpoint','screenshot:save-annotation-memory','screenshot:pixels','screenshot:state','screenshot:action','screenshot:export','screenshot:scroll-action'])ipcMain.removeHandler(name);for(const name of ['screenshot:load-error','screenshot:ready'])ipcMain.removeAllListeners(name);this.stopEditorServices();}
+  dispose(){this.recording.dispose();this.disposed=true;this.idle.dispose();app.off('did-resign-active',this.appVisibility);app.off('did-become-active',this.appVisibility);powerMonitor.removeListener('resume',this.systemResume);powerMonitor.removeListener('unlock-screen',this.systemResume);this.efficiency.dispose();this.cancel();this.cachedWindow?.destroy();this.pins.dispose();screen.removeListener('display-added',this.displayAdded);screen.removeListener('display-removed',this.displayRemoved);screen.removeListener('display-metrics-changed',this.displayMetrics);for(const name of ['screenshot:region','screenshot:last-region','screenshot:clear-region','screenshot:start-scroll','screenshot:save-region-preset','screenshot:checkpoint','screenshot:save-annotation-memory','screenshot:pixels','screenshot:state','screenshot:action','screenshot:export','screenshot:scroll-action'])ipcMain.removeHandler(name);for(const name of ['screenshot:load-error','screenshot:ready'])ipcMain.removeAllListeners(name);this.stopEditorServices();}
 }

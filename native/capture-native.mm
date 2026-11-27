@@ -4,9 +4,11 @@
 #import <CoreText/CoreText.h>
 #import <CoreImage/CoreImage.h>
 #include <node_api.h>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <string>
 #include <cmath>
@@ -15,11 +17,18 @@
 // All AppKit and frame-store mutations run on Electron's AppKit thread. Expensive
 // capture/color conversion runs on workers; no JS callback participates in dragging.
 static napi_threadsafe_function events=nullptr;
-static SCShareableContent *content=nil;
-static NSString *contentFailure=nil;
+static SCShareableContent *cachedContent=nil;
+static NSString *cachedContentFailure=nil;
 static std::mutex contentMutex;
+static std::condition_variable contentCv;
+static bool contentRefreshing=false;
+static uint64_t contentEpoch=0;
+static std::unordered_set<uint32_t> knownAbsentExcludes;
+static std::unordered_set<std::string> registeredFonts;
 static std::unordered_map<std::string,std::shared_ptr<struct Frame>> frames;
 static double now(){return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();}
+static CGColorSpaceRef srgbColorSpace(){static CGColorSpaceRef space=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);return space;}
+static CIContext* sharedCIContext(){static CIContext* ctx=nil;static dispatch_once_t once;dispatch_once(&once,^{ctx=[CIContext contextWithOptions:@{kCIContextCacheIntermediates:@NO}];});return ctx;}
 struct Frame{CGImageRef image=nullptr;CGRect bounds;double scale=1,hostTimeMs=0;~Frame(){if(image)CGImageRelease(image);}};
 static NSString* text(napi_env e,napi_value v){size_t n=0;napi_get_value_string_utf8(e,v,nullptr,0,&n);std::string s(n+1,'\0');napi_get_value_string_utf8(e,v,s.data(),s.size(),&n);return [NSString stringWithUTF8String:s.c_str()];}
 static napi_value js(napi_env e,NSString*s){napi_value v;napi_create_string_utf8(e,s.UTF8String,NAPI_AUTO_LENGTH,&v);return v;}
@@ -33,7 +42,56 @@ static CGRect rect(NSDictionary*d){return CGRectMake([d[@"x"] doubleValue],[d[@"
 static NSDictionary* dictRect(CGRect r){return @{@"x":@(r.origin.x),@"y":@(r.origin.y),@"width":@(r.size.width),@"height":@(r.size.height)};}
 static void emit(NSDictionary*d){if(!events)return;auto*p=new CFTypeRef((__bridge_retained CFTypeRef)d);if(napi_call_threadsafe_function(events,p,napi_tsfn_nonblocking)!=napi_ok){CFRelease(*p);delete p;}}
 static void deliver(napi_env e,napi_value fn,void*,void*data){auto*p=(CFTypeRef*)data;NSDictionary*d=CFBridgingRelease(*p);delete p;if(!e)return;NSData*bytes=[NSJSONSerialization dataWithJSONObject:d options:0 error:nil];napi_value global,J,parse,s,out;napi_get_global(e,&global);napi_get_named_property(e,global,"JSON",&J);napi_get_named_property(e,J,"parse",&parse);s=js(e,[[NSString alloc]initWithData:bytes encoding:NSUTF8StringEncoding]);napi_call_function(e,J,parse,1,&s,&out);napi_call_function(e,global,fn,1,&out,nullptr);}
-static SCShareableContent* getContent(bool refresh){std::lock_guard<std::mutex> lock(contentMutex);if(content&&!refresh&&content.displays.count)return content;dispatch_semaphore_t done=dispatch_semaphore_create(0);__block SCShareableContent* result=nil;[SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:NO completionHandler:^(SCShareableContent*c,NSError*error){contentFailure=error.localizedDescription;result=c;dispatch_semaphore_signal(done);}];dispatch_semaphore_wait(done,DISPATCH_TIME_FOREVER);if(result)content=result;return result;}
+static SCShareableContent* getContent(bool refresh,NSString** outFailure=nullptr,uint64_t* outEpoch=nullptr){
+ std::unique_lock<std::mutex> lock(contentMutex);
+ if(!refresh&&cachedContent&&cachedContent.displays.count){
+  if(outFailure)*outFailure=nil;
+  if(outEpoch)*outEpoch=contentEpoch;
+  return cachedContent;
+ }
+ uint64_t startEpoch=contentEpoch;
+ bool waited=false;
+ while(contentRefreshing){
+  waited=true;
+  contentCv.wait(lock,[]{return !contentRefreshing;});
+  if(cachedContent&&cachedContent.displays.count&&(!refresh||contentEpoch>startEpoch)){
+   if(outFailure)*outFailure=nil;
+   if(outEpoch)*outEpoch=contentEpoch;
+   return cachedContent;
+  }
+ }
+ if(waited&&!refresh){
+  if(outFailure)*outFailure=cachedContentFailure;
+  if(outEpoch)*outEpoch=contentEpoch;
+  return cachedContent;
+ }
+ contentRefreshing=true;
+ lock.unlock();
+ dispatch_semaphore_t done=dispatch_semaphore_create(0);
+ __block SCShareableContent* result=nil;
+ __block NSString* failure=nil;
+ [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES completionHandler:^(SCShareableContent*c,NSError*error){
+  failure=error.localizedDescription;
+  result=c;
+  dispatch_semaphore_signal(done);
+ }];
+ dispatch_semaphore_wait(done,DISPATCH_TIME_FOREVER);
+ lock.lock();
+ cachedContentFailure=failure;
+ if(result){
+  cachedContent=result;
+  contentEpoch++;
+  knownAbsentExcludes.clear();
+ }
+ uint64_t epoch=contentEpoch;
+ SCShareableContent* out=result?:(!refresh?cachedContent:nil);
+ contentRefreshing=false;
+ lock.unlock();
+ contentCv.notify_all();
+ if(outFailure)*outFailure=failure;
+ if(outEpoch)*outEpoch=epoch;
+ return out;
+}
 static NSColor* color(NSString*s,CGFloat alpha=1){unsigned n=0;[[NSScanner scannerWithString:[s stringByReplacingOccurrencesOfString:@"#" withString:@""]] scanHexInt:&n];return [NSColor colorWithSRGBRed:((n>>16)&255)/255.0 green:((n>>8)&255)/255.0 blue:(n&255)/255.0 alpha:alpha];}
 static NSFont* font(NSDictionary*theme,NSString*role,CGFloat size){for(NSString*name in theme[role]){NSFont*f=[NSFont fontWithName:name size:size];if(f)return f;}return [NSFont systemFontOfSize:size];}
 static CATextLayer* label(NSString*s,CGRect r,NSColor*c,NSFont*f){CATextLayer*l=[CATextLayer layer];l.frame=r;l.contentsScale=NSScreen.mainScreen.backingScaleFactor;l.string=[[NSAttributedString alloc]initWithString:s attributes:@{NSFontAttributeName:f,NSForegroundColorAttributeName:c}];return l;}
@@ -136,7 +194,14 @@ static void startDisplayMonitors(){
 -(void)button:(NSButton*)b{NSString*a=b.identifier;if(self.frozen&&![a isEqual:@"cancel"]&&![a isEqual:@"retry"])return;if([a isEqual:@"cancel"]){emit(@{@"type":@"cancel",@"session":self.session});return;}if([a isEqual:@"retry"]){emit(@{@"type":@"retry",@"session":self.session});return;}if([a isEqual:@"screen"]){self.frozen=YES;self.selected=self.bounds;[self buildGuide];[self update];emit(@{@"type":@"screen",@"session":self.session});return;}self.mode=a;self.chosen=nil;self.dragging=NO;self.pressed=NO;self.selected=CGRectZero;[self buildGuide];[self update];[self.window invalidateCursorRectsForView:self];emit(@{@"type":@"mode",@"session":self.session,@"mode":a});}
 -(NSButton*)makeButton:(NSString*)title action:(NSString*)action x:(CGFloat)x width:(CGFloat)w{
  NSButton*b=[[NSButton alloc]initWithFrame:NSMakeRect(x,5,w,28)];b.title=title;b.identifier=action;b.bordered=NO;b.target=self;b.action=@selector(button:);b.font=font(self.theme,@"uiFonts",12.5);b.contentTintColor=color(self.theme[@"on-ink"]);b.wantsLayer=YES;b.layer.cornerRadius=10;b.layer.backgroundColor=([self.mode isEqual:action]?color(self.theme[@"clay"]):color(self.theme[@"on-ink"],.08)).CGColor;
- NSString*icon=self.theme[@"icons"][action];if(icon){b.image=[[NSImage alloc]initWithContentsOfFile:icon];b.image.size=NSMakeSize(14,14);[b.image setTemplate:YES];b.imagePosition=NSImageLeft;b.imageScaling=NSImageScaleProportionallyDown;}
+ NSString*icon=self.theme[@"icons"][action];
+ if(icon){
+  static NSMutableDictionary<NSString*,NSImage*>* iconCache=nil;
+  if(!iconCache)iconCache=[NSMutableDictionary dictionary];
+  NSImage*img=iconCache[icon];
+  if(!img){img=[[NSImage alloc]initWithContentsOfFile:icon];if(img){img.size=NSMakeSize(14,14);[img setTemplate:YES];iconCache[icon]=img;}}
+  if(img){b.image=img;b.imagePosition=NSImageLeft;b.imageScaling=NSImageScaleProportionallyDown;}
+ }
  [b setAccessibilityLabel:title];[self.guide addSubview:b];return b;
 }
 -(void)buildGuide{
@@ -163,11 +228,11 @@ static void startDisplayMonitors(){
  // An odd source tile keeps the sampled pixel centered. Rasterize nearest-neighbor at Retina density;
  // CALayer's native render path can otherwise interpolate low-resolution contents despite its filter hint.
  NSInteger magnification=self.loupeMagnification,side=(NSInteger)ceil(136.0/magnification);if(side%2==0)side++;NSInteger radius=side/2;
- unsigned char tile[35*35*4]={0};CGColorSpaceRef space=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);CGContextRef ctx=CGBitmapContextCreate(tile,side,side,8,side*4,space,kCGImageAlphaPremultipliedLast|kCGBitmapByteOrder32Big);
+ unsigned char tile[35*35*4]={0};CGColorSpaceRef space=srgbColorSpace();CGContextRef ctx=CGBitmapContextCreate(tile,side,side,8,side*4,space,kCGImageAlphaPremultipliedLast|kCGBitmapByteOrder32Big);
  int x0=MAX(0,(int)px-(int)radius),y0=MAX(0,(int)py-(int)radius),x1=MIN((int)CGImageGetWidth(self.imageFrame->image),(int)px+(int)radius+1),y1=MIN((int)CGImageGetHeight(self.imageFrame->image),(int)py+(int)radius+1);CGImageRef crop=CGImageCreateWithImageInRect(self.imageFrame->image,CGRectMake(x0,y0,x1-x0,y1-y0));
  CGContextDrawImage(ctx,CGRectMake(x0-(int)px+radius,side-(y0-(int)py+radius)-(y1-y0),x1-x0,y1-y0),crop);CGImageRelease(crop);CGImageRef sample=CGBitmapContextCreateImage(ctx);
  CGFloat rasterScale=MAX(2,self.window.backingScaleFactor),extent=side*magnification*rasterScale;size_t rasterSize=llround(136*rasterScale);CGContextRef raster=CGBitmapContextCreate(nullptr,rasterSize,rasterSize,8,rasterSize*4,space,kCGImageAlphaPremultipliedLast|kCGBitmapByteOrder32Big);CGContextSetInterpolationQuality(raster,kCGInterpolationNone);CGContextDrawImage(raster,CGRectMake((rasterSize-extent)/2,(rasterSize-extent)/2,extent,extent),sample);CGImageRelease(sample);
- CGImageRef zoom=CGBitmapContextCreateImage(raster);CALayer*picture=self.loupe.sublayers[0];picture.contents=(__bridge id)zoom;picture.contentsScale=rasterScale;CGImageRelease(zoom);CGContextRelease(raster);CGContextRelease(ctx);CGColorSpaceRelease(space);
+ CGImageRef zoom=CGBitmapContextCreateImage(raster);CALayer*picture=self.loupe.sublayers[0];picture.contents=(__bridge id)zoom;picture.contentsScale=rasterScale;CGImageRelease(zoom);CGContextRelease(raster);CGContextRelease(ctx);
  size_t i=(radius*side+radius)*4;unsigned a=tile[i+3];unsigned r=a?MIN(255,tile[i]*255/a):0,g=a?MIN(255,tile[i+1]*255/a):0,b=a?MIN(255,tile[i+2]*255/a):0;NSString*hex=colorValue(r,g,b,@"hex");CALayer*chip=self.loupe.sublayers[2];chip.backgroundColor=color(hex).CGColor;
  CATextLayer*value=(CATextLayer*)self.loupe.sublayers[3];NSAttributedString*valueText=[[NSAttributedString alloc]initWithString:colorValue(r,g,b,self.loupeColorFormat) attributes:@{NSFontAttributeName:font(self.theme,@"monoFonts",11),NSForegroundColorAttributeName:color(self.theme[@"on-ink"])}];value.string=valueText;
  CATextLayer*position=(CATextLayer*)self.loupe.sublayers[4];NSAttributedString*positionText=[[NSAttributedString alloc]initWithString:[NSString stringWithFormat:@"X %zu · Y %zu px",px,py] attributes:@{NSFontAttributeName:font(self.theme,@"monoFonts",11),NSForegroundColorAttributeName:color(self.theme[@"oat"])}];position.string=positionText;
@@ -218,22 +283,160 @@ static void withoutCaptureAnimation(void (^updates)(void)) {
  [CATransaction commit];
  [NSAnimationContext endGrouping];
 }
-static napi_value warmup(napi_env e,napi_callback_info info){size_t n=2;napi_value args[2];napi_get_cb_info(e,info,&n,args,nullptr,nullptr);NSDictionary*theme=json(e,args[0]);for(NSString*file in theme[@"fontFiles"]){CTFontManagerRegisterFontsForURL((__bridge CFURLRef)[NSURL fileURLWithPath:file],kCTFontManagerScopeProcess,nullptr);}ensurePanel(theme);withoutCaptureAnimation(^{if(!view.imageFrame){NSRect target=NSScreen.screens.firstObject.frame;[panel setFrame:target display:NO];[view setFrameSize:target.size];view.mode=@"rect";}[view buildGuide];[view update];[panel invalidateCursorRectsForView:view];});if(n>1&&!events){napi_value name=js(e,@"capture-events");napi_create_threadsafe_function(e,args[1],nullptr,name,0,1,nullptr,nullptr,nullptr,deliver,&events);napi_unref_threadsafe_function(e,events);}if(CGPreflightScreenCaptureAccess())dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{getContent(false);});return nullptr;}
-struct CaptureJob{napi_async_work work;napi_deferred promise;uint32_t display=0,window=0;CGRect bounds=CGRectZero;bool shadow=false,includeCursor=false;std::vector<uint32_t> exclude;std::shared_ptr<Frame> frame;std::string error;double elapsed=0,queuedAt=0,queueMs=0,workMs=0;};
-static void captureRun(napi_env,void*data){@autoreleasepool{auto*j=(CaptureJob*)data;double start=now();j->queueMs=start-j->queuedAt;SCShareableContent*c=getContent(j->window!=0);if(!c||!c.displays.count){j->error=(contentFailure?:@"屏幕暂时无法截图，请先解锁桌面后重试").UTF8String;return;}SCDisplay*d=nil;SCWindow*w=nil;for(int pass=0;pass<2;pass++){for(SCDisplay*x in c.displays)if(x.displayID==j->display)d=x;for(SCWindow*x in c.windows)if(x.windowID==j->window)w=x;if((j->window&&w)||(!j->window&&d))break;c=getContent(true);}
+static napi_value warmup(napi_env e,napi_callback_info info){
+ size_t n=2;napi_value args[2];napi_get_cb_info(e,info,&n,args,nullptr,nullptr);
+ NSDictionary*theme=json(e,args[0]);
+ for(NSString*file in theme[@"fontFiles"]){
+  std::string path=file.UTF8String?:"";
+  if(!path.empty()&&registeredFonts.insert(path).second){
+   CTFontManagerRegisterFontsForURL((__bridge CFURLRef)[NSURL fileURLWithPath:file],kCTFontManagerScopeProcess,nullptr);
+  }
+ }
+ ensurePanel(theme);
+ withoutCaptureAnimation(^{
+  if(!view.imageFrame){
+   NSRect target=NSScreen.screens.firstObject.frame;
+   [panel setFrame:target display:NO];
+   [view setFrameSize:target.size];
+   view.mode=@"rect";
+  }
+  [view buildGuide];[view update];[panel invalidateCursorRectsForView:view];
+ });
+ if(n>1&&!events){
+  napi_value name=js(e,@"capture-events");
+  napi_create_threadsafe_function(e,args[1],nullptr,name,0,1,nullptr,nullptr,nullptr,deliver,&events);
+  napi_unref_threadsafe_function(e,events);
+ }
+ if(CGPreflightScreenCaptureAccess()){
+  bool shouldWarm=false;
+  {
+   std::lock_guard<std::mutex> lock(contentMutex);
+   shouldWarm=(!cachedContent||!cachedContent.displays.count)&&!contentRefreshing;
+  }
+  if(shouldWarm)dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{getContent(false);});
+ }
+ return nullptr;
+}
+struct CaptureJob{napi_async_work work;napi_deferred promise;uint32_t display=0,window=0;CGRect bounds=CGRectZero;bool shadow=false,includeCursor=false,needHostTime=false;std::vector<uint32_t> exclude;std::shared_ptr<Frame> frame;std::string error;double elapsed=0,queuedAt=0,queueMs=0,workMs=0;};
+static void captureRun(napi_env,void*data){@autoreleasepool{
+ auto*j=(CaptureJob*)data;double start=now();j->queueMs=start-j->queuedAt;
+ NSString*fetchFailure=nil;uint64_t epoch=0;
+ SCShareableContent*c=getContent(j->window!=0,&fetchFailure,&epoch);
+ if(!c||!c.displays.count){j->error=(fetchFailure?:@"屏幕暂时无法截图，请先解锁桌面后重试").UTF8String;return;}
+ SCDisplay*d=nil;SCWindow*w=nil;NSMutableArray*excluded=[NSMutableArray array];
+ for(int pass=0;pass<2;pass++){
+  d=nil;w=nil;[excluded removeAllObjects];
+  for(SCDisplay*x in c.displays)if(x.displayID==j->display){d=x;break;}
+  if(j->window){
+   for(SCWindow*x in c.windows)if(x.windowID==j->window){w=x;break;}
+   if(w)break;
+  }else if(d){
+   std::unordered_set<uint32_t> foundExcludes;
+   if(!j->exclude.empty()){
+    for(SCWindow*x in c.windows){
+     for(uint32_t id:j->exclude){
+      if(x.windowID==id){[excluded addObject:x];foundExcludes.insert(id);break;}
+     }
+    }
+   }
+   bool missingExclude=false;
+   if(foundExcludes.size()<j->exclude.size()){
+    std::lock_guard<std::mutex> lock(contentMutex);
+    if(pass==0){
+     for(uint32_t id:j->exclude){
+      if(!foundExcludes.count(id)&&(epoch!=contentEpoch||!knownAbsentExcludes.count(id))){missingExclude=true;break;}
+     }
+    }else if(epoch==contentEpoch){
+     for(uint32_t id:j->exclude)if(!foundExcludes.count(id))knownAbsentExcludes.insert(id);
+    }
+   }
+   if(!missingExclude)break;
+  }
+  if(pass==0){
+   c=getContent(true,&fetchFailure,&epoch);
+   if(!c||!c.displays.count){j->error=(fetchFailure?:@"屏幕暂时无法截图，请先解锁桌面后重试").UTF8String;return;}
+  }
+ }
  if((j->window&&!w)||(!j->window&&!d)){j->error=j->window?"窗口已关闭，请重新选择":"屏幕已断开，请重新截图";return;}
- SCContentFilter*filter;if(w)filter=[[SCContentFilter alloc]initWithDesktopIndependentWindow:w];else{NSMutableArray*excluded=[NSMutableArray array];for(SCWindow*x in c.windows)for(uint32_t id:j->exclude)if(x.windowID==id)[excluded addObject:x];filter=[[SCContentFilter alloc]initWithDisplay:d excludingWindows:excluded];filter.includeMenuBar=YES;}
- SCStreamConfiguration*config=[SCStreamConfiguration new];config.showsCursor=j->includeCursor;config.shouldBeOpaque=NO;config.captureResolution=SCCaptureResolutionBest;config.colorSpaceName=kCGColorSpaceSRGB;config.ignoreShadowsSingleWindow=!j->shadow;config.includeChildWindows=YES;config.ignoreGlobalClipSingleWindow=YES;config.scalesToFit=NO;
- CGFloat scale=filter.pointPixelScale;CGRect source=w?w.frame:j->bounds;CGFloat margin=w&&j->shadow?32:0;if(w){j->bounds=CGRectInset(source,-margin,-margin);}else{config.sourceRect=CGRectMake(j->bounds.origin.x-d.frame.origin.x,j->bounds.origin.y-d.frame.origin.y,j->bounds.size.width,j->bounds.size.height);}
+ SCContentFilter*filter;
+ if(w)filter=[[SCContentFilter alloc]initWithDesktopIndependentWindow:w];
+ else{filter=[[SCContentFilter alloc]initWithDisplay:d excludingWindows:excluded];filter.includeMenuBar=YES;}
+ SCStreamConfiguration*config=[SCStreamConfiguration new];
+ config.showsCursor=j->includeCursor;
+ config.shouldBeOpaque=(w==nil);
+ config.captureResolution=SCCaptureResolutionBest;
+ config.colorSpaceName=kCGColorSpaceSRGB;
+ config.ignoreShadowsSingleWindow=!j->shadow;
+ config.includeChildWindows=YES;
+ config.ignoreGlobalClipSingleWindow=YES;
+ config.scalesToFit=NO;
+ CGFloat scale=filter.pointPixelScale;CGRect source=w?w.frame:j->bounds;CGFloat margin=w&&j->shadow?32:0;
+ if(w){j->bounds=CGRectInset(source,-margin,-margin);}
+ else{config.sourceRect=CGRectMake(j->bounds.origin.x-d.frame.origin.x,j->bounds.origin.y-d.frame.origin.y,j->bounds.size.width,j->bounds.size.height);}
  config.width=llround(j->bounds.size.width*scale);config.height=llround(j->bounds.size.height*scale);
  dispatch_semaphore_t done=dispatch_semaphore_create(0);__block CGImageRef image=nullptr;__block NSString*error=nil;__block double hostTimeMs=0;
- [SCScreenshotManager captureSampleBufferWithFilter:filter configuration:config completionHandler:^(CMSampleBufferRef sample,NSError*failure){if(sample){CVImageBufferRef pixel=CMSampleBufferGetImageBuffer(sample);if(pixel){CIImage*ci=[CIImage imageWithCVPixelBuffer:pixel];image=[[CIContext contextWithOptions:nil] createCGImage:ci fromRect:ci.extent];hostTimeMs=CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample))*1000;}}error=failure.localizedDescription;dispatch_semaphore_signal(done);}];dispatch_semaphore_wait(done,DISPATCH_TIME_FOREVER);
- if(!image){j->error=(error?:@"屏幕捕获失败，请确认桌面已解锁").UTF8String;return;}j->frame=std::make_shared<Frame>();j->frame->image=image;j->frame->hostTimeMs=hostTimeMs;j->frame->bounds=j->bounds;j->frame->scale=scale;j->elapsed=now()-start;
+ if(j->needHostTime){
+  [SCScreenshotManager captureSampleBufferWithFilter:filter configuration:config completionHandler:^(CMSampleBufferRef sample,NSError*failure){
+   if(sample){
+    CVImageBufferRef pixel=CMSampleBufferGetImageBuffer(sample);
+    if(pixel){
+     CIImage*ci=[CIImage imageWithCVPixelBuffer:pixel];
+     image=[sharedCIContext() createCGImage:ci fromRect:ci.extent];
+     hostTimeMs=CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample))*1000;
+    }
+   }
+   error=failure.localizedDescription;
+   dispatch_semaphore_signal(done);
+  }];
+ }else{
+  [SCScreenshotManager captureImageWithFilter:filter configuration:config completionHandler:^(CGImageRef result,NSError*failure){
+   if(result){
+    image=CGImageRetain(result);
+    hostTimeMs=CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()))*1000;
+   }
+   error=failure.localizedDescription;
+   dispatch_semaphore_signal(done);
+  }];
+ }
+ dispatch_semaphore_wait(done,DISPATCH_TIME_FOREVER);
+ if(!image){j->error=(error?:@"屏幕捕获失败，请确认桌面已解锁").UTF8String;return;}
+ j->frame=std::make_shared<Frame>();j->frame->image=image;j->frame->hostTimeMs=hostTimeMs;j->frame->bounds=j->bounds;j->frame->scale=scale;j->elapsed=now()-start;
 }((CaptureJob*)data)->workMs=now()-((CaptureJob*)data)->queuedAt;}
 static void captureDone(napi_env e,napi_status status,void*data){auto*j=(CaptureJob*)data;if(status!=napi_ok||!j->error.empty()){napi_value message=js(e,[NSString stringWithUTF8String:j->error.c_str()]),error;napi_create_error(e,nullptr,message,&error);napi_reject_deferred(e,j->promise,error);}else{NSString*id=NSUUID.UUID.UUIDString;frames[id.UTF8String]=j->frame;napi_value result;napi_create_object(e,&result);napi_set_named_property(e,result,"id",js(e,id));set(e,result,"width",CGImageGetWidth(j->frame->image));set(e,result,"height",CGImageGetHeight(j->frame->image));set(e,result,"scale",j->frame->scale);set(e,result,"captureMs",j->elapsed);set(e,result,"hostTimeMs",j->frame->hostTimeMs);set(e,result,"queueMs",j->queueMs);set(e,result,"completionMs",now()-j->queuedAt);set(e,result,"workMs",j->workMs);napi_set_named_property(e,result,"bounds",rectJS(e,j->frame->bounds));napi_resolve_deferred(e,j->promise,result);}napi_delete_async_work(e,j->work);delete j;}
-static napi_value capture(napi_env e,napi_callback_info info){size_t n=1;napi_value args[1];napi_get_cb_info(e,info,&n,args,nullptr,nullptr);auto*j=new CaptureJob();j->queuedAt=now();NSDictionary*d=json(e,args[0]);j->display=[d[@"displayId"] unsignedIntValue];j->window=[d[@"windowId"] unsignedIntValue];j->bounds=rect(d[@"bounds"]);j->shadow=[d[@"shadow"] boolValue];j->includeCursor=[d[@"includeCursor"] boolValue];for(NSNumber*x in d[@"exclude"])j->exclude.push_back(x.unsignedIntValue);if(panel)j->exclude.push_back((uint32_t)panel.windowNumber);napi_value p,name=js(e,@"capture-native");napi_create_promise(e,&j->promise,&p);napi_create_async_work(e,nullptr,name,captureRun,captureDone,j,&j->work);napi_queue_async_work(e,j->work);return p;}
+static napi_value capture(napi_env e,napi_callback_info info){
+ size_t n=1;napi_value args[1];napi_get_cb_info(e,info,&n,args,nullptr,nullptr);
+ auto*j=new CaptureJob();j->queuedAt=now();
+ NSDictionary*d=json(e,args[0]);
+ j->display=[d[@"displayId"] unsignedIntValue];
+ j->window=[d[@"windowId"] unsignedIntValue];
+ j->bounds=rect(d[@"bounds"]);
+ j->shadow=[d[@"shadow"] boolValue];
+ j->includeCursor=[d[@"includeCursor"] boolValue];
+ j->needHostTime=[d[@"needHostTime"] boolValue];
+ bool hasScreenRect=(!j->window&&NSScreen.screens.count>0);
+ NSRect targetRect=NSZeroRect;
+ if(hasScreenRect){
+  CGFloat desktopTop=NSScreen.screens[0].frame.size.height;
+  targetRect=NSMakeRect(j->bounds.origin.x,desktopTop-j->bounds.origin.y-j->bounds.size.height,j->bounds.size.width,j->bounds.size.height);
+ }
+ auto maybeExclude=[&](uint32_t wid){
+  if(!wid)return;
+  if(hasScreenRect){
+   NSWindow*nw=[NSApp windowWithWindowNumber:(NSInteger)wid];
+   if(nw&&(!nw.isVisible||!nw.isOnActiveSpace||!NSIntersectsRect(nw.frame,targetRect)))return;
+  }
+  j->exclude.push_back(wid);
+ };
+ for(NSNumber*x in d[@"exclude"])maybeExclude(x.unsignedIntValue);
+ if(panel&&panel.isVisible)maybeExclude((uint32_t)panel.windowNumber);
+ napi_value p,name=js(e,@"capture-native");
+ napi_create_promise(e,&j->promise,&p);
+ napi_create_async_work(e,nullptr,name,captureRun,captureDone,j,&j->work);
+ napi_queue_async_work(e,j->work);
+ return p;
+}
 struct PixelJob{napi_async_work work;napi_deferred promise;std::shared_ptr<Frame> frame;CGRect crop;size_t width=0,height=0,maxWidth=0;bool rgba=false;std::vector<unsigned char> bytes;};
-static void pixelsRun(napi_env,void*data){@autoreleasepool{auto*j=(PixelJob*)data;CGImageRef image=CGImageCreateWithImageInRect(j->frame->image,j->crop);j->width=CGImageGetWidth(image);j->height=CGImageGetHeight(image);if(j->maxWidth&&j->width>j->maxWidth){j->height=MAX(1,llround(j->height*(double)j->maxWidth/j->width));j->width=j->maxWidth;}j->bytes.resize(j->width*j->height*4);CGColorSpaceRef space=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);CGContextRef ctx=CGBitmapContextCreate(j->bytes.data(),j->width,j->height,8,j->width*4,space,kCGBitmapByteOrder32Little|kCGImageAlphaPremultipliedFirst);CGContextDrawImage(ctx,CGRectMake(0,0,j->width,j->height),image);CGContextRelease(ctx);CGColorSpaceRelease(space);CGImageRelease(image);if(j->rgba)for(size_t i=0;i<j->bytes.size();i+=4){unsigned a=j->bytes[i+3],b=j->bytes[i],r=j->bytes[i+2];j->bytes[i]=a?MIN(255,r*255/a):0;j->bytes[i+1]=a?MIN(255,j->bytes[i+1]*255/a):0;j->bytes[i+2]=a?MIN(255,b*255/a):0;}}}
+static void pixelsRun(napi_env,void*data){@autoreleasepool{auto*j=(PixelJob*)data;CGImageRef image=CGImageCreateWithImageInRect(j->frame->image,j->crop);j->width=CGImageGetWidth(image);j->height=CGImageGetHeight(image);if(j->maxWidth&&j->width>j->maxWidth){j->height=MAX(1,llround(j->height*(double)j->maxWidth/j->width));j->width=j->maxWidth;}j->bytes.resize(j->width*j->height*4);CGColorSpaceRef space=srgbColorSpace();CGContextRef ctx=CGBitmapContextCreate(j->bytes.data(),j->width,j->height,8,j->width*4,space,kCGBitmapByteOrder32Little|kCGImageAlphaPremultipliedFirst);CGContextDrawImage(ctx,CGRectMake(0,0,j->width,j->height),image);CGContextRelease(ctx);CGImageRelease(image);if(j->rgba)for(size_t i=0;i<j->bytes.size();i+=4){unsigned a=j->bytes[i+3],b=j->bytes[i],r=j->bytes[i+2];j->bytes[i]=a?MIN(255,r*255/a):0;j->bytes[i+1]=a?MIN(255,j->bytes[i+1]*255/a):0;j->bytes[i+2]=a?MIN(255,b*255/a):0;}}}
 static void pixelsDone(napi_env e,napi_status status,void*data){auto*j=(PixelJob*)data;napi_value out;napi_create_object(e,&out);set(e,out,"width",j->width);set(e,out,"height",j->height);napi_value buffer;napi_create_buffer_copy(e,j->bytes.size(),j->bytes.data(),nullptr,&buffer);napi_set_named_property(e,out,"data",buffer);napi_resolve_deferred(e,j->promise,out);napi_delete_async_work(e,j->work);delete j;}
 static napi_value pixels(napi_env e,napi_callback_info info){size_t n=3;napi_value a[3];napi_get_cb_info(e,info,&n,a,nullptr,nullptr);auto f=frames.find(text(e,a[0]).UTF8String);if(f==frames.end()){napi_throw_error(e,nullptr,"截图会话已结束");return nullptr;}auto*j=new PixelJob();j->frame=f->second;NSDictionary*options=json(e,a[1]);j->rgba=[options[@"format"] isEqual:@"rgba"];j->maxWidth=[options[@"maxWidth"] unsignedLongValue];j->crop=options[@"rect"]?rect(options[@"rect"]):CGRectMake(0,0,CGImageGetWidth(j->frame->image),CGImageGetHeight(j->frame->image));CGRect clipped=CGRectIntersection(j->crop,CGRectMake(0,0,CGImageGetWidth(j->frame->image),CGImageGetHeight(j->frame->image)));if(CGRectIsEmpty(clipped)){delete j;napi_throw_error(e,nullptr,"无效的图片范围");return nullptr;}j->crop=clipped;napi_value p,name=js(e,@"capture-pixels");napi_create_promise(e,&j->promise,&p);napi_create_async_work(e,nullptr,name,pixelsRun,pixelsDone,j,&j->work);napi_queue_async_work(e,j->work);return p;}
 static napi_value show(napi_env e,napi_callback_info info) {
@@ -278,11 +481,19 @@ static napi_value update(napi_env e,napi_callback_info info){size_t n=1;napi_val
 static napi_value hide(napi_env,napi_callback_info){stopDisplayMonitors();activeDisplayId=0;allowDisplaySwitch=NO;[CATransaction begin];[CATransaction setDisableActions:YES];[panel orderOut:nil];view.pressed=NO;view.dragging=NO;view.frozen=YES;view.imageFrame=nullptr;view.windows=@[];view.candidates=@[];view.options=@[];view.chosen=nil;view.backdrop.contents=nil;if(view.loupe.sublayers.count)view.loupe.sublayers[0].contents=nil;[CATransaction commit];[CATransaction flush];return nullptr;}
 static napi_value focus(napi_env,napi_callback_info){if(view.imageFrame){[panel makeKeyAndOrderFront:nil];[panel makeFirstResponder:view];}return nullptr;}
 static napi_value releaseFrame(napi_env e,napi_callback_info info){size_t n=1;napi_value a[1];napi_get_cb_info(e,info,&n,a,nullptr,nullptr);frames.erase(text(e,a[0]).UTF8String);return nullptr;}
-static napi_value invalidate(napi_env,napi_callback_info){dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{getContent(true);});return nullptr;}
+static napi_value invalidate(napi_env,napi_callback_info){
+ {
+  std::lock_guard<std::mutex> lock(contentMutex);
+  cachedContent=nil;
+  knownAbsentExcludes.clear();
+ }
+ if(CGPreflightScreenCaptureAccess())dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{getContent(true);});
+ return nullptr;
+}
 static napi_value windowID(napi_env e,napi_callback_info info){size_t n=1;napi_value a[1];napi_get_cb_info(e,info,&n,a,nullptr,nullptr);void*bytes;size_t length;napi_get_buffer_info(e,a[0],&bytes,&length);NSView*windowView=(__bridge NSView*)(*(void**)bytes);napi_value value;napi_create_uint32(e,(uint32_t)windowView.window.windowNumber,&value);return value;}
 static void freeImage(void*info,const void*,size_t){delete (std::vector<unsigned char>*)info;}
-static napi_value createFrame(napi_env e,napi_callback_info info){size_t n=1;napi_value a[1],data;napi_get_cb_info(e,info,&n,a,nullptr,nullptr);size_t width=num(e,a[0],"width"),height=num(e,a[0],"height");napi_get_named_property(e,a[0],"data",&data);void*bytes;size_t length;if(napi_get_buffer_info(e,data,&bytes,&length)!=napi_ok||!width||!height||length!=width*height*4){napi_throw_error(e,nullptr,"无效的图片像素");return nullptr;}auto*storage=new std::vector<unsigned char>((unsigned char*)bytes,(unsigned char*)bytes+length);CGDataProviderRef provider=CGDataProviderCreateWithData(storage,storage->data(),length,freeImage);CGColorSpaceRef space=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);auto frame=std::make_shared<Frame>();frame->image=CGImageCreate(width,height,8,32,width*4,space,kCGBitmapByteOrder32Little|kCGImageAlphaPremultipliedFirst,provider,nullptr,false,kCGRenderingIntentDefault);CGDataProviderRelease(provider);CGColorSpaceRelease(space);frame->bounds=CGRectMake(num(e,a[0],"logicalX",0),num(e,a[0],"logicalY",0),num(e,a[0],"logicalWidth",width),num(e,a[0],"logicalHeight",height));frame->scale=width/frame->bounds.size.width;NSString*id=NSUUID.UUID.UUIDString;frames[id.UTF8String]=frame;napi_value out;napi_create_object(e,&out);napi_set_named_property(e,out,"id",js(e,id));set(e,out,"width",width);set(e,out,"height",height);set(e,out,"scale",frame->scale);set(e,out,"hostTimeMs",CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()))*1000);napi_set_named_property(e,out,"bounds",rectJS(e,frame->bounds));return out;}
-static napi_value render(napi_env e,napi_callback_info){[view displayIfNeeded];size_t width=llround(view.bounds.size.width*2),height=llround(view.bounds.size.height*2);std::vector<unsigned char>bytes(width*height*4);CGColorSpaceRef space=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);CGContextRef ctx=CGBitmapContextCreate(bytes.data(),width,height,8,width*4,space,kCGBitmapByteOrder32Little|kCGImageAlphaPremultipliedFirst);CGContextTranslateCTM(ctx,0,height);CGContextScaleCTM(ctx,2,-2);[view.layer renderInContext:ctx];CGContextRelease(ctx);CGColorSpaceRelease(space);napi_value out,data;napi_create_object(e,&out);set(e,out,"width",width);set(e,out,"height",height);napi_create_buffer_copy(e,bytes.size(),bytes.data(),nullptr,&data);napi_set_named_property(e,out,"data",data);return out;}
+static napi_value createFrame(napi_env e,napi_callback_info info){size_t n=1;napi_value a[1],data;napi_get_cb_info(e,info,&n,a,nullptr,nullptr);size_t width=num(e,a[0],"width"),height=num(e,a[0],"height");napi_get_named_property(e,a[0],"data",&data);void*bytes;size_t length;if(napi_get_buffer_info(e,data,&bytes,&length)!=napi_ok||!width||!height||length!=width*height*4){napi_throw_error(e,nullptr,"无效的图片像素");return nullptr;}auto*storage=new std::vector<unsigned char>((unsigned char*)bytes,(unsigned char*)bytes+length);CGDataProviderRef provider=CGDataProviderCreateWithData(storage,storage->data(),length,freeImage);CGColorSpaceRef space=srgbColorSpace();auto frame=std::make_shared<Frame>();frame->image=CGImageCreate(width,height,8,32,width*4,space,kCGBitmapByteOrder32Little|kCGImageAlphaPremultipliedFirst,provider,nullptr,false,kCGRenderingIntentDefault);CGDataProviderRelease(provider);frame->bounds=CGRectMake(num(e,a[0],"logicalX",0),num(e,a[0],"logicalY",0),num(e,a[0],"logicalWidth",width),num(e,a[0],"logicalHeight",height));frame->scale=width/frame->bounds.size.width;NSString*id=NSUUID.UUID.UUIDString;frames[id.UTF8String]=frame;napi_value out;napi_create_object(e,&out);napi_set_named_property(e,out,"id",js(e,id));set(e,out,"width",width);set(e,out,"height",height);set(e,out,"scale",frame->scale);set(e,out,"hostTimeMs",CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()))*1000);napi_set_named_property(e,out,"bounds",rectJS(e,frame->bounds));return out;}
+static napi_value render(napi_env e,napi_callback_info){[view displayIfNeeded];size_t width=llround(view.bounds.size.width*2),height=llround(view.bounds.size.height*2);std::vector<unsigned char>bytes(width*height*4);CGColorSpaceRef space=srgbColorSpace();CGContextRef ctx=CGBitmapContextCreate(bytes.data(),width,height,8,width*4,space,kCGBitmapByteOrder32Little|kCGImageAlphaPremultipliedFirst);CGContextTranslateCTM(ctx,0,height);CGContextScaleCTM(ctx,2,-2);[view.layer renderInContext:ctx];CGContextRelease(ctx);napi_value out,data;napi_create_object(e,&out);set(e,out,"width",width);set(e,out,"height",height);napi_create_buffer_copy(e,bytes.size(),bytes.data(),nullptr,&data);napi_set_named_property(e,out,"data",data);return out;}
 static napi_value snapshot(napi_env e,napi_callback_info){
  napi_value o;napi_create_object(e,&o);set(e,o,"visible",panel.isVisible);set(e,o,"focused",panel.isKeyWindow);set(e,o,"frameCount",frames.size());set(e,o,"windowId",panel.windowNumber);napi_set_named_property(e,o,"session",js(e,view.session?:@""));napi_set_named_property(e,o,"mode",js(e,view.mode?:@""));napi_set_named_property(e,o,"selection",rectJS(e,view.selected));napi_set_named_property(e,o,"bounds",rectJS(e,view.bounds));
  set(e,o,"showCrosshair",view.showCrosshair);set(e,o,"crosshairVisible",!view.crosshair.hidden&&panel.isVisible);set(e,o,"loupeMagnification",view.loupeMagnification);napi_set_named_property(e,o,"loupeColorFormat",js(e,view.loupeColorFormat));
@@ -290,7 +501,7 @@ static napi_value snapshot(napi_env e,napi_callback_info){
  if(view.loupe.sublayers.count>4){NSAttributedString*value=((CATextLayer*)view.loupe.sublayers[3]).string;NSAttributedString*position=((CATextLayer*)view.loupe.sublayers[4]).string;napi_set_named_property(e,o,"color",js(e,value.string?:@""));napi_set_named_property(e,o,"position",js(e,position.string?:@""));napi_set_named_property(e,o,"loupe",rectJS(e,view.loupe.frame));set(e,o,"colorTextWidth",value.size.width);for(NSString*key in @[@"loupePicture",@"loupeCenter",@"colorBounds"]){NSUInteger index=[key isEqual:@"loupePicture"]?0:[key isEqual:@"loupeCenter"]?1:3;CGRect r=CGRectOffset(view.loupe.sublayers[index].frame,view.loupe.frame.origin.x,view.loupe.frame.origin.y);napi_set_named_property(e,o,key.UTF8String,rectJS(e,r));}}
  return o;
 }
-static void cleanup(void*){stopDisplayMonitors();activeDisplayId=0;allowDisplaySwitch=NO;[panel orderOut:nil];view.imageFrame=nullptr;frames.clear();view=nil;panel=nil;if(events){napi_release_threadsafe_function(events,napi_tsfn_abort);events=nullptr;}content=nil;}
+static void cleanup(void*){stopDisplayMonitors();activeDisplayId=0;allowDisplaySwitch=NO;[panel orderOut:nil];view.imageFrame=nullptr;frames.clear();view=nil;panel=nil;if(events){napi_release_threadsafe_function(events,napi_tsfn_abort);events=nullptr;}{std::lock_guard<std::mutex> lock(contentMutex);cachedContent=nil;cachedContentFailure=nil;knownAbsentExcludes.clear();}}
 static napi_value init(napi_env e,napi_value exports){napi_property_descriptor defs[]={
  {"createFrame",nullptr,createFrame,nullptr,nullptr,nullptr,napi_default,nullptr},{"render",nullptr,render,nullptr,nullptr,nullptr,napi_default,nullptr},{"warmup",nullptr,warmup,nullptr,nullptr,nullptr,napi_default,nullptr},{"capture",nullptr,capture,nullptr,nullptr,nullptr,napi_default,nullptr},{"pixels",nullptr,pixels,nullptr,nullptr,nullptr,napi_default,nullptr},{"show",nullptr,show,nullptr,nullptr,nullptr,napi_default,nullptr},{"update",nullptr,update,nullptr,nullptr,nullptr,napi_default,nullptr},{"hide",nullptr,hide,nullptr,nullptr,nullptr,napi_default,nullptr},{"focus",nullptr,focus,nullptr,nullptr,nullptr,napi_default,nullptr},{"release",nullptr,releaseFrame,nullptr,nullptr,nullptr,napi_default,nullptr},{"invalidate",nullptr,invalidate,nullptr,nullptr,nullptr,napi_default,nullptr},{"windowID",nullptr,windowID,nullptr,nullptr,nullptr,napi_default,nullptr},{"snapshot",nullptr,snapshot,nullptr,nullptr,nullptr,napi_default,nullptr}};napi_define_properties(e,exports,sizeof(defs)/sizeof(defs[0]),defs);napi_add_env_cleanup_hook(e,cleanup,nullptr);return exports;}
 NAPI_MODULE(NODE_GYP_MODULE_NAME,init)

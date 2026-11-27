@@ -173,8 +173,12 @@ function snapshot(): ShellState {
   };
 }
 
-function publish() {
+function publishShell() {
   if (win && !win.isDestroyed()) win.webContents.send('shell:changed', snapshot());
+}
+
+function publish() {
+  publishShell();
   settingsWindow?.publish();
   media?.refreshPresets();
   actionBar?.update(state.presets, false, state.settings);
@@ -713,9 +717,12 @@ async function startScreenshot(mode: EfficiencyCaptureMode, delay: CaptureDelay 
     return;
   }
   closePalette(false);
+  const hadNotice = Boolean(state.notice);
   state.notice = null;
-  layout();
-  publish();
+  if (hadNotice && delay > 0) {
+    layout();
+    publishShell();
+  }
   try {
     if (nativeDialogs) throw Error('请先关闭文件选择窗口');
     const outcome = await (scroll ? screenshots.startScrollCapture() : screenshots.efficiency.start(mode, delay));
@@ -725,7 +732,7 @@ async function startScreenshot(mode: EfficiencyCaptureMode, delay: CaptureDelay 
     state.notice = '截图未能启动：' + (error as Error).message;
     layout();
     showWindow();
-    publish();
+    publishShell();
   }
 }
 
@@ -735,11 +742,11 @@ function assertLocal(event: IpcMainInvokeEvent) {
   }
 }
 
-function clearSelection() {
+function clearSelection(sync = true) {
   if (!lastSelection) return;
   lastSelection = null;
   state.selection = null;
-  publish();
+  if (sync) publish();
 }
 
 function saveCaptureSettings(options: Pick<Settings, 'selectionEnabled' | 'clipboardFallback'>) {
@@ -1869,7 +1876,7 @@ async function boot() {
       const visible = Boolean(win && !win.isDestroyed() && win.isVisible());
       actionBar.hide(true);
       capture.suppress();
-      clearSelection();
+      clearSelection(false);
       motion.hide(true);
       return visible;
     },
@@ -1968,20 +1975,36 @@ async function boot() {
     }
   }
 
-  let captureTrayPending = false;
+  let captureSyncPending = false;
+  let captureShellPending = false;
+  const scheduleCaptureSync = (includeShell: boolean) => {
+    captureShellPending = captureShellPending || includeShell;
+    if (captureSyncPending) return;
+    captureSyncPending = true;
+    setImmediate(() => {
+      const syncShell = captureShellPending;
+      captureSyncPending = false;
+      captureShellPending = false;
+      if (quitting) return;
+      if (syncShell) {
+        layout();
+        publishShell();
+      }
+      updateTray();
+    });
+  };
   stopCaptureEfficiency = screenshots.efficiency.subscribe(next => {
     const starting = next.phase === 'countdown' && state.captureEfficiency.phase !== 'countdown';
     state.captureEfficiency = next;
     if (next.error) state.notice = next.error;
-    layout();
-    publish();
-    if (!captureTrayPending) {
-      captureTrayPending = true;
-      setImmediate(() => {
-        captureTrayPending = false;
-        if (!quitting) updateTray();
-      });
+    // Keep the immediate shortcut -> overlay trigger path free of synchronous IPC/layout/tray rebuilds.
+    if (next.phase === 'capturing' && !next.error) {
+      scheduleCaptureSync(true);
+      return;
     }
+    layout();
+    publishShell();
+    scheduleCaptureSync(false);
     if (starting) {
       actionBar.hide();
       setWindowPresence(win, true);

@@ -69,7 +69,7 @@ export class RecordingCapture {
   async captureFrame(mode:RecordingMode,bounds:CaptureRect):Promise<{image:NativeImage;hostTimeMs:number}>{
     const source=this.source;if(!source||!screen.getAllDisplays().some(display=>sameCaptureDisplay(source.display,bindDisplay(display))))throw Error('录制显示器已变化，请停止后重新录制');
     if(mode==='window'&&(source.windowId===undefined||!this.deps.ax.windowOnScreen(source.windowId)))throw Error('录制窗口已关闭');
-    const frame=await this.deps.native.capture({displayId:source.display.id,bounds,windowId:source.windowId,shadow:false,includeCursor:this.deps.settings().includeCursor,exclude:excludedCaptureWindows(this.deps.native)});
+    const frame=await this.deps.native.capture({displayId:source.display.id,bounds,windowId:source.windowId,shadow:false,includeCursor:this.deps.settings().includeCursor,exclude:excludedCaptureWindows(this.deps.native),needHostTime:true});
     try{const pixels=await this.deps.native.pixels(frame.id,{format:'bgra'});return {image:nativeImage.createFromBitmap(Buffer.from(pixels.data),{width:pixels.width,height:pixels.height,scaleFactor:1}),hostTimeMs:frame.hostTimeMs};}
     finally{this.deps.native.release(frame.id);}
   }

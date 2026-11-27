@@ -11,7 +11,7 @@ export interface NativeCaptureEvent { session: string; type: 'copy'|'last'|'show
 export interface NativeCapture {
   warmup(theme: Record<string, unknown>, callback?: (event: NativeCaptureEvent) => void): void;
   createFrame(options: {width:number;height:number;data:Buffer;logicalX?:number;logicalY?:number;logicalWidth?:number;logicalHeight?:number}): NativeFrame;
-  capture(options: { displayId: number; bounds: CaptureRect; windowId?: number; shadow?: boolean; includeCursor: boolean; exclude: number[] }): Promise<NativeFrame>;
+  capture(options: { displayId: number; bounds: CaptureRect; windowId?: number; shadow?: boolean; includeCursor: boolean; exclude: number[]; needHostTime?: boolean }): Promise<NativeFrame>;
   pixels(frameId: string, options: { format: 'rgba'|'bgra'; rect?: CaptureRect; maxWidth?: number }): Promise<NativePixels>;
   show(options: { frameId: string; session: string; mode: 'rect'|'area'|'window'|'scroll'; windows: CaptureWindow[]; candidates: RegionCandidate[]; fixedSize?:{width:number;height:number}; displayId?: number; allowDisplaySwitch?: boolean }): void;
   update(options: { session: string; candidates?: RegionCandidate[]; message?: string; resume?: boolean }): void;
@@ -25,26 +25,36 @@ function nativeTheme() {
   theme.icons = Object.fromEntries(Object.entries(theme.icons).map(([name, path]) => [name, join(__dirname, 'native', path as string)]));
   return theme;
 }
-export function loadNativeCapture(callback: (event: NativeCaptureEvent) => void): NativeCapture {
+export function loadNativeCapture(
+  callback: (event: NativeCaptureEvent) => void,
+  settings?: Pick<Settings,'fonts'|'importedFonts'>,
+  screenshot?: NativeCapturePreferences
+): NativeCapture {
   const native = requireNative();
-  native.warmup(nativeTheme(), callback);
+  const theme = settings && screenshot ? appearanceTheme(settings, screenshot) : nativeTheme();
+  native.warmup(theme, callback);
   return native;
 }
-/** Register actual Lasso surface windows, preserving normal windows such as pins. */
+/** Register actual visible Lasso surface windows, preserving normal windows such as pins. */
 export function excludedCaptureWindows(native: NativeCapture): number[] {
   return BrowserWindow.getAllWindows().filter(window => {
+    if (window.isDestroyed() || !window.isVisible()) return false;
     const url = window.webContents.getURL();
     return !url.includes('surface=pin') && (url.includes('surface=action-bar') || url.includes('surface=screenshot') || url.includes('surface=recording') || url.includes('surface=island') || url.includes('surface=edge-notes') || url.includes('surface=finder-panel') || !url.includes('surface='));
   }).map(window => native.windowID(window.getNativeWindowHandle()));
 }
 
-export function updateNativeAppearance(native:NativeCapture,settings:Pick<Settings,'fonts'|'importedFonts'>,screenshot:NativeCapturePreferences){
+function appearanceTheme(settings:Pick<Settings,'fonts'|'importedFonts'>,screenshot:NativeCapturePreferences){
   const theme=nativeTheme();
   if(settings.fonts.ui)theme.uiFonts.unshift(settings.fonts.ui);
   if(settings.fonts.mono)theme.monoFonts.unshift(settings.fonts.mono);
   theme.fontFiles=settings.importedFonts.map(font=>join(app.getPath('userData'),'fonts',font.file));
   Object.assign(theme,{showCrosshair:screenshot.showCrosshair,showLoupeGrid:screenshot.showLoupeGrid,loupeMagnification:screenshot.loupeMagnification,loupeColorFormat:screenshot.loupeColorFormat});
-  native.warmup(theme);
+  return theme;
+}
+
+export function updateNativeAppearance(native:NativeCapture,settings:Pick<Settings,'fonts'|'importedFonts'>,screenshot:NativeCapturePreferences){
+  native.warmup(appearanceTheme(settings,screenshot));
 }
 
 export function prewarmNativeCapture(){

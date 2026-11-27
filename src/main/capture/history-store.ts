@@ -55,7 +55,9 @@ export class CaptureHistoryStore {
     if (!validId(id) || document.source.isEmpty() || document.image.isEmpty()) throw Error('截图历史图片或标识无效');
     const annotations = validateAnnotations(document.annotations, document.source, document.annotations.crop);
     const { width, height } = document.image.getSize(), ratio = Math.min(1, 240 / width, 160 / height);
-    const files = { 'source.png': document.source.toPNG(), 'result.png': document.image.toPNG(), 'annotations.json': Buffer.from(JSON.stringify(annotations) + '\n'), 'thumbnail.png': document.image.resize({ width: Math.max(1, Math.round(width * ratio)), height: Math.max(1, Math.round(height * ratio)) }).toPNG() };
+    const sourcePng = document.source.toPNG();
+    const resultPng = document.source === document.image ? sourcePng : document.image.toPNG();
+    const files = { 'source.png': sourcePng, 'result.png': resultPng, 'annotations.json': Buffer.from(JSON.stringify(annotations) + '\n'), 'thumbnail.png': document.image.resize({ width: Math.max(1, Math.round(width * ratio)), height: Math.max(1, Math.round(height * ratio)) }).toPNG() };
     const now = Date.now(), previous = this.entries.find(item => item.id === id);
     const item: Entry = { id, storage, createdAt: previous?.createdAt ?? now, width, height, byteSize: Object.values(files).reduce((sum, data) => sum + data.length, 0), captureKind: meta.captureKind ?? 'rect', ocrSnippet: (meta.ocrSnippet ?? '').slice(0, 2000), hasAnnotations: annotations.objects.length > 0 || annotations.privacy.length > 0, pixelScale: document.pixelScale };
     const pending = join(this.directory, storage + '.tmp'), complete = join(this.directory, storage);
