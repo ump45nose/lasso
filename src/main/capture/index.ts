@@ -143,12 +143,13 @@ export class CaptureManager {
       const win=this.win;
       if(!owns(e)||!win||this.state?.id!==id||this.state.editId!==editId||this.presented)return;
       if(this.state.editableRegion&&this.native.snapshot().visible){
-        // Wait for Chromium to supply a frame from the hidden editor before swapping windows.
+        // Map the editor below the frozen picker before reading its compositor surface.
+        win.showInactive();
         try{
-          const frame=await win.webContents.capturePage({x:0,y:0,width:1,height:1},{stayHidden:true});
+          const frame=await win.webContents.capturePage({x:0,y:0,width:1,height:1});
           if(frame.isEmpty())throw Error('编辑器首帧为空');
         }catch{
-          if(this.state?.editId===editId)this.native.update({session:id,message:'编辑器未能显示，请重试或取消'});
+          if(this.win===win&&this.state?.editId===editId){win.hide();this.native.update({session:id,message:'编辑器未能显示，请重试或取消'});}
           return;
         }
         if(this.win!==win||this.state?.editId!==editId||this.presented)return;
@@ -660,7 +661,11 @@ export class CaptureManager {
   private configureOverlay(){
     const win=this.win!;win.hide();setWindowPresence(win,false);this.presented=false;
     win.setResizable(false);win.setMovable(false);win.setMinimumSize(0,0);win.setFocusable(true);win.setHasShadow(false);win.setBackgroundColor('#242320');
-    win.setAlwaysOnTop(true,'screen-saver');win.setVisibleOnAllWorkspaces(true,{visibleOnFullScreen:true});win.setBounds(this.bounds);
+    // The picker stays one level above the editor until its first frame is ready.
+    // Electron's default workspace change briefly hides application windows and the Dock.
+    win.setAlwaysOnTop(true,'screen-saver',-1);
+    win.setVisibleOnAllWorkspaces(true,{visibleOnFullScreen:true,skipTransformProcessType:true});
+    win.setBounds(this.bounds);
   }
   private configureResult(){
     const win=this.win!,s=this.state!;win.hide();this.presented=false;
