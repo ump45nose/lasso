@@ -1592,6 +1592,7 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
       // Verify TranslationPane non-provider toggles save even when incomplete DeepL provider is drafted
       await page(sw, `[...document.querySelectorAll('.l-set-nav-item')].find(b => b.textContent.trim() === '翻译').click()`);
       await wait(250);
+      const translationBeforeDraft = await page(sw, `window.desktop.getState().then(s => s.settings.translation)`);
       await page(sw, `[...document.querySelectorAll('.l-seg button')].find(b => b.textContent.includes('DeepL')).click()`);
       await wait(150);
       await page(sw, `document.querySelector('button[role="switch"][aria-label="复制即译"]').click()`);
@@ -1599,7 +1600,7 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
       await page(sw, `[...document.querySelectorAll('.l-seg button')].find(b => b.textContent.includes('每次复制')).click()`);
       await wait(150);
       const transSaved = await page(sw, `window.desktop.getState().then(s => s.settings.translation)`);
-      if (transSaved.copyTranslateEnabled !== false || transSaved.copyTranslateTrigger !== 'every-copy' || transSaved.provider !== 'llm') {
+      if (transSaved.copyTranslateEnabled !== false || transSaved.copyTranslateTrigger !== 'every-copy' || transSaved.provider !== translationBeforeDraft.provider) {
         throw Error('TranslationPane general controls failed to save with incomplete DeepL draft: ' + JSON.stringify(transSaved));
       }
       const stillShowsDeepL = await page(sw, `Boolean(document.getElementById('translation-deepl-key'))`);
@@ -1607,9 +1608,29 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
         throw Error('TranslationPane lost incomplete DeepL draft state after saving copyTranslateEnabled');
       }
       // Restore defaults
-      await page(sw, `[...document.querySelectorAll('.l-seg button')].find(b => b.textContent.includes('AI 大模型')).click()`);
+      await page(sw, `[...document.querySelectorAll('.l-seg button')].find(b => b.textContent.includes('有道中英互译')).click()`);
       await page(sw, `document.querySelector('button[role="switch"][aria-label="复制即译"]').click()`);
       await page(sw, `[...document.querySelectorAll('.l-seg button')].find(b => b.textContent.includes('连按两次')).click()`);
+      await wait(150);
+      names.push(await save(sw, 'v4-b9-translation-youdao'));
+      await page(sw, `document.querySelector('button[aria-label="默认翻译目标语言"]').click()`);
+      await wait(100);
+      const youdaoLangCount = await page(sw, `document.querySelectorAll('[role="listbox"][aria-label="默认翻译目标语言"] [role="option"]').length`);
+      if (youdaoLangCount !== 3) throw Error('Youdao must offer only automatic, Chinese and English target languages');
+      names.push(await save(sw, 'v4-b9-translation-youdao-languages'));
+      await page(sw, `document.querySelector('button[aria-label="默认翻译目标语言"]').click()`);
+      const translationBeforeCredentials = await page(sw, `window.desktop.getState().then(s => s.settings.translation)`);
+      await page(sw, `window.desktop.saveTranslationSettings({ ...${JSON.stringify(translationBeforeCredentials)}, provider: 'deepl', deeplApiKey: 'ui-shot-deepl', googleApiKey: 'ui-shot-google' })`);
+      await wait(120);
+      const redactedTranslation = await page(sw, `window.desktop.getState().then(s => s.settings.translation)`);
+      if (!redactedTranslation.hasDeepLCredential || !redactedTranslation.hasGoogleCredential || 'deeplApiKey' in redactedTranslation || 'googleApiKey' in redactedTranslation) throw Error('Translation credentials leaked to renderer or were not saved');
+      if (await page(sw, `document.getElementById('translation-deepl-key').value`)) throw Error('Saved DeepL credential must not populate its input');
+      names.push(await save(sw, 'v4-b9-translation-credentials-saved'));
+      await page(sw, `[...document.querySelectorAll('button')].find(b => b.textContent.trim() === '清除已保存密钥').click()`);
+      await wait(120);
+      if (await page(sw, `window.desktop.getState().then(s => s.settings.translation.hasDeepLCredential)`)) throw Error('DeepL credential clear did not persist');
+      names.push(await save(sw, 'v4-b9-translation-credentials-cleared'));
+      await page(sw, `window.desktop.saveTranslationSettings({ ...${JSON.stringify(translationBeforeCredentials)}, deeplApiKey: '', googleApiKey: '' })`);
       await wait(150);
 
       // Verify Switch stays in sync when ScreenshotSettings rejects unchecking the last enabled action

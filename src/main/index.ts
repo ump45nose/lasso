@@ -30,6 +30,7 @@ import { readLocalImage } from './capture/local-images';
 import { Images } from './images';
 import { applicationIcon } from './app-icons';
 import { createLocalSecrets } from './local-secrets';
+import { TranslationCredentials } from './translation-secrets';
 import { MediaWindow } from './media-window';
 import { SettingsWindow } from './settings-window';
 import {
@@ -156,6 +157,7 @@ let capture: SelectionCapture;
 let actionBar: ActionBar;
 let island: NotchIsland;
 let lastSelection: SelectionContext | null = null;
+let translationCredentials: TranslationCredentials;
 let smallBounds: Rectangle | null = null;
 let blurTimer: ReturnType<typeof setTimeout>;
 let shownAt = 0;
@@ -665,8 +667,9 @@ async function runGlobalAction(action: GlobalActionId) {
 }
 
 function persistSettings(next: Settings) {
-  const changed = JSON.stringify(next) !== JSON.stringify(state.settings);
   validateGeneralSettings(next);
+  next = { ...next, translation: translationCredentials.update(next.translation) };
+  const changed = JSON.stringify(next) !== JSON.stringify(state.settings);
   if (next.launchAtLogin !== state.settings.launchAtLogin && app.isPackaged && !process.env.LASSO_PROFILE) {
     app.setLoginItemSettings({ openAtLogin: next.launchAtLogin });
   }
@@ -1592,6 +1595,14 @@ async function boot() {
   };
 
   if (recoveredConfigs.length) state.notice = recoveredConfigs.join('；');
+  translationCredentials = new TranslationCredentials(app.getPath('userData'));
+  const legacyTranslation = state.settings.translation;
+  state.settings.translation = translationCredentials.update(legacyTranslation);
+  if (legacyTranslation.deeplApiKey !== undefined || legacyTranslation.googleApiKey !== undefined) {
+    // Commit encrypted credentials first; an interrupted settings rewrite is safe to retry.
+    writeSettings(settingsPath, state.settings);
+  }
+
   nativeTheme.themeSource = state.settings.themeMode === 'system' ? 'system' : 'light';
   if (app.isPackaged && !process.env.LASSO_PROFILE) {
     app.setLoginItemSettings({ openAtLogin: state.settings.launchAtLogin });

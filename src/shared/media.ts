@@ -74,13 +74,15 @@ export interface ApiConnectionInput {
   models?: string[];
 }
 export type TranslationLang = 'auto' | 'zh' | 'en' | 'ja' | 'ko' | 'fr' | 'de';
-export type TranslationProvider = 'system' | 'deepl' | 'google' | 'llm';
+export type TranslationProvider = 'youdao' | 'system' | 'deepl' | 'google' | 'llm';
 export interface TranslationSettings {
   provider?: TranslationProvider;
   connectionId: string;
   model: string;
   deeplApiKey?: string;
   googleApiKey?: string;
+  hasDeepLCredential?: boolean;
+  hasGoogleCredential?: boolean;
   targetLang: TranslationLang;
   copyTranslateEnabled: boolean;
   copyTranslateTrigger: 'double-cmd-c' | 'every-copy';
@@ -88,11 +90,9 @@ export interface TranslationSettings {
 export const DEFAULT_OPENAI_CONNECTION_ID = 'conn-openai-default';
 export const DEFAULT_TRANSLATION_MODEL = 'gpt-6-luna';
 export const translationDefaults = (): TranslationSettings => ({
-  provider: 'llm',
+  provider: 'youdao',
   connectionId: DEFAULT_OPENAI_CONNECTION_ID,
   model: DEFAULT_TRANSLATION_MODEL,
-  deeplApiKey: '',
-  googleApiKey: '',
   targetLang: 'auto',
   copyTranslateEnabled: false,
   copyTranslateTrigger: 'double-cmd-c'
@@ -104,7 +104,7 @@ export function normalizeTranslationSettings(value: unknown): TranslationSetting
   const provider: TranslationProvider = raw.provider
     ? raw.provider
     : (input.connectionId && input.model.trim()) ? 'llm' : 'system';
-  if (!['system', 'deepl', 'google', 'llm'].includes(provider) ||
+  if (!['youdao', 'system', 'deepl', 'google', 'llm'].includes(provider) ||
     typeof input.connectionId !== 'string' || (input.connectionId && !/^[a-zA-Z0-9_-]{1,128}$/.test(input.connectionId)) ||
     typeof input.model !== 'string' || input.model.length > 512 ||
     typeof (input.deeplApiKey ?? '') !== 'string' || (input.deeplApiKey ?? '').length > 512 ||
@@ -115,8 +115,10 @@ export function normalizeTranslationSettings(value: unknown): TranslationSetting
     provider,
     connectionId: input.connectionId,
     model: input.model.trim(),
-    deeplApiKey: (input.deeplApiKey ?? '').trim(),
-    googleApiKey: (input.googleApiKey ?? '').trim(),
+    ...(raw.deeplApiKey !== undefined ? { deeplApiKey: raw.deeplApiKey.trim() } : {}),
+    ...(raw.googleApiKey !== undefined ? { googleApiKey: raw.googleApiKey.trim() } : {}),
+    hasDeepLCredential: raw.hasDeepLCredential === true,
+    hasGoogleCredential: raw.hasGoogleCredential === true,
     targetLang: input.targetLang,
     copyTranslateEnabled: input.copyTranslateEnabled,
     copyTranslateTrigger: input.copyTranslateTrigger

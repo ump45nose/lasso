@@ -1,6 +1,8 @@
 import { app, clipboard, ipcMain, screen } from 'electron';
 import type { BrowserWindow, IpcMainEvent, IpcMainInvokeEvent } from 'electron';
 import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { TranslationCredentials } from './translation-secrets';
 import { appearanceOf, type Settings, type SettingsSection, type TranslatorEngineOption, type TranslatorWindowState } from '../shared/contracts';
 import { DEFAULT_OPENAI_CONNECTION_ID, DEFAULT_TRANSLATION_MODEL, type TranslationLang, type TranslationProvider, type TranslationSettings } from '../shared/media';
 import { normalizeTranslationMarkdown } from '../shared/translation-markdown';
@@ -41,6 +43,34 @@ const DEEPLX_LANG_MAP: Record<Exclude<TranslationLang, 'auto'>, string> = {
 
 const translationCache = new Map<string, string>();
 
+function translationFetch(url: string, init: RequestInit): Promise<Response> {
+  const timeout = AbortSignal.timeout(15_000);
+  return fetch(url, { ...init, signal: init.signal ? AbortSignal.any([init.signal, timeout]) : timeout });
+}
+
+async function translateViaYoudao(text: string, target: Exclude<TranslationLang, 'auto'>, signal?: AbortSignal): Promise<string> {
+  if (target !== 'zh' && target !== 'en' || /[぀-ヿ가-힯]/.test(text)) {
+    throw Error('有道中英互译仅支持中文与英文，请选择 Google、腾讯、DeepL 或 AI 翻译处理其他语种');
+  }
+  const res = await translationFetch('https://m.youdao.com/translate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': 'Mozilla/5.0' },
+    body: new URLSearchParams({ inputtext: text, type: target === 'zh' ? 'EN2ZH_CN' : 'ZH_CN2EN' }),
+    signal
+  });
+  if (!res.ok) throw Error(`有道中英互译响应异常 (${res.status})`);
+  const html = await res.text();
+  const result = html.match(/id="translateResult">\s*([\s\S]*?)\s*<\/ul>/);
+  const translated = result ? [...result[1].matchAll(/<li>([\s\S]*?)<\/li>/g)].map(item => item[1].trim()).join('\n') : '';
+  if (!translated.trim()) throw Error('有道中英互译未返回结果，请重试或选择其他翻译引擎');
+  const entities: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+  return translated.replace(/<[^>]*>/g, '').replace(/&#(\d+);|&#x([0-9a-f]+);|&(amp|lt|gt|quot|apos);/gi, (match, decimal: string, hex: string, entity: string) => {
+    if (entity) return entities[entity.toLowerCase()];
+    const code = decimal ? Number(decimal) : parseInt(hex, 16);
+    return code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : match;
+  });
+}
+
 function getCachedTranslation(key: string): string | undefined {
   const val = translationCache.get(key);
   if (val !== undefined) {
@@ -58,31 +88,8 @@ function setCachedTranslation(key: string, val: string) {
   translationCache.set(key, val);
 }
 
-async function translateViaYoudaoMobile(text: string, target: Exclude<TranslationLang, 'auto'>, signal?: AbortSignal): Promise<string> {
-  if (text.includes('\n') || target === 'de') throw Error('skip-youdao-mobile');
-  const typeMap: Record<Exclude<TranslationLang, 'auto'>, string> = {
-    zh: 'AUTO', en: 'ZH_CN2EN', ja: 'ZH_CN2JA', ko: 'ZH_CN2KR', fr: 'ZH_CN2FR', de: 'AUTO'
-  };
-  const body = new URLSearchParams({ inputtext: text, type: typeMap[target] });
-  const res = await fetch('https://m.youdao.com/translate', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded',
-      'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148'
-    },
-    body,
-    signal
-  });
-  if (!res.ok) throw Error(`有道翻译响应异常 (${res.status})`);
-  const html = await res.text();
-  const match = html.match(/id="translateResult">\s*([\s\S]*?)\s*<\/ul>/);
-  const out = match ? [...match[1].matchAll(/<li>([\s\S]*?)<\/li>/g)].map(item => item[1].trim()).join('\n') : '';
-  if (!out.trim()) throw Error('有道翻译结果为空');
-  return out;
-}
-
 async function translateViaTranSmart(text: string, target: Exclude<TranslationLang, 'auto'>, signal?: AbortSignal): Promise<string> {
-  const res = await fetch('https://transmart.qq.com/api/imt', {
+  const res = await translationFetch('https://transmart.qq.com/api/imt', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0' },
     body: JSON.stringify({
@@ -104,12 +111,12 @@ async function translateViaTranSmart(text: string, target: Exclude<TranslationLa
 async function translateViaGooglePublic(text: string, target: Exclude<TranslationLang, 'auto'>, signal?: AbortSignal): Promise<string> {
   const tl = GOOGLE_LANG_MAP[target];
   const url = `https://translate.google.com/translate_a/single?client=dict-chrome-ex&sl=auto&tl=${encodeURIComponent(tl)}&dt=t&q=${encodeURIComponent(text)}`;
-  const res = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' }, signal });
-  if (!res.ok) throw Error(`翻译服务响应异常 (${res.status})`);
+  const res = await translationFetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' }, signal });
+  if (!res.ok) throw Error(`Google 公共翻译响应异常 (${res.status})`);
   const data = await res.json() as unknown;
-  if (!Array.isArray(data) || !Array.isArray(data[0])) throw Error('翻译结果解析失败');
+  if (!Array.isArray(data) || !Array.isArray(data[0])) throw Error('Google 公共翻译结果解析失败');
   const out = (data[0] as unknown[]).map(seg => Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : '').join('');
-  if (!out.trim()) throw Error('翻译结果为空');
+  if (!out.trim()) throw Error('Google 公共翻译结果为空');
   return out;
 }
 
@@ -279,22 +286,12 @@ async function translatePreservingFormat(
     .join('\n');
 }
 
-async function translateViaFastPublic(text: string, target: Exclude<TranslationLang, 'auto'>, signal?: AbortSignal): Promise<string> {
-  return translatePreservingFormat(text, segment =>
-    Promise.any([
-      translateViaYoudaoMobile(segment, target, signal),
-      translateViaTranSmart(segment, target, signal),
-      translateViaGooglePublic(segment, target, signal)
-    ])
-  );
-}
-
 async function translateViaDeepLXRaw(apiKeyOrUrl: string, text: string, target: Exclude<TranslationLang, 'auto'>, signal?: AbortSignal): Promise<string> {
   const endpoint = /^https?:\/\//i.test(apiKeyOrUrl)
     ? apiKeyOrUrl
     : `https://api.deeplx.org/${encodeURIComponent(apiKeyOrUrl)}/translate`;
   const sourceLang = /[一-鿿]/.test(text) ? 'ZH' : 'EN';
-  const res = await fetch(endpoint, {
+  const res = await translationFetch(endpoint, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ text, source_lang: sourceLang, target_lang: DEEPLX_LANG_MAP[target] }),
@@ -311,20 +308,31 @@ async function translateViaDeepLX(apiKeyOrUrl: string, text: string, target: Exc
   return translatePreservingFormat(text, segment => translateViaDeepLXRaw(apiKeyOrUrl, segment, target, signal));
 }
 
-if (!process.env.LASSO_DATA_ROOT) {
-  setTimeout(() => {
-    void translateViaYoudaoMobile('hello', 'zh').catch(() => {});
-    void translateViaTranSmart('hello', 'zh').catch(() => {});
-  }, 800);
+export async function translateTextStream(...args: Parameters<typeof translateUsingSelectedProvider>): ReturnType<typeof translateUsingSelectedProvider> {
+  const [input] = args;
+  try { return await translateUsingSelectedProvider(...args); }
+  catch (error) {
+    if (input.signal?.aborted) throw error;
+    const failure = error as { name?: string; message?: string; cause?: { code?: string } };
+    const timeout = failure?.name === 'TimeoutError' || failure?.name === 'AbortError' || /TIMEOUT/.test(failure?.cause?.code ?? '');
+    const network = failure?.name === 'TypeError' && /fetch|network|load failed/i.test(failure.message ?? '') || /ENOTFOUND|ECONNRESET|ECONNREFUSED|EAI_AGAIN/.test(failure?.cause?.code ?? '');
+    if (timeout || network) {
+      const provider = input.settings.provider ?? (input.settings.connectionId && input.settings.model.trim() ? 'llm' : 'system');
+      const name = provider === 'youdao' ? '有道中英互译' : provider === 'system' ? '腾讯交互翻译' : provider === 'google' ? 'Google 翻译' : provider === 'deepl' ? 'DeepL / DeepLX' : '所选 AI 翻译';
+      throw Error(`${name}${timeout ? '请求超时' : '无法连接'}，请检查网络或代理后重试，或手动选择其他翻译引擎`);
+    }
+    throw error;
+  }
 }
 
-export async function translateTextStream(
+async function translateUsingSelectedProvider(
   input: {
     text: string;
     targetLang: TranslationLang;
     settings: TranslationSettings;
     mediaService: Pick<MediaService, 'connections' | 'streamChat'>;
     signal?: AbortSignal;
+    credential?: (provider: 'deepl' | 'google') => string;
   },
   onDelta?: (translatedText: string, firstTokenMs: number) => void
 ): Promise<{ text: string; model: string; connectionName: string; firstTokenMs: number }> {
@@ -334,13 +342,16 @@ export async function translateTextStream(
   const connection = mediaService.connections().find(item => item.id === settings.connectionId);
   const hasLlm = Boolean(connection && settings.model.trim());
   const provider = settings.provider || (hasLlm ? 'llm' : 'system');
+  if (provider === 'youdao' && (!['auto', 'zh', 'en'].includes(targetLang) || /[぀-ヿ가-힯]/.test(text))) {
+    throw Error('有道中英互译仅支持中文与英文，请选择 Google、腾讯、DeepL 或 AI 翻译处理其他语种');
+  }
 
   if (process.env.LASSO_DATA_ROOT) {
     const ms = Math.max(1, Date.now() - startedAt);
     const mock = /[一-鿿]/.test(text)
       ? 'Keep screenshots, pins, and translations on the same warm sheet of paper.'
       : '菜单栏刘海岛下沉到系统状态栏下方，胶囊和控制面板从此不会挡住摄像头和系统图标。';
-    const mockName = provider === 'llm' && connection ? connection.name : provider === 'deepl' ? 'DeepL' : provider === 'google' ? 'Google' : '内置极速';
+    const mockName = provider === 'llm' && connection ? connection.name : provider === 'deepl' ? 'DeepL' : provider === 'google' ? 'Google' : provider === 'youdao' ? '有道中英互译' : '腾讯交互翻译';
     const mockModel = provider === 'llm' && settings.model.trim() ? settings.model.trim() : mockName;
     onDelta?.(mock, ms);
     return { text: mock, model: mockModel, connectionName: mockName, firstTokenMs: ms };
@@ -351,7 +362,7 @@ export async function translateTextStream(
       throw Error('请先在设置中配置翻译所用的 API 连接与模型，或切换其他翻译引擎');
     }
     if (!connection.hasCredential) {
-      throw Error(`${connection.name} 尚未配置 API Key，请点击上方引擎菜单进入「配置 API 连接」填写密钥，或切换为「内置极速」`);
+      throw Error(`${connection.name} 尚未配置 API Key，请在「配置 API 连接」填写密钥，或手动切换为「有道中英互译」`);
     }
     const result = await mediaService.streamChat(
       { connectionId: settings.connectionId, model: settings.model.trim(), prompt: translationPrompt(text, targetLang), signal },
@@ -361,27 +372,30 @@ export async function translateTextStream(
   }
 
   const effectiveLang = resolveEffectiveLang(text, targetLang);
-  const cacheKey = `${provider}:${effectiveLang}:${text}`;
+  const apiKey = provider === 'deepl' || provider === 'google'
+    ? (input.credential?.(provider) ?? (provider === 'deepl' ? settings.deeplApiKey : settings.googleApiKey) ?? new TranslationCredentials(app.getPath('userData')).get(provider)).trim()
+    : '';
+  const credentialId = createHash('sha256').update(apiKey).digest('hex');
+  const cacheKey = `${provider}:${credentialId}:${effectiveLang}:${text}`;
   const cached = getCachedTranslation(cacheKey);
   if (cached) {
     const firstTokenMs = Math.max(1, Date.now() - startedAt);
     onDelta?.(cached, firstTokenMs);
     return {
       text: cached,
-      model: provider === 'deepl' ? 'DeepLX' : provider === 'google' ? 'Google Translate' : '内置极速',
-      connectionName: provider === 'deepl' ? 'DeepL' : provider === 'google' ? 'Google' : '内置极速',
+      model: provider === 'deepl' ? (/^[0-9a-f-]{36}(:fx)?$/i.test(apiKey) ? 'DeepL' : 'DeepLX') : provider === 'google' ? 'Google Translate' : provider === 'youdao' ? '有道中英互译' : '腾讯交互翻译',
+      connectionName: provider === 'deepl' ? (/^[0-9a-f-]{36}(:fx)?$/i.test(apiKey) ? 'DeepL' : 'DeepLX') : provider === 'google' ? 'Google' : provider === 'youdao' ? '有道中英互译' : '腾讯交互翻译',
       firstTokenMs
     };
   }
 
   if (provider === 'deepl') {
-    const apiKey = settings.deeplApiKey?.trim();
-    if (!apiKey) throw Error('请先在设置中填写 DeepL / DeepLX Key，或切换为内置极速翻译');
+    if (!apiKey) throw Error('请先在设置中填写 DeepL / DeepLX Key，或手动切换为有道中英互译');
     const isOfficialDeepL = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(:fx)?$/.test(apiKey);
     if (isOfficialDeepL) {
       const endpoint = apiKey.endsWith(':fx') ? 'https://api-free.deepl.com/v2/translate' : 'https://api.deepl.com/v2/translate';
       const out = await translatePreservingFormat(text, async segment => {
-        const res = await fetch(endpoint, {
+        const res = await translationFetch(endpoint, {
           method: 'POST',
           headers: { Authorization: `DeepL-Auth-Key ${apiKey}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({ text: [segment], target_lang: DEEPL_LANG_MAP[effectiveLang] }),
@@ -399,40 +413,16 @@ export async function translateTextStream(
       return { text: out, model: 'DeepL', connectionName: 'DeepL', firstTokenMs };
     }
 
-    let firstTokenMs = 0;
-    let fastPreview = '';
-    const fastPromise = translateViaFastPublic(text, effectiveLang, signal).then(out => {
-      if (!firstTokenMs) {
-        firstTokenMs = Math.max(1, Date.now() - startedAt);
-        fastPreview = out;
-        onDelta?.(out, firstTokenMs);
-      }
-      return out;
-    });
-
-    try {
-      const out = await translateViaDeepLX(apiKey, text, effectiveLang, signal);
-      if (!firstTokenMs) firstTokenMs = Math.max(1, Date.now() - startedAt);
-      setCachedTranslation(cacheKey, out);
-      onDelta?.(out, firstTokenMs);
-      return { text: out, model: 'DeepLX', connectionName: 'DeepLX', firstTokenMs };
-    } catch (deeplxError) {
-      try {
-        const fallbackOut = fastPreview || await fastPromise;
-        if (!firstTokenMs) firstTokenMs = Math.max(1, Date.now() - startedAt);
-        setCachedTranslation(cacheKey, fallbackOut);
-        onDelta?.(fallbackOut, firstTokenMs);
-        return { text: fallbackOut, model: 'DeepLX · 极速回退', connectionName: 'DeepLX', firstTokenMs };
-      } catch {
-        throw deeplxError;
-      }
-    }
+    const out = await translateViaDeepLX(apiKey, text, effectiveLang, signal);
+    const firstTokenMs = Math.max(1, Date.now() - startedAt);
+    setCachedTranslation(cacheKey, out);
+    onDelta?.(out, firstTokenMs);
+    return { text: out, model: 'DeepLX', connectionName: 'DeepLX', firstTokenMs };
   }
 
-  if (provider === 'google' && settings.googleApiKey?.trim()) {
-    const apiKey = settings.googleApiKey.trim();
+  if (provider === 'google' && apiKey) {
     const out = await translatePreservingFormat(text, async segment => {
-      const res = await fetch(`https://translation.googleapis.com/language/translate/v2?key=${encodeURIComponent(apiKey)}`, {
+      const res = await translationFetch(`https://translation.googleapis.com/language/translate/v2?key=${encodeURIComponent(apiKey)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ q: segment, target: GOOGLE_LANG_MAP[effectiveLang], format: 'text' }),
@@ -450,14 +440,17 @@ export async function translateTextStream(
     return { text: out, model: 'Google Translate', connectionName: 'Google', firstTokenMs };
   }
 
-  const out = await translateViaFastPublic(text, effectiveLang, signal);
+  const out = await translatePreservingFormat(text, segment => provider === 'google'
+    ? translateViaGooglePublic(segment, effectiveLang, signal)
+    : provider === 'youdao' ? translateViaYoudao(segment, effectiveLang, signal)
+    : translateViaTranSmart(segment, effectiveLang, signal));
   const firstTokenMs = Math.max(1, Date.now() - startedAt);
   setCachedTranslation(cacheKey, out);
   onDelta?.(out, firstTokenMs);
   return {
     text: out,
-    model: provider === 'google' ? 'Google Translate' : '内置极速',
-    connectionName: provider === 'google' ? 'Google' : '内置极速',
+    model: provider === 'google' ? 'Google Translate' : provider === 'youdao' ? '有道中英互译' : '腾讯交互翻译',
+    connectionName: provider === 'google' ? 'Google' : provider === 'youdao' ? '有道中英互译' : '腾讯交互翻译',
     firstTokenMs
   };
 }
@@ -504,7 +497,7 @@ export class TranslatorPanel {
       status: 'idle',
       error: null,
       targetLang: deps.translationSettings().targetLang,
-      provider: 'system',
+      provider: 'youdao',
       connectionId: '',
       connectionName: '',
       model: '',
@@ -663,7 +656,7 @@ export class TranslatorPanel {
 
   async setEngine(req: { provider: TranslationProvider; connectionId?: string; model?: string }): Promise<{ error: string | null }> {
     try {
-      if (!req || !['system', 'deepl', 'google', 'llm'].includes(req.provider)) throw Error('翻译引擎无效');
+      if (!req || !['youdao', 'system', 'deepl', 'google', 'llm'].includes(req.provider)) throw Error('翻译引擎无效');
       const current = this.deps.translationSettings();
       const next: TranslationSettings = {
         ...current,
@@ -769,9 +762,10 @@ export class TranslatorPanel {
       });
     }
     engines.push(
-      { id: 'system', provider: 'system', label: '内置极速', detail: '免配置' },
-      { id: 'deepl', provider: 'deepl', label: 'DeepL', detail: settings.deeplApiKey?.trim() ? '已配置' : '未配密钥', needsKey: !settings.deeplApiKey?.trim() },
-      { id: 'google', provider: 'google', label: 'Google', detail: settings.googleApiKey?.trim() ? 'Cloud API' : '免配置' }
+      { id: 'youdao', provider: 'youdao', label: '有道中英互译', detail: '免配置 · 仅中英' },
+      { id: 'system', provider: 'system', label: '腾讯交互翻译', detail: '免配置' },
+      { id: 'deepl', provider: 'deepl', label: 'DeepL', detail: settings.hasDeepLCredential ? '已配置' : '未配密钥', needsKey: !settings.hasDeepLCredential },
+      { id: 'google', provider: 'google', label: 'Google', detail: settings.hasGoogleCredential ? 'Cloud API' : '免配置' }
     );
 
     this.state.provider = provider;
@@ -789,9 +783,12 @@ export class TranslatorPanel {
     } else if (provider === 'google') {
       this.state.connectionName = 'Google';
       this.state.model = 'Google Translate';
+    } else if (provider === 'youdao') {
+      this.state.connectionName = '有道中英互译';
+      this.state.model = '有道中英互译';
     } else {
-      this.state.connectionName = '内置极速';
-      this.state.model = '内置极速';
+      this.state.connectionName = '腾讯交互翻译';
+      this.state.model = '腾讯交互翻译';
     }
   }
 

@@ -754,7 +754,8 @@ const translationLanguages: readonly (readonly [TranslationLang, string])[] = [
 ];
 
 const translationProviders: readonly (readonly [TranslationProvider, string])[] = [
-  ['system', '内置极速'],
+  ['youdao', '有道中英互译'],
+  ['system', '腾讯交互翻译'],
   ['deepl', 'DeepL'],
   ['google', 'Google'],
   ['llm', 'AI 大模型']
@@ -774,7 +775,7 @@ export function TranslationPane({
     setDraft(prev => {
       const prevIncomplete =
         (prev.provider === 'llm' && (!prev.connectionId || !prev.model.trim())) ||
-        (prev.provider === 'deepl' && !prev.deeplApiKey?.trim());
+        (prev.provider === 'deepl' && !prev.deeplApiKey?.trim() && !prev.hasDeepLCredential);
       if (prevIncomplete && prev.provider !== translation.provider) {
         return {
           ...translation,
@@ -795,7 +796,7 @@ export function TranslationPane({
     setDraft(next);
     const provider = next.provider || 'system';
     const incompleteLlm = provider === 'llm' && (!next.connectionId || !next.model.trim());
-    const incompleteDeepl = provider === 'deepl' && !next.deeplApiKey?.trim();
+    const incompleteDeepl = provider === 'deepl' && next.deeplApiKey === undefined && !next.hasDeepLCredential;
     if (incompleteLlm || incompleteDeepl) {
       const nonProviderChanged =
         next.targetLang !== translation.targetLang ||
@@ -828,10 +829,10 @@ export function TranslationPane({
           <span className="r">供划词「翻译」、独立翻译浮窗、截图选字翻译与复制即译共用</span>
         </div>
         <div className="l-set-card">
-          <div className="l-set-row">
+          <div className="l-set-row col">
             <div className="l-set-row-main">
               <div className="l-set-row-name">首选引擎</div>
-              <div className="l-set-row-sub">内置引擎免配置开箱即用；AI 大模型支持流式地道润色</div>
+              <div className="l-set-row-sub">有道免配置，仅支持中英互译；仅将原文发送至所选渠道</div>
             </div>
             <Segmented
               label="翻译引擎"
@@ -852,11 +853,12 @@ export function TranslationPane({
                       className="l-input mono"
                       type="password"
                       autoComplete="off"
-                      placeholder="输入官方 DeepL Key 或完整 DeepLX /translate 地址"
+                      placeholder={draft.hasDeepLCredential ? '密钥已加密保存；在此输入新值替换' : '输入官方 DeepL Key 或完整 DeepLX /translate 地址'}
                       value={draft.deeplApiKey || ''}
                       onChange={e => setDraft({ ...draft, provider: 'deepl', deeplApiKey: e.target.value })}
                       onBlur={() => void commit({ ...draft, provider: 'deepl' })}
                     />
+                    {draft.hasDeepLCredential && <button type="button" className="l-ghost" onClick={() => void commit({ ...draft, provider: 'deepl', deeplApiKey: '' })}>清除已保存密钥</button>}
                   </div>
                 </div>
               </motion.div>
@@ -866,17 +868,18 @@ export function TranslationPane({
               <motion.div key="tr-google" className="l-set-collapse" {...collapse}>
                 <div className="l-set-row col">
                   <div className="l-field">
-                    <label htmlFor="translation-google-key">Google Cloud API Key（可选，留空走免配置极速通道）</label>
+                    <label htmlFor="translation-google-key">Google Cloud API Key（可选，未配置时使用 Google 公共接口）</label>
                     <input
                       id="translation-google-key"
                       className="l-input mono"
                       type="password"
                       autoComplete="off"
-                      placeholder="留空直接使用内置 Google 翻译，或填入 Cloud Translation Key"
+                      placeholder={draft.hasGoogleCredential ? '密钥已加密保存；在此输入新值替换' : '未配置时使用 Google 公共接口，或填入 Cloud Translation Key'}
                       value={draft.googleApiKey || ''}
                       onChange={e => setDraft({ ...draft, provider: 'google', googleApiKey: e.target.value })}
                       onBlur={() => void commit({ ...draft, provider: 'google' })}
                     />
+                    {draft.hasGoogleCredential && <button type="button" className="l-ghost" onClick={() => void commit({ ...draft, provider: 'google', googleApiKey: '' })}>清除已保存密钥</button>}
                   </div>
                 </div>
               </motion.div>
@@ -907,7 +910,7 @@ export function TranslationPane({
               label="默认翻译目标语言"
               compact
               value={draft.targetLang}
-              options={translationLanguages}
+              options={translationLanguages.filter(([id]) => activeProvider !== 'youdao' || ['auto', 'zh', 'en'].includes(id))}
               onChange={targetLang => void commit({ ...draft, targetLang })}
             />
           </div>

@@ -235,7 +235,7 @@ export function TranslatorWindow() {
 
   const latencyLabel =
     state.firstTokenMs !== null
-      ? state.connectionName.includes('极速') || !state.model
+      ? state.provider !== 'llm' || !state.model
         ? `${state.firstTokenMs}ms`
         : `首字 ${state.firstTokenMs}ms`
       : null;
@@ -321,7 +321,7 @@ export function TranslatorWindow() {
                   style={{ transformOrigin: 'top left' }}
                   {...dropdown()}
                 >
-                  {LANG_OPTIONS.map(([id, fullLabel]) => {
+                  {LANG_OPTIONS.filter(([id]) => state.provider !== 'youdao' || ['auto', 'zh', 'en'].includes(id)).map(([id, fullLabel]) => {
                     const selected = id === state.targetLang;
                     return (
                       <button

@@ -29,7 +29,7 @@ export function createLocalSecrets(directory: string): SecretBox {
   const keyPath = join(directory, 'local-secret.key');
   let cachedKey: Buffer | null = null;
 
-  const ensureKey = (): Buffer => {
+  const ensureKey = (create = true): Buffer => {
     if (cachedKey) return cachedKey;
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     if (existsSync(keyPath)) {
@@ -38,7 +38,9 @@ export function createLocalSecrets(directory: string): SecretBox {
         cachedKey = existing;
         return existing;
       }
+      throw Error('本地凭据加密密钥损坏，原文件已保留');
     }
+    if (!create) throw Error('本地凭据加密密钥缺失');
     const fresh = randomBytes(32);
     writeFileAtomic(keyPath, fresh);
     cachedKey = fresh;
@@ -57,7 +59,7 @@ export function createLocalSecrets(directory: string): SecretBox {
     },
     decrypt(buffer: Buffer): string {
       if (isLocalCiphertext(buffer)) {
-        const key = ensureKey();
+        const key = ensureKey(false);
         const iv = buffer.subarray(MAGIC.byteLength, MAGIC.byteLength + IV_BYTES);
         const tag = buffer.subarray(MAGIC.byteLength + IV_BYTES, HEADER_BYTES);
         const ciphertext = buffer.subarray(HEADER_BYTES);
