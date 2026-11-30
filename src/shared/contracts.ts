@@ -8,6 +8,7 @@ import type { VisionServiceConfig, VisionServiceInput } from './intelligence';
 import type { CaptureDelay, CaptureEfficiencyState, EfficiencyCaptureMode } from './capture-efficiency';
 import type { EditorShortcutMap, GlobalActionId, IgnoredAppRule } from './shortcuts';
 import type { CaptureHistoryState, PinArrangeMode, PinKind, PinWorkspaceSettings, PinWorkspaceState, WebDavConfig, WebDavConfigInput, WebDavSyncDirection } from './history-sync';
+import type { VoiceAudioOutput, VoiceConfig, VoiceExternalSnapshot, VoiceGeminiCatalog, VoiceGeminiStatus, VoiceMemory, VoiceNewsSnapshot, VoiceSecretKey, VoiceSecretStatus, VoiceSnapshot } from './voice';
 
 export type Target = 'chatgpt' | 'gemini' | 'api';
 export type WebTarget = 'chatgpt' | 'gemini';
@@ -204,7 +205,7 @@ export const taskActivityLabels: Record<TaskActivity, string> = {
   draft: '有草稿', complete: '已完成', unknown: '状态待确认', error: '异常'
 };
 
-export type SettingsSection = 'general' | 'selection' | 'presets' | 'translation' | 'connections' | 'capture' | 'suite' | 'shortcuts';
+export type SettingsSection = 'general' | 'selection' | 'presets' | 'voice' | 'translation' | 'connections' | 'capture' | 'suite' | 'shortcuts';
 
 export interface ShellState {
   tasks: TaskSummary[];
@@ -335,6 +336,27 @@ export interface DesktopAPI {
   importFont(): Promise<{ font: ImportedFont | null; error: string | null }>;
   removeFont(file: string): Promise<{ error: string | null }>;
   onState(callback: (state: ShellState) => void): () => void;
+  // Built-in Voice Assistant
+  voiceSnapshot(): Promise<VoiceSnapshot>;
+  voiceSaveConfig(next: VoiceConfig): Promise<VoiceConfig>;
+  voiceSavePersona(markdown: string): Promise<void>;
+  voiceSetSecret(key: VoiceSecretKey, value: string): Promise<VoiceSecretStatus>;
+  voiceClearSecret(key: VoiceSecretKey): Promise<VoiceSecretStatus>;
+  voiceAddFact(fact: string): Promise<VoiceMemory>;
+  voiceRemoveFact(index: number): Promise<VoiceMemory>;
+  voiceClearTurns(): Promise<VoiceMemory>;
+  voiceOpenGeminiLogin(): Promise<void>;
+  voiceBindGeminiUrl(): Promise<{ error: string | null }>;
+  voiceCheckGeminiStatus(): Promise<VoiceGeminiStatus>;
+  voiceFetchGeminiCatalog(): Promise<VoiceGeminiCatalog>;
+  voiceResetGeminiConversation(): Promise<void>;
+  voiceListOutputs(): Promise<VoiceAudioOutput[]>;
+  voiceTestSpeak(text: string, presetId?: string): Promise<{ error: string | null }>;
+  voiceTriggerTalk(): Promise<void>;
+  voiceTriggerSchedule(id: string): Promise<{ error: string | null }>;
+  voicePrewarmSchedule(id: string): Promise<{ error: string | null }>;
+  voiceRefreshSources(): Promise<{ external: VoiceExternalSnapshot; news: VoiceNewsSnapshot }>;
+  onVoiceSnapshot(callback: (snapshot: VoiceSnapshot) => void): () => void;
 }
 
 export interface FastApiCardState {
@@ -497,6 +519,8 @@ export type IslandQuickAction = 'open-launcher' | 'screenshot-area' | 'open-sett
 
 export type IslandMenuAction =
   | { kind: 'open-launcher' }
+  | { kind: 'voice-talk' }
+  | { kind: 'voice-settings' }
   | { kind: 'open-media' }
   | { kind: 'open-settings' }
   | { kind: 'quit' }

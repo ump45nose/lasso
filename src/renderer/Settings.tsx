@@ -5,6 +5,7 @@ import {
   Keyboard,
   Languages,
   LayoutDashboard,
+  Mic,
   Plug,
   Plus,
   SlidersHorizontal,
@@ -26,11 +27,13 @@ import { ConnectionsPane } from './ImageOptionsFields';
 import { Glide, replaySketchDraw, rise } from './motion';
 import { PresetSettings } from './PresetSettings';
 import { ScreenshotSettings } from './ScreenshotSettings';
+import { VoiceSettingsPane } from './voice/VoiceSettings';
 
 const modules: readonly { id: SettingsSection; label: string; icon: IconComponent }[] = [
   { id: 'general', label: '通用与外观', icon: SlidersHorizontal },
   { id: 'selection', label: '划词与动作条', icon: TextCursorInput },
   { id: 'presets', label: 'AI 预设与生图', icon: Sparkles },
+  { id: 'voice', label: '语音助手', icon: Mic },
   { id: 'translation', label: '翻译', icon: Languages },
   { id: 'connections', label: '模型与 API 连接', icon: Plug },
   { id: 'capture', label: '截图、贴图与录屏', icon: Camera },
@@ -153,6 +156,12 @@ export function Settings() {
               <span>新建连接</span>
             </button>
           )}
+          {section === 'voice' && (
+            <button type="button" className="l-btn primary small" onClick={() => void window.desktop.voiceTriggerTalk()}>
+              <Mic size={13} />
+              <span>立即开口聊</span>
+            </button>
+          )}
         </header>
 
         <AnimatePresence mode="wait" initial={false}>
@@ -166,6 +175,13 @@ export function Settings() {
                 creatingKind={creatingPreset}
                 onClearCreate={() => setCreatingPreset(null)}
                 onOpenConnections={() => switchSection('connections')}
+                notify={notify}
+              />
+            )}
+            {section === 'voice' && (
+              <VoiceSettingsPane
+                shortcutLabel={state.settings.actionShortcuts['voice-talk'] || ''}
+                onOpenShortcuts={() => switchSection('shortcuts')}
                 notify={notify}
               />
             )}

@@ -72,6 +72,7 @@ import {
   Mail as LMail,
   Maximize2 as LMaximize2,
   MessageCircle as LMessageCircle,
+  Mic as LMic,
   Minimize2 as LMinimize2,
   Minus as LMinus,
   Monitor as LMonitor,
@@ -273,6 +274,7 @@ export const Timer = make('Timer', LTimer, contentSketches.Timer);
 export const Coffee = make('Coffee', LCoffee, contentSketches.Coffee);
 export const Volume2 = make('Volume2', LVolume2, contentSketches.Volume2);
 export const VolumeX = make('VolumeX', LVolumeX, contentSketches.VolumeX);
+export const Mic = make('Mic', LMic, contentSketches.Mic);
 export const TextCursorInput = make('TextCursorInput', LTextCursorInput, contentSketches.TextCursorInput);
 export const Star = make('Star', LStar, contentSketches.Star);
 export const Keyboard = make('Keyboard', LKeyboard, contentSketches.Keyboard);

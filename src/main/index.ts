@@ -55,7 +55,7 @@ import { NotchIsland } from './island';
 import { nativeAx } from './native-ax';
 import { TaskManager } from './tasks';
 import { readPresets, writePresets, composePrompt, migrateImagePresets } from './presets';
-import { HEADER_HEIGHT, FOOTER_ROW } from '../shared/contracts';
+import { HEADER_HEIGHT, FOOTER_ROW, appearanceOf } from '../shared/contracts';
 import { validateEditorShortcuts, type GlobalActionId, type EditorShortcutMap, type IgnoredAppRule } from '../shared/shortcuts';
 import { captureModeLabels, captureModes, type CaptureMode, type CaptureRect, type EditorPresetSummary } from '../shared/capture';
 import type { CaptureDelay, EfficiencyCaptureMode } from '../shared/capture-efficiency';
@@ -83,6 +83,7 @@ import { RecordingPanel } from './recording-panel';
 import { ActionShortcuts } from './action-shortcuts';
 import { installCaptureLibraryIPC } from './capture-library';
 import { fromMainFrame, result, sealLocal } from './ipc';
+import { VoiceAssistant } from './voice/coordinator';
 
 app.setName('Lasso');
 const isolatedRoot = process.env.LASSO_DATA_ROOT;
@@ -117,6 +118,7 @@ let actionShortcuts: ActionShortcuts;
 let webdav: WebDavSyncService;
 let media: MediaWindow;
 let intelligence: IntelligenceService;
+let voiceAssistant: VoiceAssistant | undefined;
 let fileServices: { start(callback: (path: string) => void): void; stop(): void } | undefined;
 const pendingMediaFiles: string[] = [];
 let openingMediaFile = false;
@@ -395,6 +397,12 @@ async function handleIslandMenuAction(action: IslandMenuAction) {
     case 'open-media':
       void media?.show();
       return;
+    case 'voice-talk':
+      voiceAssistant?.handleHotkeyTrigger();
+      return;
+    case 'voice-settings':
+      openSettings('voice');
+      return;
     case 'open-settings':
       openSettings();
       return;
@@ -477,6 +485,7 @@ function updateTray() {
   tray.setContextMenu(
     Menu.buildFromTemplate([
       { label: '打开 AI 对话窗', accelerator: shortcuts['open-launcher'] || undefined, click: showWindow },
+      { label: '语音对话', accelerator: shortcuts['voice-talk'] || undefined, click: () => voiceAssistant?.handleHotkeyTrigger() },
       { label: '输入翻译', accelerator: shortcuts['open-translator'] || undefined, click: () => island?.translator.open() },
       { label: '剪贴板历史', accelerator: shortcuts['open-clipboard-history'] || undefined, click: () => island?.clipboardHistory.open() },
       { label: '浮动便签', accelerator: shortcuts['toggle-notes'] || undefined, click: () => island?.notes.toggleDrawer(true) },
@@ -621,6 +630,8 @@ async function runGlobalAction(action: GlobalActionId) {
     capture?.current();
     showWindow();
     if (lastSelection) await openPalette('all');
+  } else if (action === 'voice-talk') {
+    voiceAssistant?.handleHotkeyTrigger();
   } else if (action === 'repeat-last') {
     await startScreenshot('repeat');
   } else if (action === 'scroll-capture') {
@@ -1681,12 +1692,13 @@ async function boot() {
 
   const localMainURL = pathToFileURL(join(__dirname, 'renderer/index.html')).href;
   const localPermission = (contents: WebContents | null, permission: string, details: { isMainFrame: boolean; requestingUrl?: string }) =>
-    (contents === win.webContents || contents === settingsWindow.window?.webContents) &&
-    (permission === 'local-fonts' ||
-      (permission === 'clipboard-sanitized-write' &&
-        details.isMainFrame &&
-        Boolean(details.requestingUrl?.startsWith(localMainURL)) &&
-        contents.mainFrame.url.startsWith(localMainURL)));
+    (permission === 'media' && Boolean(details.requestingUrl?.includes('surface=voice-capsule'))) ||
+    ((contents === win.webContents || contents === settingsWindow.window?.webContents) &&
+      (permission === 'local-fonts' ||
+        (permission === 'clipboard-sanitized-write' &&
+          details.isMainFrame &&
+          Boolean(details.requestingUrl?.startsWith(localMainURL)) &&
+          contents.mainFrame.url.startsWith(localMainURL))));
   session.defaultSession.setPermissionCheckHandler((contents, permission, _origin, details) => localPermission(contents, permission, details));
   session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => callback(localPermission(contents, permission, details)));
 
@@ -1957,6 +1969,28 @@ async function boot() {
   });
   webdav.scheduleAutoSync();
 
+  voiceAssistant = new VoiceAssistant({
+    secretBox: createLocalSecrets(app.getPath('userData')),
+    preloadPath: join(__dirname, 'voice-preload.cjs'),
+    rendererFile: join(__dirname, 'renderer/index.html'),
+    appearance: () => appearanceOf(state.settings),
+    captureClipboardImage: () => images.capture(),
+    triggerAreaScreenshot: async () => {
+      await startScreenshot('area');
+    },
+    openRecordingPanel: async () => {
+      await recordingPanel?.show();
+    },
+    openVoiceSettings: () => openSettings('voice'),
+    assertLocal
+  });
+  voiceAssistant.installIPC(snapshot => {
+    const sw = settingsWindow?.window;
+    if (sw && !sw.isDestroyed()) sw.webContents.send('voice:snapshot-changed', snapshot);
+  });
+  voiceAssistant.start();
+  (globalThis as { __lassoVoiceAssistant?: VoiceAssistant }).__lassoVoiceAssistant = voiceAssistant;
+
   fileServices = require(join(__dirname, 'native/file-services.node'));
   fileServices!.start(path => {
     void receiveMediaFile(path);
@@ -2056,6 +2090,7 @@ else {
     }
   });
   app.on('will-quit', () => {
+    voiceAssistant?.dispose();
     webdav?.dispose();
     fileServices?.stop();
     stopCaptureEfficiency?.();

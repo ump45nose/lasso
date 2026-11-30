@@ -70,4 +70,31 @@ for (const [name, frameworks] of Object.entries(modules)) {
   const output = 'dist/native/' + name + '.node';
   if (!existsSync(output) || fileDigest(output) !== receipt.outputDigest) copyFileSync(cached, output);
 }
-console.log('Native modules: ' + compiled + ' compiled, ' + (Object.keys(modules).length - compiled) + ' cached.');
+// Build lightweight Swift CoreAudio + IOBluetooth router for the built-in voice assistant.
+{
+  const source = 'native/voice-audio-router.swift';
+  if (existsSync(source)) {
+    const swiftArgs = ['-O', '-framework', 'CoreAudio', '-framework', 'IOBluetooth', '-framework', 'Foundation', source];
+    const fingerprint = digest(JSON.stringify({ sdk, arch, swiftArgs, source: fileDigest(source) }));
+    const cached = join(cacheRoot, 'voice-audio-router');
+    const receiptPath = join(cacheRoot, 'voice-audio-router.json');
+    let receipt;
+    try { receipt = JSON.parse(readFileSync(receiptPath, 'utf8')); } catch {}
+    if (receipt?.fingerprint !== fingerprint || !existsSync(cached) || fileDigest(cached) !== receipt.outputDigest) {
+      const scratch = mkdtempSync(join(cacheRoot, '.compile-'));
+      try {
+        const output = join(scratch, 'voice-audio-router');
+        execFileSync('/usr/bin/xcrun', ['swiftc', ...swiftArgs, '-o', output], { stdio: 'inherit' });
+        receipt = { fingerprint, outputDigest: fileDigest(output) };
+        writeFileSync(join(scratch, 'receipt.json'), JSON.stringify(receipt) + '\n');
+        renameSync(output, cached);
+        renameSync(join(scratch, 'receipt.json'), receiptPath);
+        compiled++;
+      } finally { rmSync(scratch, { recursive: true, force: true }); }
+    }
+    const output = 'dist/native/voice-audio-router';
+    if (!existsSync(output) || fileDigest(output) !== receipt.outputDigest) copyFileSync(cached, output);
+  }
+}
+const totalNative = Object.keys(modules).length + (existsSync('native/voice-audio-router.swift') ? 1 : 0);
+console.log('Native modules: ' + compiled + ' compiled, ' + (totalNative - compiled) + ' cached.');

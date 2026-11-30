@@ -1,0 +1,1112 @@
+import { BrowserWindow, ipcMain, screen, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron';
+import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import type { Appearance } from '../../shared/contracts';
+import {
+  StreamingSentenceSplitter,
+  applyPronunciationForDisplay,
+  applyPronunciationForSpeech,
+  evaluateDueVoiceSchedules,
+  formatVoiceDayKey,
+  inferIntentFromPlainText,
+  inferSnoozeMinutesFromUserSpeech,
+  renderVoiceTemplate,
+  stripSpeechArtifacts,
+  type VoiceAttachmentPreview,
+  type VoiceBrainReply,
+  type VoiceConfig,
+  type VoiceExternalSnapshot,
+  type VoiceNewsSnapshot,
+  type VoicePlayChunkPayload,
+  type VoiceScheduleRule,
+  type VoiceSecretKey,
+  type VoiceShellState,
+  type VoiceSnapshot,
+  type VoiceStartListenPayload
+} from '../../shared/voice';
+import { writeFileAtomic } from '../files';
+import type { ImageInput } from '../images';
+import { fromMainFrame, result, sealLocal } from '../ipc';
+import type { SecretBox } from '../local-secrets';
+import {
+  VoiceSourcesClient,
+  callVoiceApiBrain,
+  formatChineseDateTime,
+  synthesizeVoiceAudio,
+  transcribeVoiceWav,
+  type SynthesizedVoiceAudio
+} from './clients';
+import { VoiceGeminiWebChannel } from './gemini-web';
+import { VoiceHardwareController } from './hardware';
+import { VoiceStorage, isIsolatedShotsEnv } from './storage';
+
+export interface VoiceAssistantDeps {
+  secretBox: SecretBox;
+  preloadPath: string;
+  rendererFile: string;
+  appearance: () => Appearance;
+  captureClipboardImage: () => Promise<ImageInput>;
+  triggerAreaScreenshot: () => Promise<void>;
+  openRecordingPanel: () => Promise<void>;
+  openVoiceSettings: () => void;
+  assertLocal: (event: IpcMainInvokeEvent) => void;
+  onSettingsChanged?: () => void;
+}
+
+interface PendingListen {
+  requestId: string;
+  resolve: (wav: Buffer | null) => void;
+}
+
+export class VoiceAssistant {
+  readonly storage: VoiceStorage;
+  readonly hardware: VoiceHardwareController;
+  readonly geminiWeb: VoiceGeminiWebChannel;
+  readonly sources: VoiceSourcesClient;
+
+  private capsuleWindow: BrowserWindow | null = null;
+  private schedulerTimer: ReturnType<typeof setInterval> | null = null;
+  private activeAbort: AbortController | null = null;
+  private pendingListen: PendingListen | null = null;
+  private playbackEmptyResolvers: Array<() => void> = [];
+  private isPlayingAudio = false;
+  private scheduledSessionActive = false;
+
+  private snoozeDeadline: Date | null = null;
+  private snoozeRuleId: string | null = null;
+  private attachment: VoiceAttachmentPreview | null = null;
+  private lastExternal: VoiceExternalSnapshot | null = null;
+  private lastNews: VoiceNewsSnapshot | null = null;
+  private shellState: VoiceShellState;
+  private subscribers = new Set<() => void>();
+
+  constructor(private readonly deps: VoiceAssistantDeps) {
+    this.storage = new VoiceStorage(deps.secretBox);
+    this.hardware = new VoiceHardwareController();
+    this.geminiWeb = new VoiceGeminiWebChannel(msg => this.storage.log(msg));
+    this.sources = new VoiceSourcesClient(this.storage.cacheDir);
+    this.lastExternal = this.sources.getCachedExternal();
+    this.lastNews = this.sources.getCachedNews();
+    this.shellState = this.makeInitialShell();
+  }
+
+  private makeInitialShell(): VoiceShellState {
+    const cfg = this.storage.getConfig();
+    const preset = cfg.tts.presets.find(p => p.id === cfg.tts.activePresetId) ?? cfg.tts.presets[0];
+    return {
+      phase: 'idle',
+      level: 0.08,
+      personaName: cfg.personaName,
+      activePresetTitle: preset?.title || '未选声线',
+      activeChannelLabel: cfg.brains.interactiveChannel === 'gemini_web' ? 'Gemini 网页端' : '模型接口',
+      statusText: '随时开口聊，或先截张图一起问',
+      subtitle: '',
+      sessionTitle: '',
+      isScheduledSession: false,
+      snoozeUntilIso: null,
+      attachment: this.attachment,
+      lastError: null,
+      fonts: this.deps.appearance()
+    };
+  }
+
+  start(): void {
+    this.ensureCapsuleWindow();
+    if (!isIsolatedShotsEnv()) {
+      void this.refreshSources().catch(() => {});
+      if (this.schedulerTimer) clearInterval(this.schedulerTimer);
+      this.schedulerTimer = setInterval(() => {
+        void this.tickSchedule(new Date());
+      }, 15_000);
+    }
+    this.storage.log('Lasso VoiceAssistant started');
+  }
+
+  dispose(): void {
+    if (this.schedulerTimer) {
+      clearInterval(this.schedulerTimer);
+      this.schedulerTimer = null;
+    }
+    this.cancelSession();
+    this.geminiWeb.dispose();
+    if (this.capsuleWindow && !this.capsuleWindow.isDestroyed()) this.capsuleWindow.destroy();
+    this.capsuleWindow = null;
+  }
+
+  syncAppearance(): void {
+    this.updateShell({ fonts: this.deps.appearance() }, false);
+  }
+
+  /** Called by Lasso screenshot manager when a screenshot finishes while voice capsule is open or awaiting image. */
+  attachImage(image: { path: string; thumbnail: string }, label = '已附截图'): void {
+    this.attachment = { path: image.path, thumbnail: image.thumbnail, label };
+    this.updateShell({ attachment: this.attachment }, false);
+  }
+
+  clearAttachment(): void {
+    this.attachment = null;
+    this.updateShell({ attachment: null }, false);
+  }
+
+  private ensureCapsuleWindow(): BrowserWindow {
+    if (this.capsuleWindow && !this.capsuleWindow.isDestroyed()) return this.capsuleWindow;
+    const win = new BrowserWindow({
+      width: 420,
+      height: 176,
+      show: false,
+      frame: false,
+      transparent: true,
+      resizable: false,
+      movable: true,
+      hasShadow: false,
+      alwaysOnTop: true,
+      skipTaskbar: true,
+      focusable: false,
+      webPreferences: {
+        preload: this.deps.preloadPath,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        backgroundThrottling: false
+      }
+    });
+    sealLocal(win.webContents);
+    win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    win.setAlwaysOnTop(true, 'floating');
+    this.positionCapsule(win);
+    void win.loadFile(this.deps.rendererFile, { query: { surface: 'voice-capsule' } });
+    win.on('closed', () => {
+      this.capsuleWindow = null;
+    });
+    this.capsuleWindow = win;
+    return win;
+  }
+
+  private positionCapsule(win: BrowserWindow): void {
+    const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+    const { x, y, width, height } = display.workArea;
+    const [w, h] = win.getSize();
+    win.setPosition(Math.round(x + width - w - 20), Math.round(y + height - h - 20), false);
+  }
+
+  /** Used by UI shots harness to render capsule preview in isolation. */
+  previewCapsuleForShots(patch?: Partial<VoiceShellState>): BrowserWindow {
+    const win = this.ensureCapsuleWindow();
+    if (patch) this.shellState = { ...this.shellState, ...patch, fonts: this.deps.appearance() };
+    if (!win.isDestroyed()) win.webContents.send('voice:shell-state', { ...this.shellState });
+    return win;
+  }
+
+  ownsCapsule(event: IpcMainEvent | IpcMainInvokeEvent): boolean {
+    return fromMainFrame(event, this.capsuleWindow);
+  }
+
+  getSnapshot(): VoiceSnapshot {
+    return {
+      config: this.storage.getConfig(),
+      personaMarkdown: this.storage.getPersonaMarkdown(),
+      memory: this.storage.getMemory(),
+      secretStatus: this.storage.getSecretStatus(),
+      shell: { ...this.shellState, fonts: this.deps.appearance() },
+      geminiStatus: this.geminiWeb.getLastStatus(),
+      externalSnapshot: this.lastExternal,
+      newsSnapshot: this.lastNews,
+      recentLogs: this.storage.getRecentLogs()
+    };
+  }
+
+  private notifyAll(): void {
+    for (const fn of this.subscribers) fn();
+    this.deps.onSettingsChanged?.();
+  }
+
+  private updateShell(patch: Partial<VoiceShellState>, manageVisibility = true): void {
+    this.shellState = { ...this.shellState, ...patch, fonts: this.deps.appearance() };
+    const win = this.capsuleWindow;
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('voice:shell-state', { ...this.shellState });
+      if (manageVisibility) {
+        if (this.shellState.phase === 'idle') {
+          if (win.isVisible()) win.hide();
+        } else if (!win.isVisible()) {
+          this.positionCapsule(win);
+          win.showInactive();
+        }
+      }
+    }
+  }
+
+  syncMetadata(): void {
+    const cfg = this.storage.getConfig();
+    const preset = cfg.tts.presets.find(p => p.id === cfg.tts.activePresetId) ?? cfg.tts.presets[0];
+    this.updateShell(
+      {
+        personaName: cfg.personaName,
+        activePresetTitle: preset?.title || '未选声线',
+        activeChannelLabel: cfg.brains.interactiveChannel === 'gemini_web' ? 'Gemini 网页端' : '模型接口'
+      },
+      false
+    );
+    this.notifyAll();
+  }
+
+  private isSessionActive(): boolean {
+    return (
+      this.shellState.phase === 'listening' ||
+      this.shellState.phase === 'thinking' ||
+      this.shellState.phase === 'speaking'
+    );
+  }
+
+  private getTTSSecrets() {
+    return {
+      geminiApiKey: this.storage.getSecret('geminiApiKey'),
+      fishApiKey: this.storage.getSecret('fishApiKey'),
+      openaiTtsApiKey: this.storage.getSecret('openaiTtsApiKey'),
+      colabStudioApiKey: this.storage.getSecret('colabStudioApiKey')
+    };
+  }
+
+  async refreshSources(): Promise<{ external: VoiceExternalSnapshot; news: VoiceNewsSnapshot }> {
+    const cfg = this.storage.getConfig();
+    const [external, news] = await Promise.all([
+      this.sources.refreshExternal(cfg.sources.external, this.storage.getSecret('externalSourceToken')),
+      this.sources.refreshNews(cfg.sources, cfg.proxyUrl)
+    ]);
+    this.lastExternal = external;
+    this.lastNews = news;
+    this.notifyAll();
+    return { external, news };
+  }
+
+  handleHotkeyTrigger(): void {
+    switch (this.shellState.phase) {
+      case 'idle':
+      case 'snoozed':
+        this.startInteractiveConversation();
+        break;
+      case 'listening':
+        this.capsuleWindow?.webContents.send('voice:stop-listen', true);
+        break;
+      case 'thinking':
+      case 'speaking':
+        this.abortCurrentRun();
+        this.startInteractiveConversation();
+        break;
+    }
+  }
+
+  cancelSession(): void {
+    this.abortCurrentRun();
+    if (this.scheduledSessionActive) {
+      void this.hardware.restoreAudioSession();
+      this.scheduledSessionActive = false;
+    }
+    if (this.snoozeDeadline && this.snoozeDeadline.getTime() > Date.now()) {
+      this.updateShell({
+        phase: 'snoozed',
+        level: 0.08,
+        snoozeUntilIso: this.snoozeDeadline.toISOString(),
+        statusText: `将在 ${this.formatHHMM(this.snoozeDeadline)} 再次提醒`,
+        subtitle: ''
+      });
+    } else {
+      this.snoozeDeadline = null;
+      this.snoozeRuleId = null;
+      this.updateShell({
+        phase: 'idle',
+        level: 0.08,
+        isScheduledSession: false,
+        sessionTitle: '',
+        snoozeUntilIso: null,
+        subtitle: ''
+      });
+    }
+    this.notifyAll();
+  }
+
+  snoozeSession(minutes: number, ruleId?: string): void {
+    const mins = Math.max(1, Math.min(60, Math.round(minutes)));
+    const target = new Date(Date.now() + mins * 60_000);
+    this.snoozeDeadline = target;
+    if (ruleId) this.snoozeRuleId = ruleId;
+    this.abortCurrentRun();
+    if (this.scheduledSessionActive) {
+      void this.hardware.restoreAudioSession();
+      this.scheduledSessionActive = false;
+    }
+    this.updateShell({
+      phase: 'snoozed',
+      level: 0.08,
+      snoozeUntilIso: target.toISOString(),
+      statusText: `将在 ${this.formatHHMM(target)} 再次提醒`,
+      subtitle: `好的，${mins} 分钟后准时再叫你。`
+    });
+    this.notifyAll();
+  }
+
+  private abortCurrentRun(): void {
+    if (this.activeAbort) {
+      this.activeAbort.abort();
+      this.activeAbort = null;
+    }
+    if (this.pendingListen) {
+      const p = this.pendingListen;
+      this.pendingListen = null;
+      this.capsuleWindow?.webContents.send('voice:stop-listen', false);
+      p.resolve(null);
+    }
+    this.isPlayingAudio = false;
+    this.capsuleWindow?.webContents.send('voice:stop-playback');
+    for (const fn of this.playbackEmptyResolvers.splice(0)) fn();
+  }
+
+  private waitForPlaybackDrain(signal: AbortSignal): Promise<void> {
+    if (!this.isPlayingAudio) return Promise.resolve();
+    return new Promise(resolve => {
+      const done = () => {
+        signal.removeEventListener('abort', done);
+        resolve();
+      };
+      signal.addEventListener('abort', done, { once: true });
+      this.playbackEmptyResolvers.push(done);
+    });
+  }
+
+  private requestRecording(maxInitialWaitMs: number, signal: AbortSignal): Promise<Buffer | null> {
+    const win = this.ensureCapsuleWindow();
+    if (signal.aborted || win.isDestroyed()) return Promise.resolve(null);
+    const requestId = randomUUID();
+    return new Promise(resolve => {
+      const onAbort = () => {
+        if (this.pendingListen?.requestId === requestId) {
+          this.pendingListen = null;
+          win.webContents.send('voice:stop-listen', false);
+        }
+        resolve(null);
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      this.pendingListen = {
+        requestId,
+        resolve: buf => {
+          signal.removeEventListener('abort', onAbort);
+          resolve(buf);
+        }
+      };
+      const payload: VoiceStartListenPayload = {
+        requestId,
+        maxInitialWaitMs,
+        trailingSilenceMs: 1250,
+        maxTotalDurationMs: 35_000
+      };
+      win.webContents.send('voice:start-listen', payload);
+    });
+  }
+
+  private enqueueAudio(audio: SynthesizedVoiceAudio, subtitle: string): void {
+    const win = this.ensureCapsuleWindow();
+    this.isPlayingAudio = true;
+    this.updateShell({
+      phase: 'speaking',
+      level: 0.3,
+      subtitle,
+      statusText: this.shellState.sessionTitle || '说话中'
+    });
+    const payload: VoicePlayChunkPayload = {
+      chunkId: randomUUID(),
+      audioBase64: audio.buffer.toString('base64'),
+      mimeType: audio.mimeType,
+      subtitle
+    };
+    win.webContents.send('voice:play-chunk', payload);
+  }
+
+  async testSpeak(text: string, presetId?: string): Promise<void> {
+    const cfg = this.storage.getConfig();
+    const spoken = applyPronunciationForSpeech(text, cfg.pronunciationRules);
+    const display = applyPronunciationForDisplay(text, cfg.pronunciationRules);
+    this.abortCurrentRun();
+    const ctrl = new AbortController();
+    this.activeAbort = ctrl;
+    this.updateShell({ phase: 'thinking', sessionTitle: '试听声线', statusText: '正在合成试听语音…', subtitle: display, lastError: null });
+    try {
+      const audio = await synthesizeVoiceAudio(spoken, cfg.tts, this.getTTSSecrets(), {
+        presetId,
+        proxyUrl: cfg.proxyUrl,
+        legacySupportDir: this.storage.legacySupportDir
+      });
+      if (ctrl.signal.aborted) return;
+      this.enqueueAudio(audio, display);
+      await this.waitForPlaybackDrain(ctrl.signal);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.updateShell({ lastError: msg });
+      throw err;
+    } finally {
+      if (this.activeAbort === ctrl) {
+        this.activeAbort = null;
+        this.updateShell({ phase: 'idle', sessionTitle: '', subtitle: '' });
+      }
+    }
+  }
+
+  startInteractiveConversation(): void {
+    this.abortCurrentRun();
+    if (this.scheduledSessionActive) {
+      void this.hardware.restoreAudioSession();
+      this.scheduledSessionActive = false;
+    }
+    const ctrl = new AbortController();
+    this.activeAbort = ctrl;
+    this.updateShell({ isScheduledSession: false, sessionTitle: '语音对话', lastError: null });
+    void this.runConversationLoop({ initialWaitMs: 11_000, followupWaitMs: 9_000, signal: ctrl.signal }).finally(() => {
+      if (this.activeAbort === ctrl) {
+        this.activeAbort = null;
+        if (this.shellState.phase !== 'snoozed') {
+          this.updateShell({ phase: 'idle', sessionTitle: '', subtitle: '' });
+        }
+        this.notifyAll();
+      }
+    });
+  }
+
+  private async runConversationLoop(opts: {
+    initialWaitMs: number;
+    followupWaitMs: number;
+    scheduleRuleId?: string;
+    signal: AbortSignal;
+  }): Promise<boolean> {
+    let heardAny = false;
+    for (let turn = 0; turn < 6 && !opts.signal.aborted; turn++) {
+      const cfg = this.storage.getConfig();
+      this.updateShell({
+        phase: 'listening',
+        level: 0.08,
+        statusText: turn === 0 ? '我在听，直接说…' : '继续说，或按 Esc 结束…',
+        subtitle: ''
+      });
+      const wav = await this.requestRecording(turn === 0 ? opts.initialWaitMs : opts.followupWaitMs, opts.signal);
+      if (!wav || opts.signal.aborted) break;
+
+      this.updateShell({ phase: 'thinking', level: 0.22, statusText: '正在听写…', subtitle: '' });
+      let transcript: { cleanText: string; rawText: string };
+      try {
+        transcript = await transcribeVoiceWav(wav, cfg.asr, this.storage.getSecret('asrApiKey'));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (turn === 0) {
+          this.updateShell({ lastError: msg, statusText: msg });
+          this.storage.log(`ASR error: ${msg}`);
+        }
+        break;
+      }
+
+      heardAny = true;
+      const attachedImagePath = this.attachment?.path;
+      this.storage.appendTurn('user', attachedImagePath ? `[附截图] ${transcript.cleanText}` : transcript.cleanText);
+      this.updateShell({
+        phase: 'thinking',
+        level: 0.25,
+        statusText: cfg.brains.interactiveChannel === 'gemini_web' ? 'Gemini 网页端正在回复…' : '正在思考…',
+        subtitle: `「${transcript.cleanText}」`
+      });
+
+      try {
+        const reply = await this.generateAndSpeak({
+          userMessage: transcript.cleanText,
+          channelMode: cfg.brains.interactiveChannel,
+          isSystemTrigger: false,
+          freshWebSession: !cfg.brains.geminiWeb.reuseConversationForInteractive,
+          imagePath: attachedImagePath,
+          signal: opts.signal
+        });
+        if (attachedImagePath) this.clearAttachment();
+        if (opts.signal.aborted) break;
+        if (reply.remember?.length) this.storage.addFacts(reply.remember);
+        this.storage.appendTurn('assistant', reply.displayText);
+        this.notifyAll();
+
+        if (reply.intent === 'snooze') {
+          this.snoozeSession(reply.snoozeMinutes ?? 10, opts.scheduleRuleId);
+          return true;
+        }
+        if (reply.intent === 'end') break;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.updateShell({ lastError: msg, statusText: msg });
+        this.storage.log(`Voice turn error: ${msg}`);
+        break;
+      }
+    }
+    return heardAny;
+  }
+
+  private async generateAndSpeak(opts: {
+    userMessage: string;
+    channelMode: VoiceConfig['brains']['interactiveChannel'] | VoiceScheduleRule['brainChannel'];
+    isSystemTrigger: boolean;
+    freshWebSession: boolean;
+    imagePath?: string;
+    signal: AbortSignal;
+  }): Promise<VoiceBrainReply> {
+    const cfg = this.storage.getConfig();
+    const ttsSecrets = this.getTTSSecrets();
+    const rules = cfg.pronunciationRules;
+    const preferWeb = opts.channelMode === 'gemini_web' || (opts.channelMode === 'auto' && cfg.brains.geminiWeb.enabled);
+
+    type Slot = Promise<{ audio: SynthesizedVoiceAudio; display: string } | null>;
+    const slots: Slot[] = [];
+    let streamedCount = 0;
+    let subtitleSoFar = '';
+    let dispatching = false;
+
+    const kick = () => {
+      if (dispatching) return;
+      dispatching = true;
+      void (async () => {
+        try {
+          while (slots.length > 0 && !opts.signal.aborted) {
+            const res = await slots.shift()!;
+            if (!res || opts.signal.aborted) continue;
+            subtitleSoFar = subtitleSoFar ? `${subtitleSoFar}${res.display}` : res.display;
+            this.enqueueAudio(res.audio, subtitleSoFar);
+          }
+        } finally {
+          dispatching = false;
+          if (slots.length > 0 && !opts.signal.aborted) kick();
+        }
+      })();
+    };
+
+    if (preferWeb && cfg.brains.geminiWeb.enabled) {
+      try {
+        const nowStr = formatChineseDateTime(new Date());
+        const webPrompt = opts.isSystemTrigger
+          ? `[桌面语音播报 · ${nowStr}] 请直接输出一段纯中文自然口语台词（不要加解释、Markdown、编号或括号动作）：\n\n${opts.userMessage}`
+          : `[语音对话 · ${nowStr} · 请用简短自然口语回复，不要用 Markdown、编号或括号动作] ${opts.userMessage}`;
+        const splitter = cfg.brains.geminiWeb.streamSpeakBySentence ? new StreamingSentenceSplitter() : null;
+
+        const enqueuePiece = (piece: string) => {
+          const spoken = applyPronunciationForSpeech(piece, rules);
+          const display = applyPronunciationForDisplay(piece, rules);
+          if (!spoken) return;
+          streamedCount += 1;
+          slots.push(
+            synthesizeVoiceAudio(spoken, cfg.tts, ttsSecrets, {
+              proxyUrl: cfg.proxyUrl,
+              legacySupportDir: this.storage.legacySupportDir
+            })
+              .then(audio => ({ audio, display }))
+              .catch(() => null)
+          );
+          kick();
+        };
+
+        const fullRaw = await this.geminiWeb.ask(webPrompt, cfg.brains.geminiWeb, {
+          freshSession: opts.freshWebSession,
+          imagePath: opts.imagePath,
+          signal: opts.signal,
+          onDelta: splitter
+            ? delta => {
+                for (const piece of splitter.push(delta)) enqueuePiece(piece);
+              }
+            : undefined
+        });
+        if (splitter) {
+          for (const tail of splitter.flush()) enqueuePiece(tail);
+        }
+
+        const cleaned = stripSpeechArtifacts(fullRaw);
+        const reply: VoiceBrainReply = {
+          spokenText: applyPronunciationForSpeech(cleaned, rules),
+          displayText: applyPronunciationForDisplay(cleaned, rules),
+          intent: !opts.isSystemTrigger && inferSnoozeMinutesFromUserSpeech(opts.userMessage)
+            ? 'snooze'
+            : inferIntentFromPlainText(applyPronunciationForDisplay(cleaned, rules)),
+          snoozeMinutes: !opts.isSystemTrigger ? inferSnoozeMinutesFromUserSpeech(opts.userMessage) ?? undefined : undefined
+        };
+
+        if (streamedCount > 0) {
+          while ((slots.length > 0 || dispatching) && !opts.signal.aborted) {
+            await new Promise(r => setTimeout(r, 80));
+          }
+          await this.waitForPlaybackDrain(opts.signal);
+        } else if (!opts.signal.aborted) {
+          const audio = await synthesizeVoiceAudio(reply.spokenText, cfg.tts, ttsSecrets, {
+            proxyUrl: cfg.proxyUrl,
+            legacySupportDir: this.storage.legacySupportDir
+          });
+          if (!opts.signal.aborted) {
+            this.enqueueAudio(audio, reply.displayText);
+            await this.waitForPlaybackDrain(opts.signal);
+          }
+        }
+        return reply;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.storage.log(`Gemini web failed (${msg})`);
+        const canFallback =
+          opts.channelMode === 'auto' &&
+          cfg.brains.api.enabled &&
+          Boolean(this.storage.getSecret('llmApiKey').trim());
+        if (!canFallback) throw err;
+      }
+    }
+
+    const reply = await callVoiceApiBrain(
+      opts.userMessage,
+      {
+        config: cfg,
+        personaMarkdown: this.storage.getPersonaMarkdown(),
+        memory: this.storage.getMemory(),
+        external: this.lastExternal,
+        news: this.lastNews,
+        now: new Date()
+      },
+      this.storage.getSecret('llmApiKey'),
+      { isSystemTrigger: opts.isSystemTrigger, imagePath: opts.imagePath, signal: opts.signal }
+    );
+    if (!opts.signal.aborted) {
+      const audio = await synthesizeVoiceAudio(reply.spokenText, cfg.tts, ttsSecrets, {
+        proxyUrl: cfg.proxyUrl,
+        legacySupportDir: this.storage.legacySupportDir
+      });
+      if (!opts.signal.aborted) {
+        this.enqueueAudio(audio, reply.displayText);
+        await this.waitForPlaybackDrain(opts.signal);
+      }
+    }
+    return reply;
+  }
+
+  private findCachedScheduleAudio(ruleId: string, dayKey: string): { audio: SynthesizedVoiceAudio; reply?: VoiceBrainReply } | null {
+    const dirs = [this.storage.cacheDir, join(this.storage.legacySupportDir, 'cache')];
+    const prefixes = [`schedule-${ruleId}`];
+    if (ruleId === 'morning-wakeup') prefixes.push('wakeup');
+    if (ruleId === 'bedtime-reminder') prefixes.push('bedtime');
+
+    for (const dir of dirs) {
+      for (const prefix of prefixes) {
+        for (const [ext, mime] of [
+          ['wav', 'audio/wav'],
+          ['mp3', 'audio/mpeg']
+        ] as const) {
+          const file = join(dir, `${prefix}-${dayKey}.${ext}`);
+          if (existsSync(file) && statSync(file).size > 1024) {
+            let reply: VoiceBrainReply | undefined;
+            const meta = join(dir, `${prefix}-${dayKey}.json`);
+            if (existsSync(meta)) {
+              try {
+                const raw = JSON.parse(readFileSync(meta, 'utf8')) as Record<string, unknown>;
+                const spoken = String(raw.spokenText || raw.spoken_text || '');
+                const display = String(raw.displayText || raw.display_text || spoken);
+                if (spoken) {
+                  const rules = this.storage.getConfig().pronunciationRules;
+                  reply = {
+                    spokenText: applyPronunciationForSpeech(spoken, rules),
+                    displayText: applyPronunciationForDisplay(display, rules),
+                    intent: 'continue'
+                  };
+                }
+              } catch {}
+            }
+            return { audio: { buffer: readFileSync(file), mimeType: mime, extension: ext }, reply };
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  async prewarmSchedule(ruleId: string, now = new Date()): Promise<boolean> {
+    const cfg = this.storage.getConfig();
+    const rule = cfg.schedules.find(s => s.id === ruleId);
+    if (!rule) return false;
+    const dayKey = formatVoiceDayKey(now);
+    if (this.findCachedScheduleAudio(rule.id, dayKey)) {
+      this.storage.markPrewarmed(rule.id, dayKey);
+      return true;
+    }
+    await this.refreshSources();
+    const reply = await this.generateScheduleReply(rule, dayKey, now, false);
+    const audio = await synthesizeVoiceAudio(reply.spokenText, cfg.tts, this.getTTSSecrets(), {
+      proxyUrl: cfg.proxyUrl,
+      legacySupportDir: this.storage.legacySupportDir
+    });
+    writeFileAtomic(join(this.storage.cacheDir, `schedule-${rule.id}-${dayKey}.${audio.extension}`), audio.buffer);
+    writeFileAtomic(join(this.storage.cacheDir, `schedule-${rule.id}-${dayKey}.json`), JSON.stringify(reply, null, 2) + '\n');
+    this.storage.markPrewarmed(rule.id, dayKey);
+    this.storage.log(`Schedule prewarm ok: ${rule.name}`);
+    this.notifyAll();
+    return true;
+  }
+
+  private async generateScheduleReply(
+    rule: VoiceScheduleRule,
+    dayKey: string,
+    now: Date,
+    isSnoozeRetry: boolean,
+    signal?: AbortSignal
+  ): Promise<VoiceBrainReply> {
+    const cfg = this.storage.getConfig();
+    if (!isSnoozeRetry && rule.externalGreetingSlot.trim()) {
+      const prewritten = await this.sources.fetchPrewrittenGreeting(
+        cfg.sources.external,
+        this.storage.getSecret('externalSourceToken'),
+        dayKey,
+        rule.externalGreetingSlot.trim()
+      );
+      if (prewritten) {
+        this.storage.log(`Schedule "${rule.name}" using prewritten external greeting`);
+        return {
+          spokenText: applyPronunciationForSpeech(prewritten, cfg.pronunciationRules),
+          displayText: applyPronunciationForDisplay(prewritten, cfg.pronunciationRules),
+          intent: 'continue'
+        };
+      }
+    }
+
+    const basePrompt = renderVoiceTemplate(rule.promptTemplate, {
+      time: formatChineseDateTime(now),
+      userName: cfg.userName,
+      personaName: cfg.personaName,
+      ruleName: rule.name
+    });
+    const prompt = isSnoozeRetry
+      ? `${basePrompt}\n补充说明：刚才已经提醒过一次但 ${cfg.userName} 还没有回应，请用更贴近简短（50～80 字）的口吻再催一次并等他回应。`
+      : basePrompt;
+
+    const preferWeb = rule.brainChannel === 'gemini_web' || (rule.brainChannel === 'auto' && cfg.brains.geminiWeb.enabled);
+    if (preferWeb && cfg.brains.geminiWeb.enabled) {
+      try {
+        const extra: string[] = [
+          `[桌面语音播报 · ${formatChineseDateTime(now)}] 请直接输出纯中文自然口语台词（不要加解释、Markdown、编号或括号动作）：`,
+          prompt
+        ];
+        if (this.lastExternal?.latestSummary?.trim()) extra.push(`近期复盘与待办参考：\n${this.lastExternal.latestSummary.slice(0, 1800)}`);
+        if (rule.includeNews && this.lastNews?.headlines?.length) extra.push(`今日要闻参考：\n${this.lastNews.headlines.slice(0, 6).join('\n')}`);
+        const raw = await this.geminiWeb.ask(extra.join('\n\n'), cfg.brains.geminiWeb, { freshSession: true, signal });
+        const cleaned = stripSpeechArtifacts(raw);
+        return {
+          spokenText: applyPronunciationForSpeech(cleaned, cfg.pronunciationRules),
+          displayText: applyPronunciationForDisplay(cleaned, cfg.pronunciationRules),
+          intent: 'continue'
+        };
+      } catch (err) {
+        const canFallback = rule.brainChannel === 'auto' && cfg.brains.api.enabled && Boolean(this.storage.getSecret('llmApiKey').trim());
+        if (!canFallback) throw err;
+      }
+    }
+
+    return callVoiceApiBrain(
+      prompt,
+      {
+        config: cfg,
+        personaMarkdown: this.storage.getPersonaMarkdown(),
+        memory: this.storage.getMemory(),
+        external: this.lastExternal,
+        news: rule.includeNews ? this.lastNews : null,
+        now
+      },
+      this.storage.getSecret('llmApiKey'),
+      { isSystemTrigger: true, signal }
+    );
+  }
+
+  async triggerScheduleNow(ruleId: string, isSnoozeRetry = false): Promise<void> {
+    const cfg = this.storage.getConfig();
+    const rule = cfg.schedules.find(s => s.id === ruleId);
+    if (!rule) return;
+
+    this.abortCurrentRun();
+    this.snoozeDeadline = null;
+    this.snoozeRuleId = rule.id;
+    const ctrl = new AbortController();
+    this.activeAbort = ctrl;
+    this.scheduledSessionActive = true;
+
+    const now = new Date();
+    const dayKey = formatVoiceDayKey(now);
+    this.storage.markTriggered(rule.id, dayKey);
+    this.updateShell({
+      phase: 'thinking',
+      level: 0.22,
+      isScheduledSession: true,
+      sessionTitle: rule.name,
+      statusText: `正在准备「${rule.name}」…`,
+      subtitle: '',
+      snoozeUntilIso: null,
+      lastError: null
+    });
+
+    try {
+      const output = await this.hardware.prepareScheduledAudioSession(rule);
+      this.storage.log(`Schedule triggered: ${rule.name} output=${output} retry=${isSnoozeRetry}`);
+
+      let openingAudio: SynthesizedVoiceAudio | null = null;
+      let openingReply: VoiceBrainReply | null = null;
+      if (!isSnoozeRetry) {
+        const cached = this.findCachedScheduleAudio(rule.id, dayKey);
+        if (cached) {
+          openingAudio = cached.audio;
+          openingReply = cached.reply ?? null;
+        }
+      }
+      if (!openingAudio) {
+        if (!this.lastExternal || (rule.includeNews && !this.lastNews)) await this.refreshSources();
+        try {
+          openingReply = await this.generateScheduleReply(rule, dayKey, now, isSnoozeRetry, ctrl.signal);
+          openingAudio = await synthesizeVoiceAudio(openingReply.spokenText, cfg.tts, this.getTTSSecrets(), {
+            proxyUrl: cfg.proxyUrl,
+            legacySupportDir: this.storage.legacySupportDir
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.storage.log(`Schedule synth error: ${msg}`);
+          this.updateShell({ lastError: msg });
+        }
+      }
+      if (ctrl.signal.aborted) return;
+
+      if (openingAudio) {
+        const subtitle = openingReply?.displayText || `${cfg.userName}，${rule.name}时间到了。`;
+        this.storage.appendTurn('assistant', subtitle);
+        this.enqueueAudio(openingAudio, subtitle);
+        await this.waitForPlaybackDrain(ctrl.signal);
+      } else {
+        const fallback = `${cfg.userName}，${rule.name}时间到了，网络刚刚没连上，记得看一下安排哦。`;
+        this.updateShell({ phase: 'speaking', level: 0.45, subtitle: fallback });
+        await this.hardware.speakEmergencyFallback(fallback);
+      }
+      if (ctrl.signal.aborted) return;
+
+      if (rule.listenAfterSpeak) {
+        const replied = await this.runConversationLoop({
+          initialWaitMs: 20_000,
+          followupWaitMs: 11_000,
+          scheduleRuleId: rule.id,
+          signal: ctrl.signal
+        });
+        if (ctrl.signal.aborted) return;
+        if (!replied && !isSnoozeRetry && rule.retryOnNoReplyMinutes > 0) {
+          this.snoozeSession(rule.retryOnNoReplyMinutes, rule.id);
+          return;
+        }
+      }
+    } finally {
+      if (this.activeAbort === ctrl) {
+        this.activeAbort = null;
+        if (this.scheduledSessionActive) {
+          await this.hardware.restoreAudioSession();
+          this.scheduledSessionActive = false;
+        }
+        if (this.shellState.phase !== 'snoozed') {
+          this.updateShell({ phase: 'idle', isScheduledSession: false, sessionTitle: '', subtitle: '' });
+        }
+        this.notifyAll();
+      }
+    }
+  }
+
+  async tickSchedule(now: Date): Promise<void> {
+    if (this.snoozeDeadline && now >= this.snoozeDeadline) {
+      const ruleId = this.snoozeRuleId;
+      this.snoozeDeadline = null;
+      if (ruleId) await this.triggerScheduleNow(ruleId, true);
+      return;
+    }
+    const cfg = this.storage.getConfig();
+    if (!cfg.enabled || this.isSessionActive()) return;
+    this.storage.reloadMemory();
+    const due = evaluateDueVoiceSchedules(
+      cfg.schedules,
+      now,
+      (id, dayKey) => this.storage.hasPrewarmed(id, dayKey),
+      (id, dayKey) => this.storage.hasTriggered(id, dayKey)
+    );
+    if (!due) return;
+    if (due.action === 'prewarm') {
+      await this.prewarmSchedule(due.rule.id, now).catch(err => {
+        this.storage.log(`Prewarm error: ${err instanceof Error ? err.message : String(err)}`);
+      });
+    } else {
+      await this.triggerScheduleNow(due.rule.id, false);
+    }
+  }
+
+  installIPC(notifySettingsWindow: (snapshot: VoiceSnapshot) => void): void {
+    this.subscribers.add(() => notifySettingsWindow(this.getSnapshot()));
+
+    const assertSettingsOrCapsule = (ev: IpcMainInvokeEvent) => {
+      if (!this.ownsCapsule(ev)) this.deps.assertLocal(ev);
+    };
+
+    ipcMain.handle('voice:snapshot', ev => {
+      assertSettingsOrCapsule(ev);
+      return this.getSnapshot();
+    });
+    ipcMain.handle('voice:save-config', (ev, next: VoiceConfig) => {
+      this.deps.assertLocal(ev);
+      const saved = this.storage.saveConfig(next);
+      this.syncMetadata();
+      return saved;
+    });
+    ipcMain.handle('voice:save-persona', (ev, md: string) => {
+      this.deps.assertLocal(ev);
+      this.storage.savePersonaMarkdown(md);
+      this.notifyAll();
+    });
+    ipcMain.handle('voice:set-secret', (ev, key: VoiceSecretKey, val: string) => {
+      this.deps.assertLocal(ev);
+      const st = this.storage.setSecret(key, val);
+      this.notifyAll();
+      return st;
+    });
+    ipcMain.handle('voice:clear-secret', (ev, key: VoiceSecretKey) => {
+      this.deps.assertLocal(ev);
+      const st = this.storage.clearSecret(key);
+      this.notifyAll();
+      return st;
+    });
+    ipcMain.handle('voice:add-fact', (ev, fact: string) => {
+      this.deps.assertLocal(ev);
+      const mem = this.storage.addFacts([fact]);
+      this.notifyAll();
+      return mem;
+    });
+    ipcMain.handle('voice:remove-fact', (ev, index: number) => {
+      this.deps.assertLocal(ev);
+      const mem = this.storage.removeFact(index);
+      this.notifyAll();
+      return mem;
+    });
+    ipcMain.handle('voice:clear-turns', ev => {
+      this.deps.assertLocal(ev);
+      const mem = this.storage.clearRecentTurns();
+      this.notifyAll();
+      return mem;
+    });
+
+    ipcMain.handle('voice:open-gemini-login', ev => {
+      this.deps.assertLocal(ev);
+      return this.geminiWeb.openLoginWindow(this.storage.getConfig().brains.geminiWeb.targetUrl);
+    });
+    ipcMain.handle('voice:bind-gemini-url', ev => {
+      this.deps.assertLocal(ev);
+      return result(() => {
+        const url = this.geminiWeb.getLoginWindowCurrentUrl();
+        if (!url) throw new Error('请先打开 Gemini 登录窗并进入想要绑定的角色或对话页面。');
+        const cfg = this.storage.getConfig();
+        cfg.brains.geminiWeb.targetUrl = url;
+        this.storage.saveConfig(cfg);
+        this.geminiWeb.resetConversation();
+        this.syncMetadata();
+      });
+    });
+    ipcMain.handle('voice:check-gemini-status', async ev => {
+      this.deps.assertLocal(ev);
+      const st = await this.geminiWeb.checkStatus(this.storage.getConfig().brains.geminiWeb.targetUrl);
+      this.notifyAll();
+      return st;
+    });
+    ipcMain.handle('voice:fetch-gemini-catalog', ev => {
+      this.deps.assertLocal(ev);
+      return this.geminiWeb.fetchCatalog(this.storage.getConfig().brains.geminiWeb.targetUrl);
+    });
+    ipcMain.handle('voice:reset-gemini-conversation', ev => {
+      this.deps.assertLocal(ev);
+      this.geminiWeb.resetConversation();
+    });
+
+    ipcMain.handle('voice:list-outputs', ev => {
+      this.deps.assertLocal(ev);
+      return this.hardware.listAudioOutputs();
+    });
+    ipcMain.handle('voice:test-speak', (ev, text: string, presetId?: string) => {
+      this.deps.assertLocal(ev);
+      return result(() => this.testSpeak(text, presetId));
+    });
+    ipcMain.handle('voice:trigger-schedule', (ev, id: string) => {
+      this.deps.assertLocal(ev);
+      return result(() => this.triggerScheduleNow(id, false));
+    });
+    ipcMain.handle('voice:prewarm-schedule', (ev, id: string) => {
+      this.deps.assertLocal(ev);
+      return result(() => this.prewarmSchedule(id));
+    });
+    ipcMain.handle('voice:refresh-sources', ev => {
+      this.deps.assertLocal(ev);
+      return this.refreshSources();
+    });
+
+    // Capsule controls
+    ipcMain.handle('voice:shell', ev => {
+      assertSettingsOrCapsule(ev);
+      return { ...this.shellState, fonts: this.deps.appearance() };
+    });
+    ipcMain.handle('voice:trigger-talk', ev => {
+      assertSettingsOrCapsule(ev);
+      this.handleHotkeyTrigger();
+    });
+    ipcMain.handle('voice:cancel', ev => {
+      assertSettingsOrCapsule(ev);
+      this.cancelSession();
+    });
+    ipcMain.handle('voice:snooze', (ev, minutes: number) => {
+      assertSettingsOrCapsule(ev);
+      this.snoozeSession(minutes);
+    });
+    ipcMain.handle('voice:attach-clipboard', ev => {
+      assertSettingsOrCapsule(ev);
+      return result(async () => {
+        const img = await this.deps.captureClipboardImage();
+        this.attachImage(img, '剪贴板截图');
+      });
+    });
+    ipcMain.handle('voice:capture-area', ev => {
+      assertSettingsOrCapsule(ev);
+      return result(() => this.deps.triggerAreaScreenshot());
+    });
+    ipcMain.handle('voice:clear-attachment', ev => {
+      assertSettingsOrCapsule(ev);
+      this.clearAttachment();
+    });
+    ipcMain.handle('voice:open-recording', ev => {
+      assertSettingsOrCapsule(ev);
+      return this.deps.openRecordingPanel();
+    });
+    ipcMain.handle('voice:open-settings', ev => {
+      assertSettingsOrCapsule(ev);
+      this.deps.openVoiceSettings();
+    });
+
+    ipcMain.on('voice:capsule:recorded', (ev, requestId: string, wavBase64: string | null) => {
+      if (!this.ownsCapsule(ev)) return;
+      if (!this.pendingListen || this.pendingListen.requestId !== requestId) return;
+      const p = this.pendingListen;
+      this.pendingListen = null;
+      p.resolve(wavBase64 ? Buffer.from(wavBase64, 'base64') : null);
+    });
+    ipcMain.on('voice:capsule:level', (ev, phase: 'listening' | 'speaking', level: number, heard?: boolean) => {
+      if (!this.ownsCapsule(ev) || this.shellState.phase !== phase) return;
+      this.updateShell(
+        {
+          level: Math.max(0.06, Math.min(1, level)),
+          ...(phase === 'listening' && heard !== undefined ? { statusText: heard ? '正在听你说…' : '我在听，直接说…' } : {})
+        },
+        false
+      );
+    });
+    ipcMain.on('voice:capsule:chunk-done', () => {});
+    ipcMain.on('voice:capsule:queue-empty', ev => {
+      if (!this.ownsCapsule(ev)) return;
+      this.isPlayingAudio = false;
+      for (const fn of this.playbackEmptyResolvers.splice(0)) fn();
+    });
+  }
+
+  private formatHHMM(date: Date): string {
+    return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+  }
+}

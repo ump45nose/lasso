@@ -9,6 +9,7 @@ export type GlobalActionId =
   | 'delay-10s'
   | 'pin-clipboard'
   | 'open-launcher'
+  | 'voice-talk'
   | 'open-translator'
   | 'open-clipboard-history'
   | 'toggle-notes'
@@ -36,6 +37,7 @@ export const globalActionIds: GlobalActionId[] = [
   'delay-10s',
   'pin-clipboard',
   'open-launcher',
+  'voice-talk',
   'open-translator',
   'open-clipboard-history',
   'toggle-notes',
@@ -64,6 +66,7 @@ export const globalActionLabels: Record<GlobalActionId, string> = {
   'delay-10s': '延时 10 秒截图',
   'pin-clipboard': '贴出剪贴板内容',
   'open-launcher': '打开 AI 对话窗',
+  'voice-talk': '语音对话',
   'open-translator': '输入翻译',
   'open-clipboard-history': '剪贴板历史',
   'toggle-notes': '浮动便签',

@@ -23,6 +23,7 @@ import { writePresets } from './presets';
 import { writeFileAtomic } from './files';
 
 const DEFAULT_SUITE_SHORTCUTS: Partial<Record<GlobalActionId, string>> = {
+  'voice-talk': 'Alt+Shift+Space',
   'open-clipboard-history': 'Alt+V',
   'open-translator': 'Alt+T',
   'toggle-notes': 'Alt+N',

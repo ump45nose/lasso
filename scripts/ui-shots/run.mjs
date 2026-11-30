@@ -1405,10 +1405,10 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
       sw.setSize(760, 560);
       sw.show();
       sw.focus();
-      await ready(sw, `document.querySelectorAll('.l-set-nav-item').length === 8`);
+      await ready(sw, `document.querySelectorAll('.l-set-nav-item').length === 9`);
 
       const navCount = await page(sw, `document.querySelectorAll('.l-set-nav-item').length`);
-      if (navCount !== 8) throw Error('Expected 8 settings modules, got ' + navCount);
+      if (navCount !== 9) throw Error('Expected 9 settings modules, got ' + navCount);
       if (await page(sw, `Boolean(document.querySelector('.l-save-bar'))`)) {
         throw Error('Retired SaveBar leaked into standalone Settings window');
       }
@@ -1417,6 +1417,7 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
         ['通用与外观', 'v4-b9-1-general'],
         ['划词与动作条', 'v4-b9-2-selection'],
         ['AI 预设与生图', 'v4-b9-3-presets'],
+        ['语音助手', 'v4-b9-9-voice'],
         ['翻译', 'v4-b9-4-translation'],
         ['模型与 API 连接', 'v4-b9-5-connections'],
         ['截图、贴图与录屏', 'v4-b9-6-capture'],
@@ -1627,6 +1628,24 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
       }
 
       sw.hide();
+
+      // Voice Assistant floating capsule preview shot
+      const voice = globalThis.__lassoVoiceAssistant;
+      if (voice) {
+        const cap = voice.previewCapsuleForShots({
+          phase: 'speaking',
+          level: 0.72,
+          personaName: '小伴',
+          sessionTitle: '工作日早安叫醒',
+          activeChannelLabel: 'Gemini 网页端',
+          subtitle: '八点二十了，先把上午最顺手的那件事处理掉，顺便听两条今天的科技要闻吧。',
+          isScheduledSession: true
+        });
+        cap.showInactive();
+        await wait(350);
+        names.push(await save(cap, 'v4-voice-capsule'));
+        cap.hide();
+      }
       return names;
     }))
   );

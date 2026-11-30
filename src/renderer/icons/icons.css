@@ -12,6 +12,7 @@ svg.sk .skm { stroke: var(--sk-accent); stroke-width: 4.2; opacity: .9; }
 .isl-review-pill:hover svg.sk, .isl-ib:hover:not(:disabled) svg.sk, .isl-ink-btn:hover svg.sk, .isl-task-focus svg.sk, .isl-pomo-step:hover:not(:disabled) svg.sk,
 .isl-tool-btn:hover:not(:disabled) svg.sk, .isl-chip:hover:not(:disabled) svg.sk, .isl-toggle-pill:hover svg.sk, .isl-pin-row:hover svg.sk,
 .fp-cutbar svg.sk, .fp-act:hover:not(:disabled) svg.sk, .fp-pop-mi:hover svg.sk, .fp-pop-mi.on svg.sk,
+.vc-orb:hover svg.sk, .vc-btn-pri svg.sk, .vc-ib:hover:not(:disabled) svg.sk,
 .en-img-bar button:hover svg.sk, .en-lightbox-btn:hover svg.sk, .en-lightbox-close:hover svg.sk { --sk-accent: var(--ink); }
 
 /* Motion vocabulary. `.sk-draw` on an ancestor traces strokes in on mount (stagger with --sk-delay);

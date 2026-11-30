@@ -21,6 +21,7 @@ const loaders = {
   clipboard: () => import('./island/ClipboardWindow').then(m => ({ default: m.ClipboardWindow })),
   pin: () => import('./capture/Pinned').then(m => ({ default: m.Pinned })),
   'pin-toolbar': () => import('./capture/Pinned').then(m => ({ default: m.PinToolbar })),
+  'voice-capsule': () => import('./voice/VoiceCapsule').then(m => ({ default: m.VoiceCapsule })),
   main: () => import('./App')
 };
 const surface = new URLSearchParams(location.search).get('surface') || 'main';

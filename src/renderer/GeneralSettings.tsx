@@ -1315,7 +1315,7 @@ export function DesktopSuitePane({ state, notify }: { state: ShellState; notify:
 const shortcutGroups: { title: string; ids: GlobalActionId[] }[] = [
   {
     title: '常用入口',
-    ids: ['open-launcher', 'open-translator', 'open-clipboard-history', 'toggle-notes', 'open-finder-panel']
+    ids: ['open-launcher', 'voice-talk', 'open-translator', 'open-clipboard-history', 'toggle-notes', 'open-finder-panel']
   },
   {
     title: '截图与贴图',

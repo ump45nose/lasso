@@ -78,6 +78,26 @@ const api: DesktopAPI = {
   openPalette: scope => ipcRenderer.invoke('shell:palette-open', scope),
   closePalette: () => ipcRenderer.invoke('shell:palette-close'),
   onPalette: callback => on<PaletteEvent>('shell:palette', callback),
-  onState: callback => on<ShellState>('shell:changed', callback)
+  onState: callback => on<ShellState>('shell:changed', callback),
+  voiceSnapshot: () => ipcRenderer.invoke('voice:snapshot'),
+  voiceSaveConfig: next => ipcRenderer.invoke('voice:save-config', next),
+  voiceSavePersona: md => ipcRenderer.invoke('voice:save-persona', md),
+  voiceSetSecret: (key, value) => ipcRenderer.invoke('voice:set-secret', key, value),
+  voiceClearSecret: key => ipcRenderer.invoke('voice:clear-secret', key),
+  voiceAddFact: fact => ipcRenderer.invoke('voice:add-fact', fact),
+  voiceRemoveFact: index => ipcRenderer.invoke('voice:remove-fact', index),
+  voiceClearTurns: () => ipcRenderer.invoke('voice:clear-turns'),
+  voiceOpenGeminiLogin: () => ipcRenderer.invoke('voice:open-gemini-login'),
+  voiceBindGeminiUrl: () => ipcRenderer.invoke('voice:bind-gemini-url'),
+  voiceCheckGeminiStatus: () => ipcRenderer.invoke('voice:check-gemini-status'),
+  voiceFetchGeminiCatalog: () => ipcRenderer.invoke('voice:fetch-gemini-catalog'),
+  voiceResetGeminiConversation: () => ipcRenderer.invoke('voice:reset-gemini-conversation'),
+  voiceListOutputs: () => ipcRenderer.invoke('voice:list-outputs'),
+  voiceTestSpeak: (text, presetId) => ipcRenderer.invoke('voice:test-speak', text, presetId),
+  voiceTriggerTalk: () => ipcRenderer.invoke('voice:trigger-talk'),
+  voiceTriggerSchedule: id => ipcRenderer.invoke('voice:trigger-schedule', id),
+  voicePrewarmSchedule: id => ipcRenderer.invoke('voice:prewarm-schedule', id),
+  voiceRefreshSources: () => ipcRenderer.invoke('voice:refresh-sources'),
+  onVoiceSnapshot: callback => on('voice:snapshot-changed', callback)
 };
 contextBridge.exposeInMainWorld('desktop', api);

@@ -16,6 +16,7 @@ import {
   Languages,
   LayoutDashboard,
   ListChecks,
+  Mic,
   Minus,
   MousePointerClick,
   NotebookPen,
@@ -1290,11 +1291,14 @@ export function NotchIsland() {
                               {(
                                 [
                                   [{ kind: 'open-launcher' } satisfies IslandMenuAction, Sparkles, 'AI 对话'],
+                                  [{ kind: 'voice-talk' } satisfies IslandMenuAction, Mic, '语音对话'],
                                   [{ kind: 'open-media' } satisfies IslandMenuAction, Image, 'AI 生图'],
                                   ['open-translator' as const, Languages, '输入翻译'],
                                   ['open-clipboard' as const, ClipboardList, '剪贴板'],
                                   ['toggle-notes' as const, NotebookPen, '浮动便签'],
-                                  ['open-finder-panel' as const, FolderOpen, '访达动作']
+                                  ['open-finder-panel' as const, FolderOpen, '访达动作'],
+                                  [{ kind: 'recording-panel' } satisfies IslandMenuAction, Video, '屏幕录制'],
+                                  [{ kind: 'voice-settings' } satisfies IslandMenuAction, Volume2, '语音设置']
                                 ] as const
                               ).map(([action, Icon, label]) => (
                                 <button
