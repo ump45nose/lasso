@@ -222,8 +222,10 @@
 .ed-meta { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
 .ed-meta-top { position: absolute; z-index: 9; justify-content: flex-start; }
 .ed-meta-top .region-preset-menu { top: calc(100% + 8px); bottom: auto; }
-.region-num-in { height: 26px; display: inline-flex; align-items: center; gap: 4px; padding: 0 7px; border-radius: 7px; background: rgba(250, 249, 245, 0.06); box-shadow: inset 0 0 0 1px rgba(250, 249, 245, 0.1); font-size: 11.5px; color: var(--on-ink); }
-.region-num-in input { width: 42px; border: 0; outline: none; background: transparent; color: var(--on-ink); font-family: var(--font-mono); font-size: 11.5px; text-align: center; }
+.region-num-in { height: 26px; display: inline-flex; align-items: center; gap: 4px; padding: 0 7px; border-radius: 7px; font-size: 11.5px; color: var(--on-ink); }
+.region-num-in button, .region-num-in input { padding: 0; width: 42px; border: 0; outline: none; background: transparent; color: var(--on-ink); font-family: var(--font-mono); font-size: 11.5px; text-align: center; }
+.region-num-in button { cursor: pointer; }
+.region-num-in button:focus-visible, .region-num-in input:focus { outline: 1px solid var(--clay); }
 .region-num-in .x { color: rgba(250, 249, 245, 0.5); }
 .region-preset-menu { left: 0; right: auto; min-width: 230px; }
 .region-save-inline { display: flex; gap: 4px; padding: 4px; }

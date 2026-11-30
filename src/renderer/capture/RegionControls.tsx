@@ -59,13 +59,10 @@ export function RegionControls({
   onStartScroll?: () => void;
   onStartRecording?: () => void;
 }) {
-  const closing = useRef(false);
-  const focused = useRef<'w' | 'h' | null>(null);
+  const [editing, setEditing] = useState<'width' | 'height' | null>(null);
   const currentCrop = useRef(crop);
   currentCrop.current = crop;
   const [alt, setAlt] = useState(false);
-  const [w, setW] = useState(String(crop.width));
-  const [h, setH] = useState(String(crop.height));
   const [savingPreset, setSavingPreset] = useState(false);
   const [name, setName] = useState('');
   const [localPresets, setLocalPresets] = useState<RegionPreset[]>(regionPresets);
@@ -112,17 +109,9 @@ export function RegionControls({
     height: displayCrop.height * sy
   };
 
-  useEffect(() => {
-    if (focused.current !== 'w') setW(String(crop.width));
-    if (focused.current !== 'h') setH(String(crop.height));
-  }, [crop.width, crop.height, open]);
-
   const close = () => {
-    closing.current = true;
-    focused.current = null;
+    setEditing(null);
     setSavingPreset(false);
-    setW(String(currentCrop.current.width));
-    setH(String(currentCrop.current.height));
     setOpen(false);
   };
 
@@ -167,8 +156,6 @@ export function RegionControls({
       error('尺寸需要为整数，至少 2 × 2 像素，并位于屏幕内');
       return false;
     }
-    setW(String(width));
-    setH(String(height));
     commit(r);
     error('');
     return true;
@@ -186,17 +173,30 @@ export function RegionControls({
     if (apply(Math.round(width), Math.round(height))) setRatio(n);
   };
 
-  const input = (axis: 'w' | 'h') => {
-    focused.current = null;
-    if (closing.current) return;
-    const n = Number(axis === 'w' ? w : h);
-    if (n === (axis === 'w' ? currentCrop.current.width : currentCrop.current.height)) return;
-    const width = axis === 'w' ? n : ratio ? Math.round(n * ratio) : Number(w);
-    const height = axis === 'h' ? n : ratio ? Math.round(n / ratio) : Number(h);
-    if (apply(width, height)) {
-      setW(String(width));
-      setH(String(height));
+  const dimension = (axis: 'width' | 'height') => {
+    const label = axis === 'width' ? '选区宽度' : '选区高度';
+    if (editing !== axis) {
+      return <button type="button" aria-label={`编辑${label}`} onClick={() => setEditing(axis)}>{crop[axis]}</button>;
     }
+    return (
+      <input
+        autoFocus
+        aria-label={label}
+        defaultValue={crop[axis]}
+        onFocus={event => event.currentTarget.select()}
+        onBlur={event => {
+          setEditing(null);
+          const value = Number(event.currentTarget.value);
+          const current = currentCrop.current;
+          if (value === current[axis]) return;
+          if (axis === 'width') apply(value, ratio ? Math.round(value / ratio) : current.height);
+          else apply(ratio ? Math.round(value * ratio) : current.width, value);
+        }}
+        onKeyDown={event => {
+          if (event.key === 'Enter') event.currentTarget.blur();
+        }}
+      />
+    );
   };
 
   const updateGesture = (shift: boolean) => {
@@ -316,31 +316,9 @@ export function RegionControls({
         createPortal(
           <div className="region-size ed-bar" inert={busy}>
             <span className="region-num-in mono">
-              <input
-                aria-label="选区宽度"
-                value={w}
-                onFocus={() => {
-                  focused.current = 'w';
-                }}
-                onChange={e => setW(e.target.value)}
-                onBlur={() => input('w')}
-                onKeyDown={e => {
-                  if (e.key === 'Enter') e.currentTarget.blur();
-                }}
-              />
+              {dimension('width')}
               <span className="x">×</span>
-              <input
-                aria-label="选区高度"
-                value={h}
-                onFocus={() => {
-                  focused.current = 'h';
-                }}
-                onChange={e => setH(e.target.value)}
-                onBlur={() => input('h')}
-                onKeyDown={e => {
-                  if (e.key === 'Enter') e.currentTarget.blur();
-                }}
-              />
+              {dimension('height')}
             </span>
 
             <button
@@ -361,7 +339,6 @@ export function RegionControls({
                 aria-label="比例与固定尺寸预设"
                 aria-expanded={open}
                 onClick={() => {
-                  closing.current = false;
                   setOpen(!open);
                 }}
               >
