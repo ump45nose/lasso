@@ -1869,7 +1869,7 @@ async function boot() {
   });
   island.updateSettings(state.settings);
   setCopyPngListener(png => {
-    island?.clipboardHistory.recordImage(png);
+    return island?.clipboardHistory.recordScreenshot(png);
   });
 
   actionBar = new ActionBar(

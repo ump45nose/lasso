@@ -435,6 +435,68 @@ static napi_value capture(napi_env e,napi_callback_info info){
  napi_queue_async_work(e,j->work);
  return p;
 }
+// The JS buffer is a private bitmap copy. Keep it alive until the encoder completes.
+struct PngJob {
+ napi_async_work work;
+ napi_deferred promise;
+ napi_ref bitmap;
+ void *bytes;
+ size_t length;
+ uint32_t width, height;
+ NSData *result;
+};
+static void encodePngRun(napi_env, void *data) {
+ @autoreleasepool {
+  auto *job=static_cast<PngJob*>(data);
+  CGDataProviderRef provider=CGDataProviderCreateWithData(nullptr,job->bytes,job->length,nullptr);
+  CGImageRef image=CGImageCreate(job->width,job->height,8,32,size_t(job->width)*4,srgbColorSpace(),
+    kCGBitmapByteOrder32Little|kCGImageAlphaPremultipliedFirst,provider,nullptr,false,kCGRenderingIntentDefault);
+  if(image){
+   NSBitmapImageRep *rep=[[NSBitmapImageRep alloc] initWithCGImage:image];
+   job->result=[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+   CGImageRelease(image);
+  }
+  CGDataProviderRelease(provider);
+ }
+}
+static void encodePngDone(napi_env env,napi_status status,void *data) {
+ auto *job=static_cast<PngJob*>(data);
+ napi_value value;
+ if(status==napi_ok && job->result.length && napi_create_buffer_copy(env,job->result.length,job->result.bytes,nullptr,&value)==napi_ok){
+  napi_resolve_deferred(env,job->promise,value);
+ }else{
+  napi_create_error(env,nullptr,js(env,@"截图历史图片编码失败"),&value);
+  napi_reject_deferred(env,job->promise,value);
+ }
+ napi_delete_reference(env,job->bitmap);
+ napi_delete_async_work(env,job->work);
+ delete job;
+}
+static napi_value encodePng(napi_env env,napi_callback_info info) {
+ size_t n=3,length=0;
+ napi_value args[3],promise;
+ void *bytes=nullptr;
+ uint32_t width=0,height=0;
+ napi_get_cb_info(env,info,&n,args,nullptr,nullptr);
+ if(n!=3 || napi_get_buffer_info(env,args[0],&bytes,&length)!=napi_ok ||
+    napi_get_value_uint32(env,args[1],&width)!=napi_ok || napi_get_value_uint32(env,args[2],&height)!=napi_ok ||
+    !width || !height || uint64_t(width)*height>40000000 || length!=size_t(width)*height*4){
+  napi_throw_error(env,nullptr,"截图历史像素无效");return nullptr;
+ }
+ auto *job=new PngJob{};
+ job->bytes=bytes;job->length=length;job->width=width;job->height=height;
+ napi_create_reference(env,args[0],1,&job->bitmap);
+ napi_create_promise(env,&job->promise,&promise);
+ napi_status status=napi_create_async_work(env,nullptr,js(env,@"capture-history-png"),encodePngRun,encodePngDone,job,&job->work);
+ if(status==napi_ok)status=napi_queue_async_work(env,job->work);
+ if(status!=napi_ok){
+  if(job->work)napi_delete_async_work(env,job->work);
+  napi_delete_reference(env,job->bitmap);
+  delete job;
+  napi_throw_error(env,nullptr,"截图历史编码未启动");return nullptr;
+ }
+ return promise;
+}
 struct PixelJob{napi_async_work work;napi_deferred promise;std::shared_ptr<Frame> frame;CGRect crop;size_t width=0,height=0,maxWidth=0;bool rgba=false;std::vector<unsigned char> bytes;};
 static void pixelsRun(napi_env,void*data){@autoreleasepool{auto*j=(PixelJob*)data;CGImageRef image=CGImageCreateWithImageInRect(j->frame->image,j->crop);j->width=CGImageGetWidth(image);j->height=CGImageGetHeight(image);if(j->maxWidth&&j->width>j->maxWidth){j->height=MAX(1,llround(j->height*(double)j->maxWidth/j->width));j->width=j->maxWidth;}j->bytes.resize(j->width*j->height*4);CGColorSpaceRef space=srgbColorSpace();CGContextRef ctx=CGBitmapContextCreate(j->bytes.data(),j->width,j->height,8,j->width*4,space,kCGBitmapByteOrder32Little|kCGImageAlphaPremultipliedFirst);CGContextDrawImage(ctx,CGRectMake(0,0,j->width,j->height),image);CGContextRelease(ctx);CGImageRelease(image);if(j->rgba)for(size_t i=0;i<j->bytes.size();i+=4){unsigned a=j->bytes[i+3],b=j->bytes[i],r=j->bytes[i+2];j->bytes[i]=a?MIN(255,r*255/a):0;j->bytes[i+1]=a?MIN(255,j->bytes[i+1]*255/a):0;j->bytes[i+2]=a?MIN(255,b*255/a):0;}}}
 static void pixelsDone(napi_env e,napi_status status,void*data){auto*j=(PixelJob*)data;napi_value out;napi_create_object(e,&out);set(e,out,"width",j->width);set(e,out,"height",j->height);napi_value buffer;napi_create_buffer_copy(e,j->bytes.size(),j->bytes.data(),nullptr,&buffer);napi_set_named_property(e,out,"data",buffer);napi_resolve_deferred(e,j->promise,out);napi_delete_async_work(e,j->work);delete j;}
@@ -503,5 +565,5 @@ static napi_value snapshot(napi_env e,napi_callback_info){
 }
 static void cleanup(void*){stopDisplayMonitors();activeDisplayId=0;allowDisplaySwitch=NO;[panel orderOut:nil];view.imageFrame=nullptr;frames.clear();view=nil;panel=nil;if(events){napi_release_threadsafe_function(events,napi_tsfn_abort);events=nullptr;}{std::lock_guard<std::mutex> lock(contentMutex);cachedContent=nil;cachedContentFailure=nil;knownAbsentExcludes.clear();}}
 static napi_value init(napi_env e,napi_value exports){napi_property_descriptor defs[]={
- {"createFrame",nullptr,createFrame,nullptr,nullptr,nullptr,napi_default,nullptr},{"render",nullptr,render,nullptr,nullptr,nullptr,napi_default,nullptr},{"warmup",nullptr,warmup,nullptr,nullptr,nullptr,napi_default,nullptr},{"capture",nullptr,capture,nullptr,nullptr,nullptr,napi_default,nullptr},{"pixels",nullptr,pixels,nullptr,nullptr,nullptr,napi_default,nullptr},{"show",nullptr,show,nullptr,nullptr,nullptr,napi_default,nullptr},{"update",nullptr,update,nullptr,nullptr,nullptr,napi_default,nullptr},{"hide",nullptr,hide,nullptr,nullptr,nullptr,napi_default,nullptr},{"focus",nullptr,focus,nullptr,nullptr,nullptr,napi_default,nullptr},{"release",nullptr,releaseFrame,nullptr,nullptr,nullptr,napi_default,nullptr},{"invalidate",nullptr,invalidate,nullptr,nullptr,nullptr,napi_default,nullptr},{"windowID",nullptr,windowID,nullptr,nullptr,nullptr,napi_default,nullptr},{"snapshot",nullptr,snapshot,nullptr,nullptr,nullptr,napi_default,nullptr}};napi_define_properties(e,exports,sizeof(defs)/sizeof(defs[0]),defs);napi_add_env_cleanup_hook(e,cleanup,nullptr);return exports;}
+ {"encodePng",nullptr,encodePng,nullptr,nullptr,nullptr,napi_default,nullptr},{"createFrame",nullptr,createFrame,nullptr,nullptr,nullptr,napi_default,nullptr},{"render",nullptr,render,nullptr,nullptr,nullptr,napi_default,nullptr},{"warmup",nullptr,warmup,nullptr,nullptr,nullptr,napi_default,nullptr},{"capture",nullptr,capture,nullptr,nullptr,nullptr,napi_default,nullptr},{"pixels",nullptr,pixels,nullptr,nullptr,nullptr,napi_default,nullptr},{"show",nullptr,show,nullptr,nullptr,nullptr,napi_default,nullptr},{"update",nullptr,update,nullptr,nullptr,nullptr,napi_default,nullptr},{"hide",nullptr,hide,nullptr,nullptr,nullptr,napi_default,nullptr},{"focus",nullptr,focus,nullptr,nullptr,nullptr,napi_default,nullptr},{"release",nullptr,releaseFrame,nullptr,nullptr,nullptr,napi_default,nullptr},{"invalidate",nullptr,invalidate,nullptr,nullptr,nullptr,napi_default,nullptr},{"windowID",nullptr,windowID,nullptr,nullptr,nullptr,napi_default,nullptr},{"snapshot",nullptr,snapshot,nullptr,nullptr,nullptr,napi_default,nullptr}};napi_define_properties(e,exports,sizeof(defs)/sizeof(defs[0]),defs);napi_add_env_cleanup_hook(e,cleanup,nullptr);return exports;}
 NAPI_MODULE(NODE_GYP_MODULE_NAME,init)

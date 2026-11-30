@@ -2,7 +2,7 @@ import type { RecordingMode } from '../../shared/recording';
 import { RegionStore } from './region-store';
 import { regionPixels,regionPoints,validPixelRegion } from '../../shared/region-geometry';
 import { validateRegionPreset,type RegionPreset,type CustomCaptureRequest } from '../../shared/capture-regions';
-import { assertPng, contentImage, decorateScreenshot, copyFile, copyImage, copyPath, copyPng, decodeFrameImage, deliverImage, encodeScreenshot, exportMode, flattenBackground, runAfterSaveAction, saveAutomaticScreenshot } from './output';
+import { contentImage, decorateScreenshot, copyFile, copyImage, copyPath, copyPng, decodeFrameImage, deliverImage, encodeScreenshot, exportMode, flattenBackground, runAfterSaveAction, saveAutomaticScreenshot } from './output';
 import { validateAnnotationMemory, type AnnotationStyleMemory, type ScreenshotSettings, type ScreenshotOutputFormat, type ScreenshotExportContentMode } from '../../shared/screenshot-settings';
 import { app, BrowserWindow, dialog, ipcMain, nativeImage, powerMonitor, screen, shell, systemPreferences } from 'electron';
 import type { IpcMainEvent, IpcMainInvokeEvent, NativeImage } from 'electron';
@@ -631,10 +631,8 @@ export class CaptureManager {
   /** Record source geometry before choosing how to present the result. */
   private edit(image:NativeImage|null,placement:CaptureRect,source?:NativeFrame,sourceRect?:CaptureRect){
     const s=this.state!;this.image=image;this.imageTask=null;
-    const epoch=this.epoch;
     this.imageLoader=source?async()=>{
       const pixels=await this.native.pixels(source.id,{format:'bgra',rect:sourceRect});
-      if(epoch!==this.epoch)throw Error('截图会话已结束');
       return nativeImage.createFromBitmap(Buffer.from(pixels.data.buffer,pixels.data.byteOffset,pixels.data.byteLength),{width:pixels.width,height:pixels.height});
     }:null;
     const size=image?image.getSize():{width:sourceRect?.width??source!.width,height:sourceRect?.height??source!.height};this.detection.stop();this.ocr.reset();this.editRevision=0;
@@ -681,8 +679,9 @@ export class CaptureManager {
   private async originalImage(){
     if(this.image)return this.image;
     if(!this.imageLoader)throw Error('原始截图已释放');
-    const epoch=this.epoch,loader=this.imageLoader;this.imageTask??=loader();const image=await this.imageTask;
-    if(epoch!==this.epoch)throw Error('截图会话已结束');if(this.imageLoader===loader)this.image=image;return image;
+    const loader=this.imageLoader;this.imageTask??=loader();const image=await this.imageTask;
+    // A history write may finish after the editor closes. Only cache into its original session.
+    if(this.imageLoader===loader)this.image=image;return image;
   }
   private async automaticResult(s:ScreenshotState,image:NativeImage,preferences:ScreenshotSettings,actions:{show:boolean;copy:boolean;save:boolean},pixelScale:{x:number;y:number}|undefined,editId:string){
     if(this.state!==s)return;
@@ -743,17 +742,33 @@ export class CaptureManager {
   private async exportFrame(frame:CaptureFrame,action:ExportAction,format:ScreenshotOutputFormat,contentMode?:ScreenshotExportContentMode,presetId?:string){
     if(this.exporting)throw Error('正在输出图片');
     const preferences=this.preferences,mode=exportMode(action,format,contentMode??preferences.exportContentMode);
-    if(action==='copy'&&preferences.copyMode==='image'&&mode==='result'&&frame.png instanceof Uint8Array&&!frame.annotations&&!frame.outputSize&&!preferences.cornerRadius&&!preferences.borderWidth){const r=this.assertCrop(frame),png=assertPng(frame.png,r.width,r.height);this.acceptVersion(frame.id,frame.revision);this.exporting=true;try{await copyPng(png);if(this.state?.editId===frame.id)this.cancel();}finally{this.exporting=false;}return;}
     const crop=this.assertCrop(frame),id=frame.id;this.acceptVersion(id,frame.revision);this.exporting=true;
     let pinnedId:string|undefined;
     try{
-      const result=action==='pin'||frame.annotations?await this.frameDocument(frame,decodeFrameImage(frame)):undefined;
+      const flattened=decodeFrameImage(frame);
+      const directCopy=action==='copy'&&preferences.copyMode==='image'&&mode==='result'&&!preferences.cornerRadius&&!preferences.borderWidth;
+      if(directCopy&&frame.png&&!frame.pixels){
+        const png=Buffer.from(frame.png.buffer,frame.png.byteOffset,frame.png.byteLength);
+        await copyPng(png);
+        if(this.state?.editId!==id)return;
+        const s=this.state,ocr=this.historyOCR;
+        if(this.settings().history.enabled&&frame.annotations){
+          // Bind the source while this session still owns it. The native pixel job retains its frame.
+          const document=this.frameDocument(frame,flattened);
+          void this.history.add(document,{id:this.historyId??s.id,captureKind:s.captureKind??'image',ocrSnippet:ocr?.id===id&&ocr.revision===frame.revision?ocr.text:''},png)
+            .catch(error=>this.notice('截图历史保存失败：'+(error as Error).message));
+        }
+        this.cancel();
+        return;
+      }
+      const result=action==='pin'||frame.annotations?await this.frameDocument(frame,flattened):undefined;
       this.acceptVersion(id,frame.revision);
       let image:NativeImage;
       if(mode==='original'){
         if(this.state?.editableRegion&&this.screenFrame){const data=await this.native.pixels(this.screenFrame.id,{format:'bgra',rect:crop});image=nativeImage.createFromBitmap(Buffer.from(data.data),{width:data.width,height:data.height});}
         else image=(await this.originalImage()).crop(crop);
-      }else image=contentImage(result?.image??decodeFrameImage(frame),mode,this.state?.pixelScale);
+      }else image=contentImage(result?.image??flattened,mode,this.state?.pixelScale);
+      this.acceptVersion(id,frame.revision);
       if(action==='image')await this.receive(image,typeof presetId==='string'&&presetId?presetId:undefined);
       else if(action==='pin'){
         if(this.state?.pinId&&!this.pins.contains(this.state.pinId)){

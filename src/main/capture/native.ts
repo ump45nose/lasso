@@ -1,4 +1,4 @@
-import { app, BrowserWindow } from 'electron';
+import { app, BrowserWindow, type NativeImage } from 'electron';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Settings } from '../../shared/contracts';
@@ -9,6 +9,7 @@ export interface NativeFrame { id: string; width: number; height: number; scale:
 export interface NativePixels { width: number; height: number; data: Uint8Array }
 export interface NativeCaptureEvent { session: string; type: 'copy'|'last'|'shown'|'hover'|'mode'|'select'|'window'|'scroll'|'screen'|'cancel'|'retry'|'display'; x?: number; y?: number; mode?: 'area'|'window'|'scroll'; rect?: CaptureRect; kind?: 'rect'|'area'; id?: number; displayId?: number; shadow?: boolean; nativeReadyMs?: number }
 export interface NativeCapture {
+  encodePng(bitmap:Buffer,width:number,height:number):Promise<Buffer>;
   warmup(theme: Record<string, unknown>, callback?: (event: NativeCaptureEvent) => void): void;
   createFrame(options: {width:number;height:number;data:Buffer;logicalX?:number;logicalY?:number;logicalWidth?:number;logicalHeight?:number}): NativeFrame;
   capture(options: { displayId: number; bounds: CaptureRect; windowId?: number; shadow?: boolean; includeCursor: boolean; exclude: number[]; needHostTime?: boolean }): Promise<NativeFrame>;
@@ -20,6 +21,10 @@ export interface NativeCapture {
   snapshot(): { visible: number; focused: number; frameCount: number; windowId: number; session: string; mode: string; selection: CaptureRect; bounds: CaptureRect; color: string; position: string; loupe: CaptureRect; loupePicture: CaptureRect; loupeCenter: CaptureRect; colorBounds: CaptureRect; colorTextWidth: number; showCrosshair: number; crosshairVisible: number; showLoupeGrid: number; loupeGridVisible: number; loupeGrid: CaptureRect; loupeGridStep: number; loupeGridOffset: number; loupeGridLineWidth: number; loupeRasterScale: number; loupeMagnification: number; loupeColorFormat: string };
 }
 function requireNative() { return require(join(__dirname, 'native/capture-native.node')) as NativeCapture; }
+export function encodeHistoryPng(image: NativeImage): Promise<Buffer> {
+  const {width,height}=image.getSize();
+  return requireNative().encodePng(image.toBitmap(),width,height);
+}
 function nativeTheme() {
   const theme = JSON.parse(readFileSync(join(__dirname, 'native/capture-theme.json'), 'utf8'));
   theme.icons = Object.fromEntries(Object.entries(theme.icons).map(([name, path]) => [name, join(__dirname, 'native', path as string)]));

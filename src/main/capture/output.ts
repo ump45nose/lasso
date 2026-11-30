@@ -12,7 +12,7 @@ import { withClipboardAccess } from '../clipboard-access';
 const pngMagic = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 export function assertPng(png: Uint8Array | undefined, width: number, height: number) {
   if (!(png instanceof Uint8Array) || png.byteLength < 24 || png.byteLength > 64 * 1024 * 1024) throw Error('无效的合成图片');
-  const bytes = Buffer.from(png);
+  const bytes = Buffer.from(png.buffer, png.byteOffset, png.byteLength);
   if (!bytes.subarray(0, 8).equals(pngMagic) || bytes.readUInt32BE(16) !== width || bytes.readUInt32BE(20) !== height) throw Error('合成图片尺寸与裁剪范围不符');
   return bytes;
 }
@@ -61,7 +61,7 @@ export function setCopyPngListener(listener: ((png: Buffer) => void | Promise<vo
 
 /** Write PNG bytes that are already encoded. Callers with a NativeImage use copyImage. */
 export async function copyPng(bytes: Uint8Array | Buffer) {
-  const buf = Buffer.from(bytes);
+  const buf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   await withClipboardAccess(() => clipboard.write([new ClipboardItem({ 'image/png': new Blob([new Uint8Array(buf)], { type: 'image/png' }) })]));
   try {
     const saved = copyPngListener?.(buf);

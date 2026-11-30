@@ -163,7 +163,13 @@ export class ClipboardHistoryPanel {
     return entry;
   }
 
-  recordImage(png: Buffer, previewTitle?: string): ClipboardEntry | null {
+  async recordScreenshot(png: Buffer) {
+    this.ignoreCurrentCopy();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    this.recordImage(png);
+  }
+
+  private recordImage(png: Buffer, previewTitle?: string): ClipboardEntry | null {
     if (this.quitting) return null;
     const image = nativeImage.createFromBuffer(png);
     if (image.isEmpty()) return null;
@@ -186,7 +192,6 @@ export class ClipboardHistoryPanel {
       createdAt: Date.now(),
       favorite: false
     };
-    this.ignoreCurrentCopy();
     return this.pushEntry(entry, png);
   }
 
