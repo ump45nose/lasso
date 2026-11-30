@@ -534,6 +534,8 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
   /* ═══════════════ B3, B4, B5, B6, B7: Desktop Suite Surfaces ═══════════════ */
   saved.push(
     ...(await main(async () => {
+      const fs = process.mainModule.require('fs');
+      const path = process.mainModule.require('path');
       const { find, page, wait, ready, save, artDataUrl } = global.uiShots;
       const names = [];
 
@@ -905,6 +907,29 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
         throw Error('B6 EdgeNotes should show formatted Markdown while editing: ' + JSON.stringify(await page(notesWin, `({active: document.activeElement?.className, bullets: document.querySelectorAll('.en-md-bullet').length, heading: document.querySelector('.en-md-heading')?.textContent})`)));
       }
       names.push(await save(notesWin, 'v4-b6-notes-live'));
+
+      // A failed note write retains its draft through hide/reopen and retries with a fresh IPC request.
+      const failedNoteContent = notesPayload.content + '\n\n保存失败后仍保留的草稿';
+      const noteWriteBlocker = path.join(baseNotes.notesDir, 'Scratchpad.md.tmp');
+      fs.mkdirSync(noteWriteBlocker);
+      try {
+        const failed = await page(notesWin, `window.island.saveNote('Scratchpad.md', ${JSON.stringify(failedNoteContent)}).then(() => false, () => true)`);
+        if (!failed) throw Error('B6 note write failure fixture did not fail');
+        await ready(notesWin, `Boolean(document.querySelector('button[aria-label="重试保存便签"]'))`);
+        await page(notesWin, `document.querySelector('button[aria-label="重试保存便签"]').click()`);
+        await ready(notesWin, `document.querySelector('.en-saved')?.textContent?.includes('保存失败')`);
+        names.push(await save(notesWin, 'v4-b6-notes-save-error'));
+        await page(notesWin, `window.island.setNotesOpen(false); window.island.setNotesOpen(true)`);
+        await ready(notesWin, `document.querySelector('.cm-content')?.textContent?.includes('保存失败后仍保留的草稿')`);
+        const unsaved = await page(notesWin, `window.island.getNotesState()`);
+        if (unsaved.content !== failedNoteContent || !unsaved.unsavedFiles?.includes('Scratchpad.md')) throw Error('B6 failed note draft was lost after reopen');
+      } finally {
+        fs.rmdirSync(noteWriteBlocker);
+      }
+      await page(notesWin, `document.querySelector('button[aria-label="重试保存便签"]').click()`);
+      await ready(notesWin, `document.querySelector('.en-saved')?.textContent?.includes('已保存') && !document.querySelector('button[aria-label="重试保存便签"]')`);
+      if (fs.readFileSync(path.join(baseNotes.notesDir, 'Scratchpad.md'), 'utf8') !== failedNoteContent) throw Error('B6 retry did not persist the retained draft');
+      await page(notesWin, `window.island.saveNote('Scratchpad.md', ${JSON.stringify(notesPayload.content)})`);
       notesWin.webContents.send('notes:changed', { ...notesPayload, focused: false });
       await wait(250);
       if (!(await page(notesWin, `Boolean(document.querySelector('.cm-content[contenteditable="true"]'))`))) {

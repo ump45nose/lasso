@@ -536,6 +536,7 @@ html.isl-html, body.isl-body { background: transparent; overflow: hidden; user-s
 .en-foot > .mono:first-child { white-space: nowrap; flex-shrink: 0; }
 .en-saved { display: inline-flex; align-items: center; gap: 4px; color: var(--olive); white-space: nowrap; flex-shrink: 0; }
 .en-saved.saving { color: var(--ink-4); }
+.en-saved.failed { color: var(--danger); }
 .en-foot-path { flex: 0 1 156px; min-width: 0; font-size: 11px; }
 .en-foot .en-kbd { flex-shrink: 0; }
 .en-kbd { font-family: var(--font-mono); font-size: 10.5px; line-height: 16px; padding: 0 5px; border-radius: 5px; background: var(--sunken); border: 1px solid var(--line); color: var(--ink-4); display: inline-block; white-space: nowrap; }

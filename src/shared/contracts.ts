@@ -607,6 +607,7 @@ export type EdgeNotesState = {
   notesDir: string;
   shortcut: string;
   notes: EdgeNoteItem[];
+  unsavedFiles?: string[];
   fonts: Appearance;
 };
 

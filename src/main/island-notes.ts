@@ -222,6 +222,7 @@ export class EdgeNotes {
   private lastSize = { width: NOTES_W, height: NOTES_H };
   private resizeDrag: { edge: NotesResizeEdge; cursor: Point; bounds: Rectangle; workArea: Rectangle } | null = null;
   private quitting = false;
+  private drafts = new Map<string, string>();
 
   constructor(fonts: IslandState['fonts'], private deps: EdgeNotesDeps) {
     app.on('before-quit', () => { this.quitting = true; });
@@ -305,9 +306,7 @@ export class EdgeNotes {
       if (typeof content !== 'string') throw new Error('便签内容无效');
       const file = this.noteFile(name);
       if (!file) return;
-      writeFileAtomic(join(this.state.notesDir, file), content);
-      if (this.state.activeFile === file) this.state.content = content;
-      this.publish();
+      this.saveContent(file, content);
     });
     ipcMain.handle('notes:create', (event, title?: string) => {
       check(event);
@@ -349,6 +348,8 @@ export class EdgeNotes {
       } catch (error) {
         return { error: error instanceof Error ? error.message : '重命名失败' };
       }
+      const draft = this.drafts.get(file);
+      if (draft !== undefined) { this.drafts.delete(file); this.drafts.set(nextFile, draft); }
       if (this.state.activeFile === file) this.state.activeFile = nextFile;
       this.reload();
       this.publish();
@@ -360,6 +361,7 @@ export class EdgeNotes {
       if (!file) throw new Error('便签不存在');
       if (file === SCRATCHPAD) throw new Error('不能删除 Scratchpad.md');
       unlinkSync(join(this.state.notesDir, file));
+      this.drafts.delete(file);
       if (this.state.activeFile === file) this.state.activeFile = SCRATCHPAD;
       this.reload();
       this.publish();
@@ -553,17 +555,13 @@ export class EdgeNotes {
   appendScratchpad(text: string, sourceApp?: string) {
     if (!text.trim()) return;
     const path = join(this.state.notesDir, SCRATCHPAD);
-    const latest = existsSync(path) ? readFileSync(path, 'utf8') : '# 随手记\n';
+    const latest = this.drafts.get(SCRATCHPAD) ?? (existsSync(path) ? readFileSync(path, 'utf8') : '# 随手记\n');
     const now = new Date(), pad = (value: number) => String(value).padStart(2, '0');
     const timeStr = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
     const header = `## 摘录 ${timeStr}${sourceApp ? ` · ${sourceApp}` : ''}`;
     const trimmedLatest = latest.replace(/\s+$/, '');
     const content = `${trimmedLatest}\n\n${header}\n${text.trim()}\n`;
-    writeFileAtomic(path, content);
-    if (this.state.activeFile === SCRATCHPAD) {
-      this.state.content = content;
-    }
-    this.publish();
+    this.saveContent(SCRATCHPAD, content);
     this.deps.toast('已追加到 Scratchpad', 'Note');
   }
 
@@ -589,22 +587,35 @@ export class EdgeNotes {
     return this.state.files.find(file => file === name || file.replace(/\.md$/i, '') === name);
   }
 
+  private saveContent(file: string, content: string) {
+    this.drafts.set(file, content);
+    if (this.state.activeFile === file) this.state.content = content;
+    try {
+      writeFileAtomic(join(this.state.notesDir, file), content);
+      this.drafts.delete(file);
+    } catch (error) {
+      throw Error('便签保存失败，草稿已保留，可重试：' + (error instanceof Error ? error.message : String(error)));
+    } finally {
+      this.publish();
+    }
+  }
+
   private reload() {
     this.state.files = readdirSync(this.state.notesDir)
       .filter(name => name.endsWith('.md') && statSync(join(this.state.notesDir, name)).isFile())
       .sort((a, b) => (a === SCRATCHPAD ? -1 : b === SCRATCHPAD ? 1 : a.localeCompare(b)));
     if (!this.state.files.includes(this.state.activeFile)) this.state.activeFile = SCRATCHPAD;
-    this.state.content = readFileSync(join(this.state.notesDir, this.state.activeFile), 'utf8');
+    this.state.content = this.drafts.get(this.state.activeFile) ?? readFileSync(join(this.state.notesDir, this.state.activeFile), 'utf8');
   }
 
   private snapshot(): EdgeNotesState {
     const notes = this.state.files.map(fileName => {
       const path = join(this.state.notesDir, fileName);
       const stat = statSync(path);
-      const content = readFileSync(path, 'utf8');
+      const content = this.drafts.get(fileName) ?? readFileSync(path, 'utf8');
       return { fileName, content, updatedAt: stat.mtimeMs };
     });
-    return { ...this.state, files: [...this.state.files], notes };
+    return { ...this.state, files: [...this.state.files], notes, unsavedFiles: [...this.drafts.keys()] };
   }
 
   private publish() {

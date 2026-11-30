@@ -28,6 +28,7 @@ export function EdgeNotes() {
   const [state, setState] = useState<EdgeNotesState | null>(null);
   const [draft, setDraft] = useState('');
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
@@ -63,7 +64,7 @@ export function EdgeNotes() {
     noticeTimerRef.current = setTimeout(() => setImageNotice(null), 3200);
   }, []);
 
-  const flushSave = useCallback(async function savePending() {
+  const flushSave = useCallback(async function savePending(): Promise<boolean> {
     if (timerRef.current) {
       clearTimeout(timerRef.current);
       timerRef.current = null;
@@ -73,10 +74,23 @@ export function EdgeNotes() {
       const existing = savesRef.current.find(save => save.file === file && save.content === content);
       const done = existing?.done ?? window.island.saveNote(file, content);
       if (!existing) savesRef.current.push({ file, content, done });
-      await done;
+      setSaving(true);
+      setSaveError(null);
+      try {
+        await done;
+      } catch (error) {
+        setSaving(false);
+        setSaveError(error instanceof Error ? error.message : String(error));
+        return false;
+      } finally {
+        savesRef.current = savesRef.current.filter(save => save.done !== done);
+      }
       const pending = pendingRef.current;
-      if (pending && (pending.file !== file || pending.content !== content)) await savePending();
+      if (pending && (pending.file !== file || pending.content !== content)) return savePending();
+      if (pending?.file === file && pending.content === content) pendingRef.current = null;
+      setSaving(false);
     }
+    return true;
   }, []);
 
   useEffect(() => {
@@ -88,10 +102,11 @@ export function EdgeNotes() {
       const currentFile = nextFile === activeFileRef.current;
       const previous = savedContentRef.current;
       const pending = pendingRef.current;
+      const unsaved = next.unsavedFiles?.includes(nextFile) ?? false;
       const savedIndex = savesRef.current.findIndex(save => save.file === nextFile && save.content === nextContent);
-      const ownSave = savedIndex >= 0;
+      const ownSave = savedIndex >= 0 && !unsaved;
       if (ownSave) savesRef.current.splice(savedIndex, 1);
-      if (currentFile && pending?.file === nextFile && !ownSave && previous.file === nextFile && nextContent.startsWith(previous.content)) {
+      if (currentFile && pending?.file === nextFile && !ownSave && !unsaved && previous.file === nextFile && nextContent.startsWith(previous.content)) {
         const appended = nextContent.slice(previous.content.length);
         if (appended) {
           pending.content += appended;
@@ -102,11 +117,12 @@ export function EdgeNotes() {
       if (ownSave && pending?.file === nextFile && pending.content === nextContent) {
         pendingRef.current = null;
         setSaving(false);
+        setSaveError(null);
         if (timerRef.current) {
           clearTimeout(timerRef.current);
           timerRef.current = null;
         }
-      } else if (currentFile && pending?.file === nextFile && (!next.open || !timerRef.current)) {
+      } else if (currentFile && pending?.file === nextFile && !unsaved && !savesRef.current.length && (!next.open || !timerRef.current)) {
         void flushSave();
       }
       if (switchingToRef.current && nextFile !== switchingToRef.current) return;
@@ -114,6 +130,10 @@ export function EdgeNotes() {
       activeFileRef.current = nextFile;
       setState(next);
       if (!pendingRef.current || pendingRef.current.file !== nextFile) setDraft(nextContent);
+      if (unsaved && !pendingRef.current) {
+        pendingRef.current = { file: nextFile, content: nextContent };
+        setSaveError('草稿尚未保存，请重试');
+      }
     };
     const stop = window.island.onNotesState(sync);
     void window.island.getNotesState().then(initial => {
@@ -121,6 +141,10 @@ export function EdgeNotes() {
       savedContentRef.current = { file: initial.activeFile, content: initial.content };
       setState(initial);
       setDraft(initial.content);
+      if (initial.unsavedFiles?.includes(initial.activeFile)) {
+        pendingRef.current = { file: initial.activeFile, content: initial.content };
+        setSaveError('草稿尚未保存，请重试');
+      }
     });
     return () => {
       if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
@@ -132,7 +156,7 @@ export function EdgeNotes() {
 
   useEffect(() => {
     const openNewPicker = async () => {
-      await flushSave();
+      if (!await flushSave()) return;
       setLightbox(null);
       setPickerOpen(true);
       setTimeout(() => searchInputRef.current?.focus(), 20);
@@ -148,7 +172,7 @@ export function EdgeNotes() {
       }
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'w') {
         event.preventDefault();
-        await flushSave();
+        if (!await flushSave()) return;
         setLightbox(null);
         setPickerOpen(false);
         window.island.setNotesOpen(false);
@@ -253,18 +277,29 @@ export function EdgeNotes() {
     savedContentRef.current = { file: activeFileRef.current, content: next.content };
     setState(next);
     setDraft(next.content);
+    if (next.unsavedFiles?.includes(next.activeFile)) {
+      pendingRef.current = { file: next.activeFile, content: next.content };
+      setSaveError('草稿尚未保存，请重试');
+      setSaving(false);
+    } else if (!pendingRef.current) {
+      setSaveError(null);
+      setSaving(false);
+    }
   }
 
   function onEdit(nextContent: string) {
     setDraft(nextContent);
     pendingRef.current = { file: activeFileRef.current, content: nextContent };
     setSaving(true);
+    setSaveError(null);
     if (timerRef.current) clearTimeout(timerRef.current);
     timerRef.current = setTimeout(flushSave, 400);
   }
 
   async function pickNote(fileName: string) {
     const request = ++fileRequestRef.current;
+    if (!await flushSave()) return;
+    if (request !== fileRequestRef.current) return;
     switchingToRef.current = fileName;
     activeFileRef.current = fileName;
     const found = state?.notes.find(n => n.fileName === fileName);
@@ -273,8 +308,6 @@ export function EdgeNotes() {
     setLightbox(null);
     setPickerOpen(false);
     setQuery('');
-    await flushSave();
-    if (request !== fileRequestRef.current) return;
     const next = await window.island.selectNote(fileName);
     if (request !== fileRequestRef.current) return;
     switchingToRef.current = null;
@@ -283,7 +316,7 @@ export function EdgeNotes() {
 
   async function handleCreateNote(customTitle?: string) {
     const request = ++fileRequestRef.current;
-    await flushSave();
+    if (!await flushSave()) return;
     if (request !== fileRequestRef.current) return;
     const title = (customTitle ?? query).trim();
     setQuery('');
@@ -305,7 +338,7 @@ export function EdgeNotes() {
       return;
     }
     const request = ++fileRequestRef.current;
-    await flushSave();
+    if (!await flushSave()) return;
     if (request !== fileRequestRef.current) return;
     setConfirmDelete(null);
     const next = await window.island.deleteNote(fileName);
@@ -342,7 +375,7 @@ export function EdgeNotes() {
       return;
     }
     const request = ++fileRequestRef.current;
-    await flushSave();
+    if (!await flushSave()) return;
     if (request !== fileRequestRef.current) return;
     const res = await window.island.renameNote(target, nextTitle);
     if (request !== fileRequestRef.current) return;
@@ -722,10 +755,11 @@ export function EdgeNotes() {
           <span className="mono">
             {draft.length} 字 · {lineCount} 行{imageCount > 0 ? ` · ${imageCount} 图` : ''}
           </span>
-          <span className={'en-saved' + (saving ? ' saving' : '')}>
-            {!saving && <Check size={12} />}
-            <span>{saving ? '保存中…' : '已保存'}</span>
+          <span className={'en-saved' + (saveError ? ' failed' : saving ? ' saving' : '')} title={saveError ?? undefined} role="status">
+            {!saving && !saveError && <Check size={12} />}
+            <span>{saveError ? '保存失败' : saving ? '保存中…' : '已保存'}</span>
           </span>
+          {saveError && <button className="l-ghost" aria-label="重试保存便签" title={saveError} onClick={() => void flushSave()}>重试</button>}
           <span className="grow" />
           <span className="en-foot-path mono trunc" title={`${state.notesDir}/${activeFile}`}>
             ~/Documents/LassoNotes/{activeFile}
