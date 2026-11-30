@@ -651,6 +651,7 @@ export class NotchIsland {
       translateText: text => this.translator.open(text),
       askAi: text => callbacks.onAskAi(text),
       onCopy: event => this.handleCopy(event),
+      onHistoryError: message => toast(message, '剪贴板'),
       settings: callbacks.settings,
       ax: this.ax
     });

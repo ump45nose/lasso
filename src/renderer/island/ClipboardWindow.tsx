@@ -108,6 +108,7 @@ export function ClipboardWindow() {
 
   const activeId = filtered.length ? (selectedId && filtered.some(item => item.id === selectedId) ? selectedId : filtered[0].id) : null;
   const selected = filtered.find(item => item.id === activeId) ?? null;
+  const clearableCount = (state?.entries ?? []).filter(entry => !entry.favorite).length;
 
   const runAct = useCallback(
     async (req: Parameters<IslandAPI['clipboardAct']>[0], okMsg?: string) => {
@@ -218,10 +219,10 @@ export function ClipboardWindow() {
                 className="sw-btn danger-solid sm"
                 aria-label="确认清空剪贴板历史"
                 {...pop}
-                onClick={() => void runAct({ action: 'clear-all' }, '已清空历史')}
+                onClick={() => void runAct({ action: 'clear-all' }, '已清空未收藏的历史')}
               >
                 <Trash2 size={13} />
-                <span>再点一次清空 {state.entries.length} 条</span>
+                <span>再点一次清空 {clearableCount} 条</span>
               </motion.button>
             ) : (
               <motion.button
@@ -229,8 +230,8 @@ export function ClipboardWindow() {
                 type="button"
                 className="sw-ib"
                 aria-label="清空历史"
-                title="清空历史"
-                disabled={state.entries.length === 0}
+                title="清空未收藏的历史，保留收藏"
+                disabled={clearableCount === 0}
                 {...fade}
                 onClick={() => setConfirmClear(true)}
               >

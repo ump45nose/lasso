@@ -1,16 +1,18 @@
 import { app, clipboard, ClipboardItem, ipcMain, nativeImage, screen } from 'electron';
 import type { BrowserWindow, IpcMainEvent, IpcMainInvokeEvent, NativeImage } from 'electron';
 import { execFileSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { unlink } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { appearanceOf, type ClipboardEntry, type ClipboardWindowState, type IslandAPI, type Settings } from '../shared/contracts';
 import { applicationIcon } from './app-icons';
-import { writeFileAtomic } from './files';
+import { writeFileAtomicAsync } from './files';
 import { createIslandWindow } from './island-window';
 import { nativeAx, type NativeAx } from './native-ax';
 import { readSelectionMarkdown, selectionMarkdown } from './selection-markdown';
+import { withClipboardAccess } from './clipboard-access';
 
 const WIN_W = 708, WIN_H = 508;
 const SENSITIVE_APPS = /^(?:com\.agilebits\.onepassword(?:[0-9]|\.|$)|com\.1password(?:\.|$)|com\.bitwarden(?:\.|$)|com\.apple\.Passwords$|com\.apple\.keychainaccess$|org\.keepassxc\.keepassxc$|com\.lastpass(?:\.|$)|com\.keepassx(?:\.|$))/i;
@@ -29,6 +31,7 @@ export interface ClipboardHistoryPanelDeps {
   askAi: (payload: { kind: 'text'; text: string } | { kind: 'image'; imagePath: string }) => void;
   settings: () => Settings;
   onCopy?: (event: ClipboardCopyEvent) => void;
+  onHistoryError?: (message: string) => void;
   ax?: Partial<NativeAx>;
 }
 
@@ -44,12 +47,17 @@ export class ClipboardHistoryPanel {
   private writing = 0;
   private timer: ReturnType<typeof setInterval> | null = null;
   private quitting = false;
+  private pendingImages = new Map<string, Buffer>();
+  private imageHashes = new Map<string, string>();
+  private knownImages = new Set<string>();
+  private persistence: Promise<void> = Promise.resolve();
 
   constructor(fonts: ClipboardWindowState['fonts'], private readonly deps: ClipboardHistoryPanelDeps) {
-    app.on('before-quit', () => { this.quitting = true; });
+    app.on('before-quit', () => { this.quitting = true; if (this.timer) clearInterval(this.timer); });
     this.ax = deps.ax ?? (process.env.LASSO_DATA_ROOT ? {} : nativeAx());
     mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     this.state = { entries: this.loadEntries(), pinnedOnTop: false, fonts };
+    for (const entry of this.state.entries) if (entry.kind === 'image' && entry.imagePath === join(this.directory, `${entry.id}.png`)) this.knownImages.add(entry.imagePath);
     this.window = createIslandWindow(WIN_W, WIN_H, { focusable: true });
     this.window.setMovable(true);
     this.window.setAlwaysOnTop(false);
@@ -115,25 +123,46 @@ export class ClipboardHistoryPanel {
     finally { this.ignoreCurrentCopy(); --this.writing; }
   }
 
-  private pushEntry(entry: ClipboardEntry) {
+  private retained(entries: ClipboardEntry[]): ClipboardEntry[] {
+    const ordinaryLimit = this.maxItems();
+    let ordinary = 0;
+    return entries.filter(item => item.favorite || ++ordinary <= ordinaryLimit);
+  }
+
+  private imageHash(entry: ClipboardEntry): string | undefined {
+    const cached = this.imageHashes.get(entry.id);
+    if (cached) return cached;
+    let bytes = this.pendingImages.get(entry.id);
+    if (!bytes && entry.imagePath) {
+      try { bytes = readFileSync(entry.imagePath); } catch { return; }
+    }
+    if (!bytes) return;
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    this.imageHashes.set(entry.id, hash);
+    return hash;
+  }
+
+  private pushEntry(entry: ClipboardEntry, png?: Buffer): ClipboardEntry {
+    if (png) this.imageHashes.set(entry.id, createHash('sha256').update(png).digest('hex'));
     const head = this.state.entries[0];
     if (head && head.kind === entry.kind && Math.abs(entry.createdAt - head.createdAt) < 1000) {
-      if ((entry.kind === 'text' && head.text === entry.text) || (entry.kind === 'image' && head.imageWidth === entry.imageWidth && head.imageHeight === entry.imageHeight)) {
-        return;
+      if ((entry.kind === 'text' && head.text === entry.text) || (entry.kind === 'image' && this.imageHash(head) === this.imageHash(entry))) {
+        this.imageHashes.delete(entry.id);
+        return head;
       }
     }
-    this.state.entries.unshift(entry);
-    const removed = this.state.entries.splice(this.maxItems());
-    this.persist();
-    this.removeImages(removed);
+    if (png) this.pendingImages.set(entry.id, png);
+    this.state.entries = this.retained([entry, ...this.state.entries]);
+    void this.persist().catch(() => {});
     this.publish();
+    return entry;
   }
 
   recordImage(png: Buffer, previewTitle?: string): ClipboardEntry | null {
+    if (this.quitting) return null;
     const image = nativeImage.createFromBuffer(png);
     if (image.isEmpty()) return null;
     const size = image.getSize(), id = randomUUID(), imagePath = join(this.directory, `${id}.png`);
-    writeFileSync(imagePath, png, { mode: 0o600 });
     const entry: ClipboardEntry = {
       id,
       kind: 'image',
@@ -153,12 +182,11 @@ export class ClipboardHistoryPanel {
       favorite: false
     };
     this.ignoreCurrentCopy();
-    this.pushEntry(entry);
-    return entry;
+    return this.pushEntry(entry, png);
   }
 
   recordText(text: string): ClipboardEntry | null {
-    if (!text.trim()) return null;
+    if (this.quitting || !text.trim()) return null;
     const entry: ClipboardEntry = {
       id: randomUUID(),
       kind: 'text',
@@ -172,13 +200,12 @@ export class ClipboardHistoryPanel {
       createdAt: Date.now(),
       favorite: false
     };
-    this.pushEntry(entry);
-    return entry;
+    return this.pushEntry(entry);
   }
 
   async writeText(text: string, options?: { transient?: boolean }) {
     ++this.writing;
-    try { await clipboard.writeText(text); }
+    try { await withClipboardAccess(() => clipboard.writeText(text)); }
     finally { this.ignoreCurrentCopy(); --this.writing; }
     if (!options?.transient) this.recordText(text);
   }
@@ -188,7 +215,7 @@ export class ClipboardHistoryPanel {
     const png = image.toPNG();
     ++this.writing;
     try {
-      await clipboard.write([new ClipboardItem({ 'image/png': new Blob([new Uint8Array(png)], { type: 'image/png' }) })]);
+      await withClipboardAccess(() => clipboard.write([new ClipboardItem({ 'image/png': new Blob([new Uint8Array(png)], { type: 'image/png' }) })]));
     } finally {
       this.ignoreCurrentCopy();
       --this.writing;
@@ -197,7 +224,7 @@ export class ClipboardHistoryPanel {
   }
 
   async poll(): Promise<ClipboardEntry | null> {
-    if (this.polling || this.writing) return null;
+    if (this.polling || this.writing || this.quitting) return null;
     const meta = this.ax.pasteboardMeta?.();
     if (!meta || meta.changeCount === this.changeCount) return null;
     this.changeCount = meta.changeCount;
@@ -219,6 +246,7 @@ export class ClipboardHistoryPanel {
       if (!this.copyStillCurrent(meta.changeCount)) return null;
       let entry: ClipboardEntry;
       let markdown: string | undefined;
+      let imagePng: Buffer | undefined;
       if (files.length) {
         const text = files.join('\n');
         const label = files.length === 1 ? basename(files[0]) : `${basename(files[0])} 等 ${files.length} 个文件`;
@@ -228,6 +256,7 @@ export class ClipboardHistoryPanel {
         const image = nativeImage.createFromBuffer(await this.readData(items, type));
         if (image.isEmpty()) return null;
         const png = image.toPNG();
+        imagePng = png;
         const size = image.getSize(), imagePath = join(this.directory, `${id}.png`);
         entry = {
           ...common,
@@ -240,7 +269,6 @@ export class ClipboardHistoryPanel {
           imageThumbnail: image.resize({ width: Math.min(640, size.width) }).toDataURL()
         };
         if (!this.copyStillCurrent(meta.changeCount)) return null;
-        writeFileSync(imagePath, png, { mode: 0o600 });
       } else {
         const [plainBuf, htmlBuf, publicHtmlBuf] = await Promise.all([
           this.readData(items, 'text/plain'),
@@ -254,7 +282,7 @@ export class ClipboardHistoryPanel {
         entry = { ...common, kind: 'text', text, preview: text.replace(/\s+/g, ' ').slice(0, 240), charCount: Array.from(text).length, lineCount: text.split(/\r\n|\r|\n/).length };
       }
       if (!this.copyStillCurrent(meta.changeCount)) return null;
-      this.pushEntry(entry);
+      entry = this.pushEntry(entry, imagePng);
       if (!isSelf) {
         this.deps.onCopy?.({ entry: structuredClone(entry), pid: source.pid, changeCount: meta.changeCount, timestamp, markdown });
       }
@@ -272,12 +300,10 @@ export class ClipboardHistoryPanel {
         return { error: null };
       }
       if (req.action === 'clear-all') {
-        const nonFav = this.state.entries.filter(e => !e.favorite);
-        const removed = nonFav.length > 0 ? nonFav : this.state.entries;
-        this.state.entries = nonFav.length > 0 ? this.state.entries.filter(e => e.favorite) : [];
-        this.persist();
-        this.removeImages(removed);
+        this.state.entries = this.state.entries.filter(e => e.favorite);
+        const saved = this.persist();
         this.publish();
+        await saved;
         return { error: null };
       }
       const entry = this.state.entries.find(item => item.id === req.id);
@@ -286,7 +312,7 @@ export class ClipboardHistoryPanel {
         if ((req.action === 'paste' || req.action === 'paste-plain') && !this.targetPid) throw Error('没有可回贴的原应用');
         if (req.action === 'paste-plain') {
           ++this.writing;
-          try { await clipboard.writeText(entry.text || entry.preview); }
+          try { await withClipboardAccess(() => clipboard.writeText(entry.text || entry.preview)); }
           finally { this.ignoreCurrentCopy(); --this.writing; }
         } else {
           await this.writeEntry(entry);
@@ -297,22 +323,24 @@ export class ClipboardHistoryPanel {
         }
       } else if (req.action === 'toggle-fav') {
         entry.favorite = !entry.favorite;
-        this.persist();
+        this.state.entries = this.retained(this.state.entries);
+        const saved = this.persist();
         this.publish();
+        await saved;
       } else if (req.action === 'delete') {
         this.state.entries = this.state.entries.filter(item => item.id !== entry.id);
-        this.persist();
-        this.removeImages([entry]);
+        const saved = this.persist();
         this.publish();
+        await saved;
       } else if (req.action === 'pin') {
-        if (entry.kind === 'image' && entry.imagePath) await this.deps.pinImage(nativeImage.createFromPath(entry.imagePath), entry.preview);
+        if (entry.kind === 'image' && entry.imagePath) await this.deps.pinImage(this.imageForEntry(entry), entry.preview);
         else await this.deps.pinText(entry.text, entry.sourceAppName);
       } else if (req.action === 'note') {
         if (entry.kind === 'image' && entry.imagePath && existsSync(entry.imagePath) && this.deps.noteImage) {
           await this.deps.noteImage(entry.imagePath, entry.preview, entry.sourceAppName);
         } else {
           const content = entry.kind === 'image' && entry.imagePath
-            ? `![${entry.preview}](data:image/png;base64,${readFileSync(entry.imagePath).toString('base64')})`
+            ? `![${entry.preview}](data:image/png;base64,${(this.pendingImages.get(entry.id) ?? readFileSync(entry.imagePath)).toString('base64')})`
             : entry.text;
           await this.deps.noteText(content, entry.sourceAppName);
         }
@@ -322,6 +350,7 @@ export class ClipboardHistoryPanel {
         this.deps.translateText(entry.text);
       } else if (req.action === 'ask-ai') {
         if (!this.state.pinnedOnTop) this.close();
+        if (entry.kind === 'image' && this.pendingImages.has(entry.id)) await this.persist();
         if (entry.kind === 'image' && entry.imagePath && existsSync(entry.imagePath)) {
           this.deps.askAi({ kind: 'image', imagePath: entry.imagePath });
         } else if (entry.text.trim()) {
@@ -340,11 +369,10 @@ export class ClipboardHistoryPanel {
 
   updateSettings(settings: Settings) {
     this.state.fonts = appearanceOf(settings);
-    const max = this.maxItems();
-    if (this.state.entries.length > max) {
-      const removed = this.state.entries.splice(max);
-      this.persist();
-      this.removeImages(removed);
+    const retained = this.retained(this.state.entries);
+    if (retained.length !== this.state.entries.length) {
+      this.state.entries = retained;
+      void this.persist().catch(() => {});
     }
     this.publish();
   }
@@ -382,14 +410,14 @@ export class ClipboardHistoryPanel {
 
   private copyStillCurrent(changeCount: number): boolean {
     const current = this.ax.pasteboardMeta?.();
-    return !this.window.isDestroyed() && !this.writing && this.changeCount === changeCount && current?.changeCount === changeCount && !current.concealed;
+    return !this.quitting && !this.window.isDestroyed() && !this.writing && this.changeCount === changeCount && current?.changeCount === changeCount && !current.concealed;
   }
 
   private async writeEntry(entry: ClipboardEntry) {
     ++this.writing;
-    try {
+    try { await withClipboardAccess(async () => {
       if (entry.kind === 'image' && entry.imagePath) {
-        const image = nativeImage.createFromPath(entry.imagePath);
+        const image = this.imageForEntry(entry);
         if (image.isEmpty()) throw Error('历史图片已不存在');
         await clipboard.write([new ClipboardItem({ 'image/png': new Blob([new Uint8Array(image.toPNG())], { type: 'image/png' }) })]);
       } else if (entry.kind === 'files' && entry.files?.length) {
@@ -397,7 +425,7 @@ export class ClipboardHistoryPanel {
       } else {
         await clipboard.writeText(entry.text);
       }
-    } finally { this.ignoreCurrentCopy(); --this.writing; }
+    }); } finally { this.ignoreCurrentCopy(); --this.writing; }
   }
 
   private loadEntries(): ClipboardEntry[] {
@@ -407,7 +435,6 @@ export class ClipboardHistoryPanel {
       if (!Array.isArray(entries)) return [];
       return entries
         .filter((entry): entry is ClipboardEntry => Boolean(entry && /^[a-f0-9-]{36}$/.test(entry.id) && ['text', 'image', 'files'].includes(entry.kind) && typeof entry.text === 'string'))
-        .slice(0, 1000)
         .filter(entry => entry.kind !== 'image' || (entry.imagePath === join(this.directory, `${entry.id}.png`) && existsSync(entry.imagePath)))
         .map(entry => {
           if (entry.kind === 'image' && entry.imagePath && !entry.imageBytes && existsSync(entry.imagePath)) {
@@ -420,14 +447,42 @@ export class ClipboardHistoryPanel {
     }
   }
 
-  private removeImages(entries: ClipboardEntry[]) {
-    for (const entry of entries) {
-      if (entry.kind === 'image' && entry.imagePath === join(this.directory, `${entry.id}.png`) && existsSync(entry.imagePath)) {
-        unlinkSync(entry.imagePath);
-      }
-    }
+  private imageForEntry(entry: ClipboardEntry): NativeImage {
+    const pending = this.pendingImages.get(entry.id);
+    return pending ? nativeImage.createFromBuffer(pending) : nativeImage.createFromPath(entry.imagePath!);
   }
 
-  private persist() { writeFileAtomic(this.statePath, JSON.stringify(this.state.entries)); }
+  private persist(): Promise<void> {
+    const entries = structuredClone(this.state.entries);
+    const images = new Map(entries.flatMap(entry => {
+      const bytes = this.pendingImages.get(entry.id);
+      return bytes ? [[entry.id, bytes] as const] : [];
+    }));
+    const saved = this.persistence.then(async () => {
+      for (const [id, bytes] of images) {
+        const path = join(this.directory, `${id}.png`);
+        if (!this.knownImages.has(path)) await writeFileAtomicAsync(path, bytes);
+        this.knownImages.add(path);
+      }
+      await writeFileAtomicAsync(this.statePath, JSON.stringify(entries));
+      const live = new Set(entries.flatMap(entry => entry.kind === 'image' && entry.imagePath ? [entry.imagePath] : []));
+      for (const path of this.knownImages) if (!live.has(path)) {
+        await unlink(path).catch(error => { if (error.code !== 'ENOENT') throw error; });
+        this.knownImages.delete(path);
+      }
+      for (const [id, bytes] of images) if (this.pendingImages.get(id) === bytes) this.pendingImages.delete(id);
+      const current = new Set(this.state.entries.map(entry => entry.id));
+      for (const id of this.pendingImages.keys()) if (!current.has(id)) this.pendingImages.delete(id);
+      for (const id of this.imageHashes.keys()) if (!current.has(id)) this.imageHashes.delete(id);
+    });
+    this.persistence = saved.catch(error => {
+      const message = '剪贴板历史保存失败：' + (error instanceof Error ? error.message : String(error));
+      console.error(message);
+      this.deps.onHistoryError?.(message);
+    });
+    return saved;
+  }
+
+  async flush(): Promise<void> { await this.persistence; }
   private publish() { if (!this.window.isDestroyed()) this.window.webContents.send('clipboard-history:changed', this.snapshot()); }
 }

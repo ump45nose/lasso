@@ -7,6 +7,7 @@ import type { RecordingFormat } from '../../shared/recording';
 import type { CaptureFrame, ExportAction } from '../../shared/capture';
 import { screenshotOutputFormats, validateScreenshotFileNameTemplate, type ScreenshotAfterSaveAction, type ScreenshotExportContentMode, type ScreenshotOutputFormat, type ScreenshotSettings } from '../../shared/screenshot-settings';
 import { defaultLocalImageCopyPath, saveLocalImageCopy, type LocalImageSource } from './local-images';
+import { withClipboardAccess } from '../clipboard-access';
 
 const pngMagic = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 export function assertPng(png: Uint8Array | undefined, width: number, height: number) {
@@ -53,16 +54,19 @@ export function decodeFrameImage(frame: Pick<CaptureFrame, 'crop' | 'png' | 'pix
   return image;
 }
 
-let copyPngListener: ((png: Buffer) => void) | null = null;
-export function setCopyPngListener(listener: ((png: Buffer) => void) | null) {
+let copyPngListener: ((png: Buffer) => void | Promise<void>) | null = null;
+export function setCopyPngListener(listener: ((png: Buffer) => void | Promise<void>) | null) {
   copyPngListener = listener;
 }
 
 /** Write PNG bytes that are already encoded. Callers with a NativeImage use copyImage. */
 export async function copyPng(bytes: Uint8Array | Buffer) {
   const buf = Buffer.from(bytes);
-  await clipboard.write([new ClipboardItem({ 'image/png': new Blob([new Uint8Array(buf)], { type: 'image/png' }) })]);
-  copyPngListener?.(buf);
+  await withClipboardAccess(() => clipboard.write([new ClipboardItem({ 'image/png': new Blob([new Uint8Array(buf)], { type: 'image/png' }) })]));
+  try {
+    const saved = copyPngListener?.(buf);
+    if (saved) void saved.catch(error => console.error('截图已复制，剪贴板历史保存失败', error));
+  } catch (error) { console.error('截图已复制，剪贴板历史保存失败', error); }
 }
 export async function copyImage(image: NativeImage) {
   await copyPng(image.toPNG());
@@ -238,10 +242,10 @@ export async function saveAutomaticScreenshot(bytes: Buffer, directory: string, 
   }
 }
 export async function copyFile(filePath: string): Promise<void> {
-  await clipboard.write([new ClipboardItem({ 'text/uri-list': pathToFileURL(filePath).href })]);
+  await withClipboardAccess(() => clipboard.write([new ClipboardItem({ 'text/uri-list': pathToFileURL(filePath).href })]));
 }
 export async function copyPath(filePath: string): Promise<void> {
-  await clipboard.writeText(filePath);
+  await withClipboardAccess(() => clipboard.writeText(filePath));
 }
 export async function runAfterSaveAction(filePath: string, action: ScreenshotAfterSaveAction): Promise<void> {
   switch (action) {

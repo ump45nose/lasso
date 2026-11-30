@@ -126,7 +126,7 @@ export class CaptureManager {
     this.recording=new RecordingCapture({native:this.native,ax:this.ax,settings,active:()=>this.active,before,after,configureNativeAppearance:()=>this.configureNativeAppearance(),candidateWindows:()=>this.candidateWindows()});
     this.screenPermission=systemPreferences.getMediaAccessStatus('screen')==='granted';
     this.history=new CaptureHistoryStore(join(app.getPath('userData'),'capture-history'),()=>this.settings().history);
-    this.pins=new PinManager({...external,image:receive,text:receiveText,suppress:()=>this.after(),changed,preferences:()=>this.settings(),generalSettings:()=>this.appearance(),saveAnnotationMemory:memory=>this.saveAnnotationMemory(memory),canEdit:()=>!this.active,intelligence:()=>this.intelligence(),saveWorkspaceSettings:pinWorkspace=>this.savePreferences({...this.settings(),pinWorkspace}),recordHistory:async(document,id)=>{await this.history.add(document,{id,captureKind:'pin'});}});
+    this.pins=new PinManager({...external,image:receive,text:receiveText,suppress:()=>this.after(),changed,preferences:()=>this.settings(),generalSettings:()=>this.appearance(),saveAnnotationMemory:memory=>this.saveAnnotationMemory(memory),canEdit:()=>!this.active,intelligence:()=>this.intelligence(),saveWorkspaceSettings:pinWorkspace=>this.savePreferences({...this.settings(),pinWorkspace}),recordHistory:async(document,id)=>{void this.history.add(document,{id,captureKind:'pin'}).catch(error=>this.notice('截图历史保存失败：'+(error as Error).message));}});
     const owns=(e:IpcMainEvent|IpcMainInvokeEvent)=>fromMainFrame(e,this.cachedWindow);
     const assert=(e:IpcMainEvent|IpcMainInvokeEvent)=>{if(!owns(e))throw new Error('截图操作只允许截图窗口调用');};
     ipcMain.handle('screenshot:checkpoint',(e,editId:string,checkpoint:EditorCheckpoint|null)=>{assert(e);if(this.state?.editId===editId)this.checkpointReply?.(checkpoint);});
@@ -668,7 +668,7 @@ export class CaptureManager {
     const recordHistory=()=>{
       if(!original||!preferences.history.enabled)return;
       const meta={id:s.id,captureKind:s.captureKind};
-      void original.then(image=>this.history.add({...imageDocument(image),pixelScale},meta)).catch(error=>this.notice('截图历史保存失败：'+(error as Error).message));
+      void this.history.add(original.then(image=>({...imageDocument(image),pixelScale})),meta).catch(error=>this.notice('截图历史保存失败：'+(error as Error).message));
     };
     const execute=()=>{
       recordHistory();
@@ -766,8 +766,7 @@ export class CaptureManager {
       else if(!await deliverImage(image,action,{preferences,format,mode,pixelScale:this.state?.pixelScale,owner:this.win!,app:this.sourceApp,localSource:this.localSource,confirm:()=>this.acceptVersion(id,frame.revision)}))return;
       if(result&&this.state?.editId===id){
         const s=this.state,ocr=this.historyOCR;
-        try{await this.history.add(result,{id:this.historyId??s.id,captureKind:s.captureKind??'image',ocrSnippet:ocr?.id===id&&ocr.revision===frame.revision?ocr.text:''});}
-        catch(error){this.notice('截图历史保存失败：'+(error as Error).message);}
+        void this.history.add(result,{id:this.historyId??s.id,captureKind:s.captureKind??'image',ocrSnippet:ocr?.id===id&&ocr.revision===frame.revision?ocr.text:''}).catch(error=>this.notice('截图历史保存失败：'+(error as Error).message));
       }
       if(this.state?.editId===id)this.cancel();
       if(pinnedId)this.pins.focus(pinnedId);

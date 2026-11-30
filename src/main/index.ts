@@ -2086,26 +2086,19 @@ else {
       return;
     }
     quitting = true;
-    if (recording?.active) {
-      event.preventDefault();
-      screenshots?.cancelRecordingSelection();
-      recordingShutdown = recording
-        .dispose()
-        .catch(error => console.error('[recording] 退出保存失败', error))
-        .finally(() => {
-          screenshots?.dispose();
-          actionBar?.destroy();
-          island?.destroy();
-          shutdownComplete = true;
-          setImmediate(() => app.quit());
-        });
-    } else {
-      void recording?.dispose().catch(() => {});
+    event.preventDefault();
+    if (recording?.active) screenshots?.cancelRecordingSelection();
+    recordingShutdown = Promise.all([
+      recording?.dispose().catch(error => console.error('[recording] 退出保存失败', error)),
+      screenshots?.history.close(),
+      island?.clipboardHistory.flush()
+    ]).then(() => {}).finally(() => {
       screenshots?.dispose();
       actionBar?.destroy();
       island?.destroy();
       shutdownComplete = true;
-    }
+      setImmediate(() => app.quit());
+    });
   });
   app.on('will-quit', () => {
     voiceAssistant?.dispose();
