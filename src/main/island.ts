@@ -79,10 +79,6 @@ function localDayKey(date: Date): string {
   return `${y}-${m}-${d}`;
 }
 
-function todayLocalKey(): string {
-  return localDayKey(new Date());
-}
-
 function isoToLocalDayKey(iso?: string): string {
   if (!iso) return '';
   const ms = Date.parse(iso);

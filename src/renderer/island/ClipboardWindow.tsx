@@ -15,7 +15,7 @@ import {
   Trash2,
   X
 } from '../icons';
-import type { ClipboardEntry, ClipboardWindowState, IslandAPI } from '../../shared/contracts';
+import type { ClipboardWindowState, IslandAPI } from '../../shared/contracts';
 import { useAppearance } from '../fonts';
 import { ease, fade, Glide, pop, Segmented, useSurfaceReveal } from '../motion';
 import './suite-windows.css';

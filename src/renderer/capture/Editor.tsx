@@ -108,7 +108,6 @@ const moreEffectTools: [Tool, string, ReactNode][] = [
   ['inpaint', '智能像素消除', <Eraser />]
 ];
 
-const styled: Tool[] = ['arrow', 'line', 'rectangle', 'ellipse', 'pen', 'highlight', 'text', 'number'];
 const sizes = [16, 24, 32, 40, 48, 64, 96];
 const colors = ['#e24a35', '#eaaa31', '#3a9866', '#337cc1', '#9b62b8', '#171717', '#ffffff']; // ui-check-ignore: annotation inks are image content, not UI
 
