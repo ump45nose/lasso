@@ -80,7 +80,10 @@ export class SettingsWindow {
           this.ready = null;
         }
       });
-      this.ready = win.loadFile(join(__dirname, 'renderer/index.html'), { query: { surface: 'settings' } });
+      this.ready = win.loadFile(join(__dirname, 'renderer/index.html'), { query: { surface: 'settings' } }).catch(error => {
+        if (!win.isDestroyed()) win.destroy();
+        throw error;
+      });
     }
     await this.ready;
     const win = this.win;

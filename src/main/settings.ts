@@ -21,6 +21,7 @@ import { normalizeTranslationSettings, translationDefaults } from '../shared/med
 import type { MediaService } from './media-service';
 import { writePresets } from './presets';
 import { writeFileAtomic } from './files';
+import { readRecoverableConfig } from './config-recovery';
 
 const DEFAULT_SUITE_SHORTCUTS: Partial<Record<GlobalActionId, string>> = {
   'voice-talk': 'Alt+Shift+Space',
@@ -227,8 +228,22 @@ export function migrateSettings(value: Record<string, unknown>, defaults: Settin
   });
 }
 
-export function readSettings(path: string): Settings {
-  return existsSync(path) ? migrateSettings(JSON.parse(readFileSync(path, 'utf8')), defaultSettings()) : defaultSettings();
+export function readSettings(path: string, recovered?: (message: string) => void): Settings {
+  const defaults = defaultSettings();
+  const value = readRecoverableConfig<Record<string, unknown>>(path, raw => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw Error('设置必须是一个对象');
+    const settings = raw as Record<string, unknown>;
+    for (const [key, expected] of Object.entries(defaults)) {
+      const actual = settings[key];
+      if (actual === undefined) continue;
+      const valid = Array.isArray(expected) ? actual === null || Array.isArray(actual)
+        : typeof expected === 'object' ? actual === null || typeof actual === 'object' && !Array.isArray(actual)
+        : typeof actual === typeof expected && (typeof actual !== 'number' || Number.isFinite(actual));
+      if (!valid) throw Error(`设置文件中的 ${key} 类型无效`);
+    }
+    return settings;
+  }, () => ({ ...defaults }), recovered);
+  return migrateSettings(value, defaults);
 }
 
 export function writeSettings(path: string, settings: Settings) {

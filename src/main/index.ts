@@ -257,7 +257,12 @@ function showWindow() {
 function openSettings(section?: SettingsSection) {
   island?.closeBoard();
   capture?.configure(state.settings);
-  void settingsWindow?.open(section);
+  return settingsWindow?.open(section).catch(error => {
+    console.error('设置窗口未能打开', error);
+    state.notice = '设置窗口未能打开，请重新打开设置。';
+    showWindow();
+    publish();
+  });
 }
 
 function setPin() {
@@ -1046,7 +1051,7 @@ function removeImage(taskId?: string) {
 function installIPC() {
   ipcMain.handle('shell:open-settings', (event, section?: SettingsSection) => {
     assertLocal(event);
-    openSettings(section);
+    return openSettings(section);
   });
   ipcMain.handle('shell:app-icon', (event, bundleId: string) => {
     assertLocal(event);
@@ -1572,19 +1577,21 @@ async function boot() {
   serveFonts(fontsDir);
   serveNoteAssets(resolveNotesFolder());
   images = new Images(join(app.getPath('userData'), 'input-images'));
+  const recoveredConfigs: string[] = [];
 
   state = {
     pinned: false,
     expanded: false,
     shortcutError: null,
     notice: null,
-    settings: readSettings(settingsPath),
-    presets: readPresets(presetsPath),
+    settings: readSettings(settingsPath, message => recoveredConfigs.push(message)),
+    presets: readPresets(presetsPath, message => recoveredConfigs.push(message)),
     capture: { status: 'paused', message: '划词未启动' },
     selection: null,
     captureEfficiency: { phase: 'idle', remaining: 0, error: null }
   };
 
+  if (recoveredConfigs.length) state.notice = recoveredConfigs.join('；');
   nativeTheme.themeSource = state.settings.themeMode === 'system' ? 'system' : 'light';
   if (app.isPackaged && !process.env.LASSO_PROFILE) {
     app.setLoginItemSettings({ openAtLogin: state.settings.launchAtLogin });

@@ -4,6 +4,7 @@ import { questionTemplate, questionWithoutContext, explanationTemplate, summaryT
 import { existsSync, readFileSync } from 'node:fs';
 import type { Preset, SelectionContext, AppPrompt } from '../shared/contracts';
 import { writeFileAtomic } from './files';
+import { readRecoverableConfig } from './config-recovery';
 
 const legacyTranslationTemplate = '请翻译以下内容：外文译为中文，中文译为英文。保留原意与格式，只输出译文。\n\n{{selection}}';
 
@@ -47,10 +48,12 @@ export function validatePresets(value: unknown, connections?: readonly ApiConnec
   }
 }
 
-export function readPresets(path: string): Preset[] {
-  if (!existsSync(path)) return defaultPresets.map(p => ({ ...p }));
-  const value = sanitizeLegacyPresetTargets(JSON.parse(readFileSync(path, 'utf8')));
-  validatePresets(value);
+export function readPresets(path: string, recovered?: (message: string) => void): Preset[] {
+  const value = readRecoverableConfig(path, raw => {
+    const migrated = sanitizeLegacyPresetTargets(raw);
+    validatePresets(migrated);
+    return migrated;
+  }, () => defaultPresets.map(p => ({ ...p })), recovered);
   const previous: Record<string, string> = {
     ask: '请结合以下内容回答我的问题：\n\n{{selection}}\n\n我的问题是：',
     explain: '请用通俗的语言解释以下内容，并给出一个简短例子：\n\n{{selection}}',
