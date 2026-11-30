@@ -125,11 +125,7 @@ export class ClipboardHistoryPanel {
   }
 
   async replaceSelection(source: SelectionSource | undefined, text: string): Promise<void> {
-    ++this.writing;
-    try {
-      const restoredCount = await replaceSelectedText(source, text, this.ax);
-      if (restoredCount !== undefined) this.changeCount = restoredCount;
-    } finally { --this.writing; }
+    await replaceSelectedText(source, text, this.ax);
   }
 
   private retained(entries: ClipboardEntry[]): ClipboardEntry[] {

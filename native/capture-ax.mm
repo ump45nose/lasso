@@ -181,16 +181,55 @@ struct SelectionSource {
   std::string token;
   pid_t pid = 0;
   AXUIElementRef element = nullptr, window = nullptr;
-  CFStringRef text = nullptr;
+  CFStringRef text = nullptr, before = nullptr, after = nullptr, replacement = nullptr;
   CFRange range = CFRangeMake(0, 0);
+  CFIndex documentLength = -1;
+  bool attempted = false;
 };
 static std::vector<SelectionSource> g_selection_sources;
 static uint64_t g_selection_sequence = 0;
+static constexpr CFIndex kSelectionContextLimit = 32;
 
 static void releaseSelectionSource(SelectionSource& source) {
   if (source.element) CFRelease(source.element);
   if (source.window) CFRelease(source.window);
   if (source.text) CFRelease(source.text);
+  if (source.before) CFRelease(source.before);
+  if (source.after) CFRelease(source.after);
+  if (source.replacement) CFRelease(source.replacement);
+}
+
+static CFStringRef selectionRangeText(AXUIElementRef element, CFRange range) {
+  if (range.location < 0 || range.length < 0) return nullptr;
+  if (!range.length) return CFStringCreateCopy(kCFAllocatorDefault, CFSTR(""));
+  AXValueRef parameter = AXValueCreate((AXValueType)kAXValueCFRangeType, &range);
+  CFTypeRef value = nullptr;
+  AXError error = AXUIElementCopyParameterizedAttributeValue(element, kAXStringForRangeParameterizedAttribute, parameter, &value);
+  CFRelease(parameter);
+  if (error == kAXErrorSuccess && value && CFGetTypeID(value) == CFStringGetTypeID()) return (CFStringRef)value;
+  if (value) CFRelease(value);
+  return nullptr;
+}
+
+static CFIndex selectionDocumentLength(AXUIElementRef element) {
+  CFTypeRef value = nullptr;
+  CFIndex length = -1;
+  if (AXUIElementCopyAttributeValue(element, kAXNumberOfCharactersAttribute, &value) == kAXErrorSuccess && value && CFGetTypeID(value) == CFNumberGetTypeID()) {
+    CFNumberGetValue((CFNumberRef)value, kCFNumberCFIndexType, &length);
+  }
+  if (value) CFRelease(value);
+  return length;
+}
+
+static void captureSelectionContext(SelectionSource& source) {
+  const CFIndex length = selectionDocumentLength(source.element);
+  const CFRange range = source.range;
+  if (length < 0 || range.location < 0 || range.length < 0 || range.location > length || range.length > length - range.location) return;
+  const CFIndex before = std::min(kSelectionContextLimit, range.location);
+  const CFIndex after = std::min(kSelectionContextLimit, length - range.location - range.length);
+  source.before = selectionRangeText(source.element, CFRangeMake(range.location - before, before));
+  source.after = selectionRangeText(source.element, CFRangeMake(range.location + range.length, after));
+  if (source.before && source.after) source.documentLength = length;
 }
 
 static bool readSelectionSource(pid_t pid, SelectionSource& out) {
@@ -216,6 +255,7 @@ static bool readSelectionSource(pid_t pid, SelectionSource& out) {
     out.element = (AXUIElementRef)element;
     out.window = (AXUIElementRef)window;
     out.text = (CFStringRef)text;
+    captureSelectionContext(out);
   } else {
     if (element) CFRelease(element);
     if (window) CFRelease(window);
@@ -253,99 +293,84 @@ static napi_value captureSelectionSource(napi_env e, napi_callback_info info) {
   return result;
 }
 
-static NSArray<NSPasteboardItem*>* g_replacement_clipboard = nil;
-static NSInteger g_replacement_clipboard_count = -1;
-static NSString* g_replacement_clipboard_marker = nil;
-
-static bool restoreReplacementClipboardAt(NSInteger expected) {
-  NSPasteboard* board = NSPasteboard.generalPasteboard;
-  if (g_replacement_clipboard_count != expected) return false;
-  bool restored = true;
-  if (board.changeCount == expected && [[board stringForType:@"org.lasso.replacement"] isEqualToString:g_replacement_clipboard_marker]) {
-    [board clearContents];
-    if (g_replacement_clipboard.count) restored = [board writeObjects:g_replacement_clipboard];
-  }
-  g_replacement_clipboard = nil;
-  g_replacement_clipboard_count = -1;
-  g_replacement_clipboard_marker = nil;
-  return restored;
+static napi_value selectionStatusValue(napi_env e, const char* status) {
+  napi_value result;
+  napi_create_string_utf8(e, status, NAPI_AUTO_LENGTH, &result);
+  return result;
 }
 
-static napi_value restoreReplacementClipboard(napi_env e, napi_callback_info info) {
-  size_t count = 1;
-  napi_value args[1];
-  int64_t expected = -1;
-  napi_get_cb_info(e, info, &count, args, nullptr, nullptr);
-  if (count != 1 || napi_get_value_int64(e, args[0], &expected) != napi_ok) return number(e, -2);
-  NSPasteboard* board = NSPasteboard.generalPasteboard;
-  bool owned = board.changeCount == expected && [[board stringForType:@"org.lasso.replacement"] isEqualToString:g_replacement_clipboard_marker];
-  if (!restoreReplacementClipboardAt(expected)) return number(e, -2);
-  return number(e, owned ? board.changeCount : -1);
-}
-
-/** Snapshot every format, check selection, write and dispatch in one native call. */
-static napi_value pasteToSelection(napi_env e, napi_callback_info info) {
-  size_t count = 4;
-  napi_value args[4];
-  napi_get_cb_info(e, info, &count, args, nullptr, nullptr);
+static SelectionSource* selectionSourceArgument(napi_env e, napi_value pidValue, napi_value tokenValue) {
   int32_t pid = 0;
-  int64_t expectedCount = -1;
   char token[64] = {};
-  size_t length = 0, textLength = 0;
-  if (count != 4 || napi_get_value_int32(e, args[0], &pid) != napi_ok ||
-      napi_get_value_string_utf8(e, args[1], token, sizeof(token), &length) != napi_ok || length >= sizeof(token) - 1 ||
-      napi_get_value_string_utf8(e, args[2], nullptr, 0, &textLength) != napi_ok || !textLength || textLength > 4000000 ||
-      napi_get_value_int64(e, args[3], &expectedCount) != napi_ok) return number(e, -1);
+  size_t length = 0;
+  if (napi_get_value_int32(e, pidValue, &pid) != napi_ok ||
+      napi_get_value_string_utf8(e, tokenValue, token, sizeof(token), &length) != napi_ok || length >= sizeof(token) - 1) return nullptr;
+  auto found = std::find_if(g_selection_sources.begin(), g_selection_sources.end(), [&](const SelectionSource& item) { return item.pid == pid && item.token == token; });
+  return found == g_selection_sources.end() ? nullptr : &*found;
+}
+
+static bool sameSelectionSource(const SelectionSource& saved, const SelectionSource& current) {
+  return CFEqual(saved.window, current.window) && CFEqual(saved.element, current.element) && CFEqual(saved.text, current.text) &&
+    saved.range.location == current.range.location && saved.range.length == current.range.length &&
+    saved.documentLength >= 0 && saved.documentLength == current.documentLength &&
+    saved.before && current.before && CFEqual(saved.before, current.before) &&
+    saved.after && current.after && CFEqual(saved.after, current.after);
+}
+
+/** Read only the replacement range and at most 32 UTF-16 units on each side. */
+static const char* readSelectionReplacementStatus(SelectionSource& source) {
+  if (!source.attempted || !source.replacement || source.documentLength < 0 || !source.before || !source.after) return "unavailable";
+  const CFIndex replacementLength = CFStringGetLength(source.replacement);
+  const CFIndex expectedLength = source.documentLength - source.range.length + replacementLength;
+  const CFIndex length = selectionDocumentLength(source.element);
+  if (length < 0) return "unavailable";
+  const CFIndex beforeLength = CFStringGetLength(source.before), afterLength = CFStringGetLength(source.after);
+  CFStringRef before = selectionRangeText(source.element, CFRangeMake(source.range.location - beforeLength, beforeLength));
+  CFStringRef replacement = selectionRangeText(source.element, CFRangeMake(source.range.location, replacementLength));
+  CFStringRef after = selectionRangeText(source.element, CFRangeMake(source.range.location + replacementLength, afterLength));
+  const bool replaced = length == expectedLength && before && replacement && after &&
+    CFEqual(before, source.before) && CFEqual(replacement, source.replacement) && CFEqual(after, source.after);
+  if (before) CFRelease(before);
+  if (replacement) CFRelease(replacement);
+  if (after) CFRelease(after);
+  if (replaced) return "replaced";
+  return length == source.documentLength ? "pending" : "changed";
+}
+
+static napi_value selectionReplacementStatus(napi_env e, napi_callback_info info) {
+  size_t count = 2;
+  napi_value args[2];
+  napi_get_cb_info(e, info, &count, args, nullptr, nullptr);
+  SelectionSource* source = count == 2 ? selectionSourceArgument(e, args[0], args[1]) : nullptr;
+  return selectionStatusValue(e, source ? readSelectionReplacementStatus(*source) : "unavailable");
+}
+
+/** A single AX write to the original selected range. No keyboard or clipboard fallback. */
+static napi_value replaceSelectionText(napi_env e, napi_callback_info info) {
+  size_t count = 3, textLength = 0;
+  napi_value args[3];
+  napi_get_cb_info(e, info, &count, args, nullptr, nullptr);
+  SelectionSource* source = count == 3 ? selectionSourceArgument(e, args[0], args[1]) : nullptr;
+  if (!source) return selectionStatusValue(e, "stale");
+  if (source->attempted) return selectionStatusValue(e, "attempted");
+  if (source->documentLength < 0 || !source->before || !source->after) return selectionStatusValue(e, "unsupported");
+  Boolean writable = false;
+  if (AXUIElementIsAttributeSettable(source->element, kAXSelectedTextAttribute, &writable) != kAXErrorSuccess || !writable) return selectionStatusValue(e, "unsupported");
+  if (napi_get_value_string_utf8(e, args[2], nullptr, 0, &textLength) != napi_ok || !textLength || textLength > 4000000) return selectionStatusValue(e, "unsupported");
   std::string text(textLength + 1, '\0');
   napi_get_value_string_utf8(e, args[2], text.data(), text.size(), &textLength);
-  @autoreleasepool {
-    auto found = std::find_if(g_selection_sources.begin(), g_selection_sources.end(), [&](const SelectionSource& item) { return item.pid == pid && item.token == token; });
-    SelectionSource current;
-    if (found == g_selection_sources.end() || !readSelectionSource(pid, current)) return number(e, -1);
-    bool matches = CFEqual(found->window, current.window) && CFEqual(found->element, current.element) &&
-      CFEqual(found->text, current.text) && found->range.location == current.range.location && found->range.length == current.range.length;
-    releaseSelectionSource(current);
-    if (!matches) return number(e, -1);
-    NSPasteboard* board = NSPasteboard.generalPasteboard;
-    if (board.changeCount != expectedCount || g_replacement_clipboard_count >= 0) return number(e, -1);
-    NSMutableArray<NSPasteboardItem*>* snapshot = [NSMutableArray array];
-    for (NSPasteboardItem* item in board.pasteboardItems) {
-      NSPasteboardItem* copy = [[NSPasteboardItem alloc] init];
-      for (NSPasteboardType type in item.types) {
-        NSData* data = [item dataForType:type];
-        if (!data || ![copy setData:data forType:type]) return number(e, -1);
-      }
-      [snapshot addObject:copy];
-    }
-    if (board.changeCount != expectedCount) return number(e, -1);
-    CGEventRef down = CGEventCreateKeyboardEvent(nullptr, 9, true), up = CGEventCreateKeyboardEvent(nullptr, 9, false);
-    if (!down || !up) {
-      if (down) CFRelease(down);
-      if (up) CFRelease(up);
-      return number(e, -1);
-    }
-    g_replacement_clipboard = snapshot;
-    g_replacement_clipboard_marker = NSUUID.UUID.UUIDString;
-    NSPasteboardItem* replacement = [[NSPasteboardItem alloc] init];
-    [replacement setString:[NSString stringWithUTF8String:text.c_str()] forType:NSPasteboardTypeString];
-    [replacement setString:g_replacement_clipboard_marker forType:@"org.lasso.replacement"];
-    [board clearContents];
-    bool written = [board writeObjects:@[replacement]];
-    g_replacement_clipboard_count = board.changeCount;
-    if (written && [[board stringForType:@"org.lasso.replacement"] isEqualToString:g_replacement_clipboard_marker] &&
-        NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == pid) {
-      CGEventSetFlags(down, kCGEventFlagMaskCommand);
-      CGEventSetFlags(up, kCGEventFlagMaskCommand);
-      CGEventPostToPid(pid, down);
-      CGEventPostToPid(pid, up);
-    } else {
-      restoreReplacementClipboardAt(g_replacement_clipboard_count);
-      written = false;
-    }
-    CFRelease(down);
-    CFRelease(up);
-    return number(e, written ? g_replacement_clipboard_count : -1);
-  }
+  CFStringRef replacement = CFStringCreateWithBytes(kCFAllocatorDefault, (const UInt8*)text.data(), textLength, kCFStringEncodingUTF8, false);
+  if (!replacement) return selectionStatusValue(e, "unsupported");
+  SelectionSource current;
+  const bool read = readSelectionSource(source->pid, current);
+  const bool matches = read && sameSelectionSource(*source, current);
+  if (read) releaseSelectionSource(current);
+  if (!matches) { CFRelease(replacement); return selectionStatusValue(e, "stale"); }
+  source->replacement = replacement;
+  source->attempted = true;
+  // Even an AX error may arrive after a write; never retry the write automatically.
+  AXUIElementSetAttributeValue(source->element, kAXSelectedTextAttribute, replacement);
+  return selectionStatusValue(e, readSelectionReplacementStatus(*source));
 }
 
 static napi_value pasteboardRich(napi_env e, napi_callback_info) {
@@ -2155,8 +2180,8 @@ static napi_value init(napi_env e,napi_value exports){
     {"activateProcess",nullptr,activateProcess,nullptr,nullptr,nullptr,napi_default,nullptr},
     {"pasteToProcess",nullptr,pasteToProcess,nullptr,nullptr,nullptr,napi_default,nullptr},
     {"captureSelectionSource",nullptr,captureSelectionSource,nullptr,nullptr,nullptr,napi_default,nullptr},
-    {"pasteToSelection",nullptr,pasteToSelection,nullptr,nullptr,nullptr,napi_default,nullptr},
-    {"restoreReplacementClipboard",nullptr,restoreReplacementClipboard,nullptr,nullptr,nullptr,napi_default,nullptr},
+    {"replaceSelectionText",nullptr,replaceSelectionText,nullptr,nullptr,nullptr,napi_default,nullptr},
+    {"selectionReplacementStatus",nullptr,selectionReplacementStatus,nullptr,nullptr,nullptr,napi_default,nullptr},
     {"copySelectionToProcess",nullptr,copySelectionToProcess,nullptr,nullptr,nullptr,napi_default,nullptr},
     {"startCopyWatch",nullptr,startCopyWatch,nullptr,nullptr,nullptr,napi_default,nullptr},
     {"stopCopyWatch",nullptr,stopCopyWatch,nullptr,nullptr,nullptr,napi_default,nullptr},

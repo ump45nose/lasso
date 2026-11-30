@@ -560,7 +560,7 @@ export class TranslatorPanel {
     const hasSelectionText = typeof text === 'string' && text.trim().length > 0;
     this.sourceSelection = sourceSelection ?? (sourcePid && hasSelectionText ? captureSelectionSource(sourcePid, text!, this.ax) : undefined);
     this.state.fromSelection = hasSelectionText;
-    this.state.canReplace = hasSelectionText && Boolean(this.sourceSelection && this.ax.pasteToSelection);
+    this.state.canReplace = hasSelectionText && Boolean(this.sourceSelection && this.ax.replaceSelectionText);
     this.state.open = true;
     this.refreshConnection();
     const cursor = screen.getCursorScreenPoint(), area = screen.getDisplayNearestPoint(cursor).workArea;
@@ -698,7 +698,7 @@ export class TranslatorPanel {
         this.replacing = true;
         await this.deps.replaceSelection(this.sourceSelection, text);
         this.close();
-        const message = '已向原选区发送粘贴，请在原应用确认';
+        const message = '已核实原选区替换完成';
         this.deps.notice?.(message);
         return { error: null, message };
       } else if (action === 'pin') {

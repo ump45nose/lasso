@@ -15,9 +15,8 @@ export interface NativeAx {
   activateProcess(pid: number): boolean;
   pasteToProcess(pid: number): boolean;
   captureSelectionSource(pid: number): { token: string; text: string } | null;
-  pasteToSelection(pid: number, token: string, text: string, expectedClipboardCount: number): number;
-  /** Restored changeCount, -1 for a newer external copy, or -2 on failure. */
-  restoreReplacementClipboard(changeCount: number): number;
+  replaceSelectionText(pid: number, token: string, text: string): 'replaced' | 'pending' | 'changed' | 'unavailable' | 'unsupported' | 'stale' | 'attempted';
+  selectionReplacementStatus(pid: number, token: string): 'replaced' | 'pending' | 'changed' | 'unavailable';
   copySelectionToProcess(pid: number, forceKey?: boolean): boolean;
   startCopyWatch(cb: (event: { doubleCopy: boolean; timestamp: number }) => void): void;
   stopCopyWatch(): void;

@@ -251,7 +251,7 @@ export class ActionBar {
         if (!this.selection || typeof text !== 'string' || !text.trim()) throw Error('没有可回贴的原选区或结果');
         await this.fast.replaceSelection(this.selection, text);
         this.hide(true);
-        this.fast.toast('已向原选区发送粘贴，请在原应用确认', '↵');
+        this.fast.toast('已核实原选区替换完成', '↵');
       } catch (error) {
         this.fast.toast(error instanceof Error ? error.message : String(error));
       }
