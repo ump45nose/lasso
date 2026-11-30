@@ -28,7 +28,14 @@ export interface EditorCheckpoint {
   ocrMode: OCRMode;
   enhance: boolean;
 }
-export interface CaptureFrame { outputSize?: {width:number;height:number}; id: string; revision: number; crop: CaptureRect; png?: Uint8Array; pixels?: Uint8Array; annotations?: AnnotationSnapshot }
+/** The edit contains exactly the unmodified pixels of the initially selected rectangle. */
+export function isInitialRegion(snapshot: AnnotationSnapshot | undefined, initial: CaptureRect | undefined): boolean {
+  if (!initial || !snapshot || snapshot.objects.length || snapshot.privacy.length || snapshot.cropPolygons?.length) return false;
+  const {crop, effects} = snapshot;
+  return crop.x === initial.x && crop.y === initial.y && crop.width === initial.width && crop.height === initial.height &&
+    (!effects || (!effects.turns && !effects.flipX && !effects.flipY && !effects.grayscale && effects.brightness === 100));
+}
+export interface CaptureFrame { useInitialRegion?: true; outputSize?: {width:number;height:number}; id: string; revision: number; crop: CaptureRect; png?: Uint8Array; pixels?: Uint8Array; annotations?: AnnotationSnapshot }
 export type OCRMode = 'text' | 'code';
 export interface OCRRequest extends CaptureFrame { mode: OCRMode; enhance: boolean; force?: boolean }
 export type ExportAction = 'copy' | 'save' | 'quick-save' | 'copy-file' | 'copy-path' | 'image' | 'pin';

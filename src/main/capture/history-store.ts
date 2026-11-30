@@ -63,7 +63,7 @@ export class CaptureHistoryStore {
     if (next.length !== this.entries.length || next.some((item, index) => item !== this.entries[index])) await this.commit(next);
   }
   prune(): Promise<void> { return this.enqueue(() => this.pruneNow()); }
-  async add(document: PinnedDocument | Promise<PinnedDocument>, meta: HistoryMeta = {}, encodedResult?: Buffer): Promise<string> {
+  async add(document: PinnedDocument | Promise<PinnedDocument>, meta: HistoryMeta = {}, encodedResult?: Buffer | Promise<Buffer>): Promise<string> {
     if (this.closing) return '';
     const policy = this.policy(); validateCaptureHistoryPolicy(policy);
     if (!policy.enabled) return Promise.resolve('');
@@ -76,8 +76,9 @@ export class CaptureHistoryStore {
       if (!validId(id) || value.source.isEmpty() || value.image.isEmpty()) throw Error('截图历史图片或标识无效');
       const annotations = validateAnnotations(value.annotations, value.source, value.annotations.crop);
       const { width, height } = value.image.getSize(), ratio = Math.min(1, 240 / width, 160 / height);
-      const sourcePng = await encodeHistoryPng(value.source);
-      const resultPng = encodedResult ?? (value.source === value.image ? sourcePng : await encodeHistoryPng(value.image));
+      const supplied = await encodedResult;
+      const sourcePng = value.source === value.image && supplied ? supplied : await encodeHistoryPng(value.source);
+      const resultPng = supplied ?? (value.source === value.image ? sourcePng : await encodeHistoryPng(value.image));
       const files = { 'source.png': sourcePng, 'result.png': resultPng, 'annotations.json': Buffer.from(JSON.stringify(annotations) + '\n'), 'thumbnail.png': value.image.resize({ width: Math.max(1, Math.round(width * ratio)), height: Math.max(1, Math.round(height * ratio)) }).toPNG() };
       const previous = this.entries.find(item => item.id === id);
       const item: Entry = { id, storage, createdAt: previous?.createdAt ?? createdAt, width, height, byteSize: Object.values(files).reduce((sum, data) => sum + data.length, 0), captureKind: meta.captureKind ?? 'rect', ocrSnippet: (meta.ocrSnippet ?? '').slice(0, 2000), hasAnnotations: annotations.objects.length > 0 || annotations.privacy.length > 0, pixelScale: value.pixelScale };

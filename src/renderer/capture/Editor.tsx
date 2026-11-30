@@ -61,7 +61,7 @@ import {
   type ScreenshotOutputFormat
 } from '../../shared/screenshot-settings';
 import { defaultEditorShortcuts, type EditorShortcutMap } from '../../shared/shortcuts';
-import { pixelRect } from '../../shared/capture';
+import { isInitialRegion, pixelRect } from '../../shared/capture';
 import { dropdown, Segmented, spring } from '../motion';
 import { Switch } from '../Switch';
 import { Badge } from '../targets';
@@ -589,7 +589,7 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
     remember(tool, next);
   };
 
-  async function frame(includeAnnotations = false, encoded = false): Promise<CaptureFrame> {
+  async function frame(includeAnnotations = false, encoded = false, allowInitialRegion = false): Promise<CaptureFrame> {
     const editor = engine.current;
     if (!editor) throw Error('截图尚未加载');
     if (editor.isEditingText) {
@@ -597,6 +597,10 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
     }
     if (mutating.current) throw Error('请先完成当前编辑。');
     const current = version.current;
+    const annotations = includeAnnotations ? editor.snapshot(Boolean(region)) : undefined;
+    if (allowInitialRegion && editor.canSuspend && editor.canvas.getObjects().length === 0 && isInitialRegion(annotations, region?.initialCrop)) {
+      return { id: state.editId, revision: current, crop: { ...editor.crop }, annotations, useInitialRegion: true };
+    }
     const image = encoded ? { png: await editor.pixels() } : { pixels: editor.bitmap() };
     if (current !== version.current) throw Error('图片已变化，请重试。');
     return {
@@ -605,7 +609,7 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
       crop: { ...editor.crop },
       outputSize: editor.outputSize,
       ...image,
-      ...(includeAnnotations ? { annotations: editor.snapshot(Boolean(region)) } : {})
+      ...(annotations ? { annotations } : {})
     };
   }
 
@@ -616,7 +620,8 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
     setError('');
     closeMenus();
     try {
-      const result = await window.screenshot.export(await frame(true, action === 'copy'), action, format, contentMode, presetId);
+      const plainCopy = action === 'copy' && (contentMode ?? settings.exportContentMode) === 'result' && settings.copyMode === 'image' && !settings.cornerRadius && !settings.borderWidth;
+      const result = await window.screenshot.export(await frame(true, action === 'copy', plainCopy), action, format, contentMode, presetId);
       if (result.error) setError(result.error);
     } catch (e) {
       setError((e as Error).message);

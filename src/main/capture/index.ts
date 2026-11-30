@@ -11,8 +11,8 @@ import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { rmSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import type { CaptureFrame, CaptureMode, CaptureRect, EditorCheckpoint, ExportAction, ScreenshotState, ScrollCaptureAction } from '../../shared/capture';
-import { pixelRect } from '../../shared/capture';
-import { updateNativeAppearance, loadNativeCapture, excludedCaptureWindows, type NativeCapture, type NativeFrame, type NativeCaptureEvent } from './native';
+import { isInitialRegion, pixelRect } from '../../shared/capture';
+import { encodeHistoryPng, updateNativeAppearance, loadNativeCapture, excludedCaptureWindows, type NativeCapture, type NativeFrame, type NativeCaptureEvent } from './native';
 import { clip } from './candidates';
 import { CandidateDetection } from './candidate-detection';
 import { RecordingCapture } from './recording-capture';
@@ -54,6 +54,7 @@ export class CaptureManager {
   private sleepDirectory=join(app.getPath('userData'),'capture-sleep');
   private state: ScreenshotState | null=null;
   private image: NativeImage | null=null;
+  private initialRegionPng:Promise<Buffer>|null=null;
   private imageTask: Promise<NativeImage>|null=null;
   private imageLoader: (()=>Promise<NativeImage>)|null=null;
   private native: NativeCapture;
@@ -249,7 +250,7 @@ export class CaptureManager {
       this.suspended={directory,bounds:win!.getBounds(),sources};
       this.win=null;this.cachedWindow=null;this.windowReady=null;this.presented=false;
       win!.destroy();this.native.hide();for(const id of this.ownedFrames)this.native.release(id);
-      this.ownedFrames.clear();this.displayFrames.clear();this.pendingDisplayCaptures.clear();this.targetSwitchDisplayId=null;this.pixelSources.clear();this.screenFrame=null;this.image=null;this.imageTask=null;this.imageLoader=null;this.ocr.reset();
+      this.ownedFrames.clear();this.displayFrames.clear();this.pendingDisplayCaptures.clear();this.targetSwitchDisplayId=null;this.pixelSources.clear();this.screenFrame=null;this.image=null;this.imageTask=null;this.imageLoader=null;this.initialRegionPng=null;this.ocr.reset();
       delete s.checkpoint;this.idle.active(true);
       console.info('[memory] editor sleeping',s.id);
       this.changed();
@@ -406,7 +407,7 @@ export class CaptureManager {
   deleteRegionPreset(id:string){this.savePreferences({...this.settings(),regionPresets:this.settings().regionPresets.filter(p=>p.id!==id)});delete this.regionsStore.placements[id];this.regionsStore.save();}
   private clearRegion(){
     const s=this.state,frame=this.screenFrame;if(!s?.editableRegion||!frame)throw Error('当前图片不能重新选区');this.assertCaptureDisplay();
-    this.win?.hide();this.presented=false;this.ocr.reset();this.image=null;this.imageTask=null;this.imageLoader=null;this.automaticReady=null;this.handoff=null;
+    this.win?.hide();this.presented=false;this.ocr.reset();this.image=null;this.imageTask=null;this.imageLoader=null;this.initialRegionPng=null;this.automaticReady=null;this.handoff=null;
     for(const id of new Set([s.imageFrame,s.backdropFrame]))if(id)this.dropSource(id);
     this.pendingCopy=false;
     Object.assign(s,{phase:'selecting',backdropFrame:undefined,checkpoint:undefined,copyIntent:undefined,outputError:undefined,outputStatus:undefined,editableRegion:undefined,annotations:undefined,width:this.bounds.width,height:this.bounds.height,pixelWidth:frame.width,pixelHeight:frame.height,selection:null,imageFrame:undefined,placement:undefined,mode:s.captureKind==='rect'?'rect':'area'});
@@ -561,7 +562,7 @@ export class CaptureManager {
       if(epoch!==this.epoch||this.state!==s||!unchanged())throw Error('截图会话或显示器已变化');
       await session.pause();
       if(epoch!==this.epoch||this.state!==s||!unchanged())throw Error('截图会话或显示器已变化');
-      this.native.hide();win.hide();this.detection.stop();this.ocr.reset();this.image=null;this.imageTask=null;this.imageLoader=null;
+      this.native.hide();win.hide();this.detection.stop();this.ocr.reset();this.image=null;this.imageTask=null;this.imageLoader=null;this.initialRegionPng=null;
       this.scroll=session;committed=true;this.scrollRequested=false;
       const m=session.metadata;
       Object.assign(s,{captureKind:'scroll',editableRegion:undefined,annotations:undefined,pixelScale:{x:frame.width/this.bounds.width,y:frame.height/this.bounds.height},phase:'scrolling',placement:undefined,candidates:[],windows:[],selection:null,scroll:{status:'paused',width:m.width,height:m.height,segments:m.segments,seams:m.seams,direction:m.direction,segmentSizes:m.segmentSizes,reversedTrimmed:m.reversedTrimmed,message:session.message}});
@@ -679,10 +680,13 @@ export class CaptureManager {
     // Start reading the bound source now; later selection/scroll transitions may replace the loader.
     const original=shouldOutput||preferences.history.enabled?this.originalImage():null;
     original?.catch(()=>{});
+    const regionPng=s.editableRegion&&original&&preferences.history.enabled ? original.then(encodeHistoryPng) : null;
+    this.initialRegionPng=regionPng;
+    regionPng?.catch(()=>{if(this.initialRegionPng===regionPng)this.initialRegionPng=null;});
     const recordHistory=()=>{
       if(!original||!preferences.history.enabled)return;
       const meta={id:s.id,captureKind:s.captureKind};
-      void this.history.add(original.then(image=>({...imageDocument(image),pixelScale})),meta).catch(error=>this.notice('截图历史保存失败：'+(error as Error).message));
+      void this.history.add(original.then(image=>({...imageDocument(image),pixelScale})),meta,regionPng??undefined).catch(error=>this.notice('截图历史保存失败：'+(error as Error).message));
     };
     const execute=()=>{
       recordHistory();
@@ -761,22 +765,38 @@ export class CaptureManager {
     const crop=this.assertCrop(frame),id=frame.id;this.acceptVersion(id,frame.revision);this.exporting=true;
     let pinnedId:string|undefined;
     try{
-      const flattened=decodeFrameImage(frame);
       const directCopy=action==='copy'&&preferences.copyMode==='image'&&mode==='result'&&!preferences.cornerRadius&&!preferences.borderWidth;
-      if(directCopy&&frame.png&&!frame.pixels){
-        const png=Buffer.from(frame.png.buffer,frame.png.byteOffset,frame.png.byteLength);
+      if(directCopy&&(frame.useInitialRegion||frame.png&&!frame.pixels)){
+        const s=this.state!,ocr=this.historyOCR,saveHistory=this.settings().history.enabled&&frame.annotations;
+        let png:Buffer,document:Promise<PinnedDocument>|undefined;
+        if(frame.useInitialRegion){
+          const region=s.editableRegion;
+          if(!region)throw Error('截图原始选区已失效');
+          const snapshot=validateAnnotations(frame.annotations,{getSize:()=>region.sourceSize},crop);
+          if(!isInitialRegion(snapshot,region.initialCrop))throw Error('选区或标注已变化，请重新复制');
+          const image=await this.originalImage();
+          png=await (this.initialRegionPng??encodeHistoryPng(image));
+          if(saveHistory)document=Promise.resolve({source:image,image,pixelScale:s.pixelScale,annotations:normalizeRegionAnnotations(snapshot,crop)});
+        }else{
+          const flattened=decodeFrameImage(frame);
+          const bytes=frame.png!;
+          png=Buffer.from(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+          if(saveHistory){
+            document=this.frameDocument(frame,flattened);
+            void document.catch(()=>{}); // The write below may fail before history takes ownership.
+          }
+        }
+        this.acceptVersion(id,frame.revision);
         await copyPng(png);
         if(this.state?.editId!==id)return;
-        const s=this.state,ocr=this.historyOCR;
-        if(this.settings().history.enabled&&frame.annotations){
-          // Bind the source while this session still owns it. The native pixel job retains its frame.
-          const document=this.frameDocument(frame,flattened);
+        if(document){
           void this.history.add(document,{id:this.historyId??s.id,captureKind:s.captureKind??'image',ocrSnippet:ocr?.id===id&&ocr.revision===frame.revision?ocr.text:''},png)
             .catch(error=>this.notice('截图历史保存失败：'+(error as Error).message));
         }
         this.cancel();
         return;
       }
+      const flattened=decodeFrameImage(frame);
       const result=action==='pin'||frame.annotations?await this.frameDocument(frame,flattened):undefined;
       this.acceptVersion(id,frame.revision);
       let image:NativeImage;
@@ -813,7 +833,7 @@ export class CaptureManager {
     throw Error('不支持的截图操作');
   }
   private dropSource(id:string){const source=this.pixelSources.get(id);this.pixelSources.delete(id);if(source&&!Array.from(this.pixelSources.values()).some(value=>value.frame.id===source.frame.id)&&this.screenFrame?.id!==source.frame.id&&!Array.from(this.displayFrames.values()).some(entry=>entry.frame.id===source.frame.id)){this.native.release(source.frame.id);this.ownedFrames.delete(source.frame.id);}}
-  private release(restore=false){this.historyId=undefined;this.historyOCR=undefined;this.scrollRequested=false;this.sourceApp='';this.pendingCopy=false;this.customRequest=undefined;const restoreWindow=restore&&this.restoreWindow;this.restoreWindow=false;this.checkpointReply?.(null);this.checkpointReply=null;if(this.suspended){void rm(this.suspended.directory,{recursive:true,force:true});this.suspended=null;}this.native.hide();this.handoff=null;this.grabbing=false;this.imageTask=null;this.imageLoader=null;for(const id of this.ownedFrames)this.native.release(id);this.ownedFrames.clear();this.displayFrames.clear();this.pendingDisplayCaptures.clear();this.targetSwitchDisplayId=null;this.pixelSources.clear();this.screenFrame=null;this.automaticReady=null;this.completedEdit=null;this.scroll?.dispose();this.scroll=null;this.scrollFinishing=false;this.scrollEditing=false;this.epoch++;this.detection.release();this.ocr.reset();this.state=null;this.image=null;this.editorKey=null;this.localSource=null;this.captureDisplay=null;this.displayId=null;this.win=null;this.presented=false;if(this.cachedWindow&&!this.cachedWindow.isDestroyed()){setWindowPresence(this.cachedWindow,false);this.cachedWindow.hide();this.cachedWindow.webContents.send('screenshot:changed',null);}this.updateIdle();this.after(restoreWindow);}
+  private release(restore=false){this.historyId=undefined;this.historyOCR=undefined;this.scrollRequested=false;this.sourceApp='';this.pendingCopy=false;this.customRequest=undefined;const restoreWindow=restore&&this.restoreWindow;this.restoreWindow=false;this.checkpointReply?.(null);this.checkpointReply=null;if(this.suspended){void rm(this.suspended.directory,{recursive:true,force:true});this.suspended=null;}this.native.hide();this.handoff=null;this.grabbing=false;this.imageTask=null;this.imageLoader=null;this.initialRegionPng=null;for(const id of this.ownedFrames)this.native.release(id);this.ownedFrames.clear();this.displayFrames.clear();this.pendingDisplayCaptures.clear();this.targetSwitchDisplayId=null;this.pixelSources.clear();this.screenFrame=null;this.automaticReady=null;this.completedEdit=null;this.scroll?.dispose();this.scroll=null;this.scrollFinishing=false;this.scrollEditing=false;this.epoch++;this.detection.release();this.ocr.reset();this.state=null;this.image=null;this.editorKey=null;this.localSource=null;this.captureDisplay=null;this.displayId=null;this.win=null;this.presented=false;if(this.cachedWindow&&!this.cachedWindow.isDestroyed()){setWindowPresence(this.cachedWindow,false);this.cachedWindow.hide();this.cachedWindow.webContents.send('screenshot:changed',null);}this.updateIdle();this.after(restoreWindow);}
   cancel(restore=false){this.release(restore);}
   dispose(){this.recording.dispose();this.disposed=true;this.idle.dispose();app.off('did-resign-active',this.appVisibility);app.off('did-become-active',this.appVisibility);powerMonitor.removeListener('resume',this.systemResume);powerMonitor.removeListener('unlock-screen',this.systemResume);this.efficiency.dispose();this.cancel();this.cachedWindow?.destroy();this.pins.dispose();screen.removeListener('display-added',this.displayAdded);screen.removeListener('display-removed',this.displayRemoved);screen.removeListener('display-metrics-changed',this.displayMetrics);for(const name of ['screenshot:region','screenshot:last-region','screenshot:clear-region','screenshot:start-scroll','screenshot:save-region-preset','screenshot:checkpoint','screenshot:save-annotation-memory','screenshot:pixels','screenshot:state','screenshot:action','screenshot:export','screenshot:scroll-action'])ipcMain.removeHandler(name);for(const name of ['screenshot:load-error','screenshot:ready'])ipcMain.removeAllListeners(name);this.stopEditorServices();}
 }
