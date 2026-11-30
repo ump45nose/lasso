@@ -425,23 +425,55 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
 
       const barState = await page(w, 'window.actionBar.getState()');
       w.setBounds({ x: 160, y: 160, width: 492, height: 340 });
-      w.webContents.send('bar:changed', {
-        ...barState,
-        fastCard: {
-          presetId: 'ask-fast',
-          presetName: '问 AI',
-          connectionId: 'ds',
-          model: 'deepseek-chat',
-          status: 'done',
-          text: '这段命令读取 `~/.config/lasso/settings.json` 中的快捷键与翻译配置，并将合并后的 JSON 复制到剪贴板。',
-          error: null,
-          firstTokenMs: 138
-        }
-      });
+      const fastBase = {
+        presetId: 'ask-fast',
+        presetName: '问 AI',
+        connectionId: 'ds',
+        model: 'deepseek-chat',
+        status: 'done',
+        text: '这段命令读取 `~/.config/lasso/settings.json` 中的快捷键与翻译配置，并将合并后的 JSON 复制到剪贴板。',
+        error: null,
+        firstTokenMs: 138
+      };
+      w.webContents.send('bar:changed', { ...barState, fastCard: fastBase });
       await wait(350);
       const hasContinue = await page(w, `[...document.querySelectorAll('.ab-fast-card button')].some(b => b.textContent.includes('继续追问'))`);
       if (!hasContinue) throw Error('B1 FastApiCard missing 继续追问 button');
       names.push(await save(w, 'v4-b1-fast-card'));
+
+      // Write-back outcomes stay in the card: only an untried, still-checkable write may retry; the draft stays editable.
+      w.setBounds({ x: 160, y: 160, width: 492, height: 460 });
+      for (const [status, message, button, retryEnabled] of [
+        ['retry', '未能返回原应用，这次没有写入；回答已保留', '重试写回', true],
+        ['stale', '原窗口或选区已变化，未执行回贴；结果已保留，请重新划词', '需重新划词', false],
+        ['unconfirmed', '已尝试写入，但未能确认原选区已替换；结果已保留，请到原应用检查，勿重复回贴', '已阻止重复写回', false],
+        ['verified', '已写回原选区，读回核对一致', '已写回并核实', false]
+      ]) {
+        w.webContents.send('bar:changed', { ...barState, fastCard: { ...fastBase, writeback: { status, message } } });
+        await wait(350);
+        const check = await page(w, `(() => {
+          const btn = [...document.querySelectorAll('.ab-fast-foot button')].find(b => b.textContent.includes(${JSON.stringify(button)}));
+          return { btn: !!btn, enabled: btn ? !btn.disabled : null, status: document.querySelector('.ab-wb')?.textContent || '', draft: !!document.querySelector('.ab-fast-draft') };
+        })()`);
+        if (!check.btn || check.enabled !== retryEnabled || !check.status.includes(message)) throw Error('B1 FastApiCard write-back ' + status + ' state wrong: ' + JSON.stringify(check));
+        if (check.draft !== (status !== 'verified')) throw Error('B1 FastApiCard write-back ' + status + ' draft editability wrong');
+        if (status !== 'retry') {
+          await page(w, `document.querySelector('.ab-fast-draft') && document.querySelector('.ab-fast-draft').focus()`);
+          await page(w, `window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))`);
+          await wait(120);
+          if (!(await page(w, `[...document.querySelectorAll('.ab-fast-foot button')].find(b => b.textContent.includes(${JSON.stringify(button)}))?.disabled`))) {
+            throw Error('B1 FastApiCard ' + status + ' must keep write-back disabled after Enter');
+          }
+        }
+        if (status === 'unconfirmed') {
+          await page(w, `document.querySelector('[aria-label="关闭快答卡"]').click()`);
+          await wait(250);
+          if (!(await page(w, `document.querySelector('[aria-label="确认关闭快答卡"]')?.textContent.includes('写回未确认')`))) {
+            throw Error('B1 FastApiCard closing an unconfirmed write-back must ask once');
+          }
+        }
+        names.push(await save(w, 'v4-b1-fast-card-writeback-' + status));
+      }
 
       w.webContents.send('bar:changed', { ...barState, fastCard: null });
       w.hide();
@@ -472,7 +504,26 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
       await ready(m, `Boolean(document.querySelector('.l-launch'))`);
       const hasRetiredCli = await page(m, `document.body.textContent.includes('Codex') || document.body.textContent.includes('本地 CLI')`);
       if (hasRetiredCli) throw Error('B2 Launcher still mentions retired Codex / 本地 CLI');
+      if (!(await page(m, `Boolean(document.querySelector('.l-try-sample')) && [...document.querySelectorAll('.l-key-rec')].some(b => b.textContent.includes('未绑定') || b.textContent.trim())`))) {
+        throw Error('B2 Launcher missing in-place selection demo or shortcut recorder');
+      }
       names.push(await save(m, 'v4-b2-launcher'));
+      // Skipping a permission is reversible and keeps the demo usable.
+      await page(m, `[...document.querySelectorAll('.l-perm button')].find(b => b.textContent.trim() === '跳过')?.click()`);
+      await wait(200);
+      const skippedRow = await page(m, `document.querySelector('.l-perm')?.textContent || ''`);
+      if (skippedRow && !skippedRow.includes('授权')) throw Error('B2 Launcher skipped permission row lost its grant action: ' + skippedRow);
+      await page(m, `[...document.querySelectorAll('.l-try-head')].find(b => b.textContent.includes('截一张图'))?.click()`);
+      await wait(400);
+      if (!(await page(m, `[...document.querySelectorAll('.l-try-body button')].some(b => b.textContent.includes('用本窗口试编辑器'))`))) {
+        throw Error('B2 Launcher capture entry missing window-only editor trial');
+      }
+      names.push(await save(m, 'v4-b2-launcher-capture'));
+      if (!(await page(m, `['粘贴图片','框选截图','打开图片'].every(t=>document.body.textContent.includes(t))`))) throw Error('截图入口缺少图片操作');
+      await page(m, `[...document.querySelectorAll('.l-try-head')].find(b=>b.textContent.includes('开始对话')).click()`);
+      await ready(m, `['ChatGPT','Gemini','API'].every(t=>document.querySelector('.l-try-head[aria-expanded="true"]')?.parentElement?.textContent.includes(t))`);
+      names.push(await save(m,'v4-b2-launcher-chat'));
+      await page(m, `localStorage.removeItem('lasso.launcher.skip.accessibility'); localStorage.removeItem('lasso.launcher.skip.screen')`);
 
       // Command Palette with selection chip
       const baseShell = await page(m, 'window.desktop.getState()');
@@ -573,6 +624,41 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
       await page(transWin, `document.querySelector('.sw-engine-btn')?.click()`);
       await wait(120);
 
+      // New input waits for an explicit send that names the char count and recipient; nothing is sent while typing.
+      const sentCalls = [];
+      const { ipcMain: trIpc } = global.uiShots;
+      const translateHandler = trIpc._invokeHandlers.get('translator:translate');
+      trIpc.removeHandler('translator:translate');
+      trIpc.handle('translator:translate', (_event, req) => {
+        sentCalls.push(req);
+        return { error: null };
+      });
+      const pendingTrans = { ...expandedTrans, sourceText: 'Ship the smallest change that fully solves the problem.', translatedText: '', status: 'idle', firstTokenMs: null, inputOrigin: 'ocr' };
+      transWin.webContents.send('translator:changed', pendingTrans);
+      await wait(350);
+      const sendLabel = await page(transWin, `[...document.querySelectorAll('.sw-engine .sw-btn.pri')].map(b => b.textContent).join('')`);
+      if (!/发送 \d+ 字到 /.test(sendLabel)) throw Error('B3 Translator pending input must show an explicit send button: ' + sendLabel);
+      if (!(await page(transWin, `document.body.textContent.includes('识字已在本机完成')`))) throw Error('B3 Translator OCR input must say recognition stayed on this Mac');
+      if (sentCalls.length) throw Error('B3 Translator sent before the user confirmed');
+      names.push(await save(transWin, 'v4-b3-translator-pending'));
+      await page(transWin, `document.querySelector('.sw-engine .sw-btn.pri').click()`);
+      await wait(200);
+      const defaultId = pendingTrans.defaultEngineId;
+      if (sentCalls.length !== 1 || sentCalls[0].expectedEngineId !== (pendingTrans.provider === 'llm' ? 'llm:' + pendingTrans.connectionId : pendingTrans.provider)) {
+        throw Error('B3 Translator send must pass the shown recipient: ' + JSON.stringify(sentCalls));
+      }
+      const tempEngine = (pendingTrans.engines || []).find(option => option.id !== defaultId && !option.needsKey && option.provider !== 'llm');
+      if (tempEngine) {
+        transWin.webContents.send('translator:changed', { ...pendingTrans, inputOrigin: undefined, provider: tempEngine.provider, connectionName: tempEngine.label, model: '' });
+        await wait(350);
+        if (!(await page(transWin, `document.body.textContent.includes('只这一次 · 不改设置') && [...document.querySelectorAll('.sw-engine button')].some(b => b.textContent.startsWith('改回'))`))) {
+          throw Error('B3 Translator temporary channel must be labelled and revertible');
+        }
+        names.push(await save(transWin, 'v4-b3-translator-temporary'));
+      }
+      trIpc.removeHandler('translator:translate');
+      trIpc.handle('translator:translate', translateHandler);
+
       transWin.setSize(488, 600);
       const markdownTrans = await page(transWin, `window.island.getTranslatorState().then(b => window.__uiShotsFixtures.translatorState(b, 'markdown'))`);
       transWin.webContents.send('translator:changed', markdownTrans);
@@ -664,6 +750,16 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
       await wait(300);
       names.push(await save(isl, 'v4-b4-island-alert'));
 
+      // A failure toast uses the clay dot and leads to the place that can fix it.
+      isl.webContents.send('island:changed', { ...islFixtures.brandCapsule, mode: 'toast', toast: { id: 'toast-note-fail', text: 'Scratchpad.md 保存失败，草稿已保留', badge: '便签', severity: 'error', action: 'note' } });
+      await wait(350);
+      if (!(await page(isl, `Boolean(document.querySelector('.isl-wing-act .isl-dot-clay')) && document.querySelector('.isl-wing-act')?.getAttribute('aria-label')?.includes('点击处理')`))) {
+        throw Error('B4 Island failure toast must be clickable with a clay dot');
+      }
+      names.push(await save(isl, 'v4-b4-island-toast-error'));
+      isl.webContents.send('island:changed', islFixtures.alertCapsule);
+      await wait(300);
+
       // Verify right-click read on collapsed alert capsule (single vs all) via real IPC
       const { ipcMain } = global.uiShots;
       const origDismissHandler = ipcMain._invokeHandlers.get('island:dismiss-alert');
@@ -727,6 +823,15 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
         throw Error('B4 Island board quick tools (剪贴板等) clipped below visible card bounds');
       }
       names.push(await save(isl, 'v4-b4-island-board'));
+
+      isl.webContents.send('island:changed', { ...islFixtures.board, noteFailure: { file: 'Scratchpad.md', message: '磁盘空间不足' } });
+      await wait(400);
+      if (!(await page(isl, `[...document.querySelectorAll('.isl-alert-card')].some(c => c.textContent.includes('便签没保存上') && c.textContent.includes('磁盘空间不足') && c.textContent.includes('去处理'))`))) {
+        throw Error('B4 Island board must keep the note failure with a 去处理 action');
+      }
+      names.push(await save(isl, 'v4-b4-island-board-note-failure'));
+      isl.webContents.send('island:changed', islFixtures.board);
+      await wait(300);
 
       // Verify task completion animation (clay checkbox burst + strike-through before committing completion)
       await page(isl, `document.querySelector('[aria-label="完成 替换 hermes 与整理工作流"]')?.click()`);
@@ -869,7 +974,23 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
       );
       clipWin.webContents.send('clipboard-history:changed', clipPayload);
       await wait(350);
+      if (!(await page(clipWin, `document.querySelector('.sw-clip-sum')?.textContent.includes('清理时保留')`))) throw Error('B5 Clipboard must show clearable and protected counts');
+      if (!(await page(clipWin, `(() => {
+        const stars = [...document.querySelectorAll('.sw-crow-star')];
+        const fill = el => getComputedStyle(el.querySelector('svg')).getPropertyValue('--sk-accent').trim();
+        return stars.some(b => b.classList.contains('on')) && stars.filter(b => !b.classList.contains('on')).every(b => fill(b) === 'transparent');
+      })()`))) throw Error('B5 Clipboard unfavorited stars must not carry the clay fill');
       names.push(await save(clipWin, 'v4-b5-clipboard-text'));
+
+      await page(clipWin, `document.querySelector('[aria-label="清空历史"]').click()`);
+      await wait(300);
+      if (!(await page(clipWin, `Boolean(document.querySelector('[aria-label="确认清空剪贴板历史"]')) && [...document.querySelectorAll('.sw-clip-bar button')].some(b => b.textContent.trim() === '取消')`))) {
+        throw Error('B5 Clipboard clear confirmation must offer 取消');
+      }
+      names.push(await save(clipWin, 'v4-b5-clipboard-clear-confirm'));
+      await page(clipWin, `[...document.querySelectorAll('.sw-clip-bar button')].find(b => b.textContent.trim() === '取消').click()`);
+      await wait(250);
+      if (await page(clipWin, `Boolean(document.querySelector('[aria-label="确认清空剪贴板历史"]'))`)) throw Error('B5 Clipboard 取消 did not leave the confirmation');
 
       await page(clipWin, `document.querySelectorAll('.sw-crow')[1].click()`);
       await wait(250);
@@ -918,6 +1039,10 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
         await ready(notesWin, `Boolean(document.querySelector('button[aria-label="重试保存便签"]'))`);
         await page(notesWin, `document.querySelector('button[aria-label="重试保存便签"]').click()`);
         await ready(notesWin, `document.querySelector('.en-saved')?.textContent?.includes('保存失败')`);
+        if (!(await page(notesWin, `(() => {
+          const panel = document.querySelector('.en-save-error');
+          return Boolean(panel && panel.textContent.includes('草稿还在') && [...panel.querySelectorAll('button')].some(b => b.textContent.includes('复制草稿')));
+        })()`))) throw Error('B6 Note save failure must show the reason with retry and copy draft in place');
         names.push(await save(notesWin, 'v4-b6-notes-save-error'));
         await page(notesWin, `window.island.setNotesOpen(false); window.island.setNotesOpen(true)`);
         await ready(notesWin, `document.querySelector('.cm-content')?.textContent?.includes('保存失败后仍保留的草稿')`);
@@ -1183,6 +1308,11 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
       sw.webContents.send('ui-shots:changed', { ...shotState, editId: 'v4-edit-2', editableRegion: undefined, imageFrame: 'fixture-image', backdropFrame: 'fixture-backdrop' });
       await ready(sw, `Boolean(document.querySelector('.cap-size'))`);
       await wait(350);
+      if (!(await page(sw, `(() => {
+        const out = document.querySelector('[role="toolbar"][aria-label="输出"]');
+        const first = out?.querySelector('button');
+        return Boolean(first?.textContent.includes('复制') && !document.querySelector('[role="toolbar"][aria-label="标注工具"]') && document.querySelector('[aria-label="标注工具"][aria-expanded="false"]'));
+      })()`))) throw Error('B8B Editor must lead with 复制 and keep annotation tools folded');
       names.push(await save(sw, 'v4-b8b-editor'));
 
       // Open "问 AI ▾" direct preset menu
@@ -1190,7 +1320,12 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
       await wait(300);
       names.push(await save(sw, 'v4-b8b-editor-ask-ai'));
 
-      // Open "更多特效 ▾" menu
+      // Open 标注, then "更多特效 ▾" menu
+      await page(sw, `document.querySelector('[aria-label="问 AI"]')?.click()`);
+      await page(sw, `document.querySelector('button[aria-label="标注工具"]')?.click()`);
+      await wait(300);
+      if (!(await page(sw, `Boolean(document.querySelector('[role="toolbar"][aria-label="标注工具"]'))`))) throw Error('B8B Editor 标注 did not open the annotation tools');
+      names.push(await save(sw, 'v4-b8b-editor-annotate'));
       await page(sw, `[...document.querySelectorAll('.ed-bar button')].find(b => b.textContent.includes('更多特效'))?.click()`);
       await wait(300);
       names.push(await save(sw, 'v4-b8c-editor-effects'));
@@ -1216,6 +1351,14 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
         throw Error('B8B Editor OCR selection action bar did not appear');
       }
       names.push(await save(sw, 'v4-b8b-editor-ocr-bar'));
+      await page(sw, `document.querySelector('.ed-ocr-bar .ed-menu-anchor > button').click()`);
+      await wait(150);
+      await page(sw, `document.querySelector('.ed-ocr-ai-menu [role="menuitem"]').click()`);
+      await wait(150);
+      if (!(await page(sw, `/发送 .+ 字及预设提示到 .+/.test(document.querySelector('.ed-ocr-ai-menu')?.innerText)`))) {
+        throw Error('OCR selection must show the recipient before sending');
+      }
+      names.push(await save(sw, 'v4-b8b-editor-ocr-confirm'));
       sw.destroy();
 
       // B8D: Recording Panel (live bar + review)

@@ -211,6 +211,8 @@ export interface EdgeNotesDeps {
   check: (event: IpcMainEvent | IpcMainInvokeEvent) => void;
   toast: (text: string, badge?: string) => void;
   onPinImage: (image: NativeImage) => Promise<void>;
+  writeDraftClipboard: (text: string) => Promise<void>;
+  onDraftStatus: (failure?: string) => void;
   writeClipboardImage?: (image: NativeImage) => Promise<void>;
   settings: () => Settings;
 }
@@ -222,6 +224,7 @@ export class EdgeNotes {
   private lastSize = { width: NOTES_W, height: NOTES_H };
   private resizeDrag: { edge: NotesResizeEdge; cursor: Point; bounds: Rectangle; workArea: Rectangle } | null = null;
   private quitting = false;
+  private saveErrors = new Map<string, string>();
   private drafts = new Map<string, string>();
 
   constructor(fonts: IslandState['fonts'], private deps: EdgeNotesDeps) {
@@ -301,6 +304,11 @@ export class EdgeNotes {
       this.publish();
       return this.snapshot();
     });
+    ipcMain.handle('notes:copy-draft', async (event, text: string) => {
+      check(event);
+      if (typeof text !== 'string') throw Error('便签内容无效');
+      await deps.writeDraftClipboard(text);
+    });
     ipcMain.handle('notes:save', (event, name: string, content: string) => {
       check(event);
       if (typeof content !== 'string') throw new Error('便签内容无效');
@@ -349,7 +357,14 @@ export class EdgeNotes {
         return { error: error instanceof Error ? error.message : '重命名失败' };
       }
       const draft = this.drafts.get(file);
-      if (draft !== undefined) { this.drafts.delete(file); this.drafts.set(nextFile, draft); }
+      if (draft !== undefined) {
+        this.drafts.delete(file);
+        this.drafts.set(nextFile, draft);
+        const reason = this.saveErrors.get(file);
+        this.saveErrors.delete(file);
+        if (reason) this.saveErrors.set(nextFile, reason);
+        this.deps.onDraftStatus();
+      }
       if (this.state.activeFile === file) this.state.activeFile = nextFile;
       this.reload();
       this.publish();
@@ -361,6 +376,7 @@ export class EdgeNotes {
       if (!file) throw new Error('便签不存在');
       if (file === SCRATCHPAD) throw new Error('不能删除 Scratchpad.md');
       unlinkSync(join(this.state.notesDir, file));
+      if (this.saveErrors.delete(file)) this.deps.onDraftStatus();
       this.drafts.delete(file);
       if (this.state.activeFile === file) this.state.activeFile = SCRATCHPAD;
       this.reload();
@@ -526,7 +542,13 @@ export class EdgeNotes {
     }
   }
 
-  openDrawer() {
+  latestFailure() {
+    const last = Array.from(this.saveErrors).at(-1);
+    return last ? { file: last[0], message: last[1] } : null;
+  }
+
+  openDrawer(file?: string) {
+    if (file && this.drafts.has(file)) this.state.activeFile = file;
     if (this.window.isDestroyed()) return;
     const wasVisible = this.window.isVisible();
     this.reload();
@@ -592,30 +614,49 @@ export class EdgeNotes {
     if (this.state.activeFile === file) this.state.content = content;
     try {
       writeFileAtomic(join(this.state.notesDir, file), content);
-      this.drafts.delete(file);
     } catch (error) {
-      throw Error('便签保存失败，草稿已保留，可重试：' + (error instanceof Error ? error.message : String(error)));
-    } finally {
+      const code = (error as NodeJS.ErrnoException).code;
+      const reason = code === 'ENOSPC' ? '磁盘空间不足' : code === 'EACCES' || code === 'EPERM' || code === 'EROFS' ? '这个位置没有写入权限' : code === 'ENOENT' ? '保存位置不存在' : '无法写入文件，请检查保存位置';
+      const first = this.saveErrors.get(file) !== reason;
+      this.saveErrors.delete(file);
+      this.saveErrors.set(file, reason);
+      this.deps.onDraftStatus(first ? '便签保存失败' : undefined);
       this.publish();
+      throw Error(reason + '，草稿已保留');
     }
+    this.drafts.delete(file);
+    if (this.saveErrors.delete(file)) this.deps.onDraftStatus();
+    this.publish();
   }
 
   private reload() {
-    this.state.files = readdirSync(this.state.notesDir)
-      .filter(name => name.endsWith('.md') && statSync(join(this.state.notesDir, name)).isFile())
-      .sort((a, b) => (a === SCRATCHPAD ? -1 : b === SCRATCHPAD ? 1 : a.localeCompare(b)));
-    if (!this.state.files.includes(this.state.activeFile)) this.state.activeFile = SCRATCHPAD;
+    let diskFiles: string[];
+    try {
+      diskFiles = readdirSync(this.state.notesDir)
+        .filter(name => name.endsWith('.md') && statSync(join(this.state.notesDir, name)).isFile())
+        .sort((a, b) => (a === SCRATCHPAD ? -1 : b === SCRATCHPAD ? 1 : a.localeCompare(b)));
+    } catch (error) {
+      if (!this.drafts.size) throw error;
+      diskFiles = [];
+    }
+    this.state.files = [...new Set([...diskFiles, ...this.drafts.keys()])];
+    if (!this.state.files.includes(this.state.activeFile)) {
+      this.state.activeFile = this.state.files.includes(SCRATCHPAD) ? SCRATCHPAD : this.state.files[0] ?? SCRATCHPAD;
+    }
     this.state.content = this.drafts.get(this.state.activeFile) ?? readFileSync(join(this.state.notesDir, this.state.activeFile), 'utf8');
   }
 
   private snapshot(): EdgeNotesState {
-    const notes = this.state.files.map(fileName => {
+    const notes = this.state.files.flatMap(fileName => {
       const path = join(this.state.notesDir, fileName);
-      const stat = statSync(path);
-      const content = this.drafts.get(fileName) ?? readFileSync(path, 'utf8');
-      return { fileName, content, updatedAt: stat.mtimeMs };
+      const draft = this.drafts.get(fileName);
+      try {
+        return [{ fileName, content: draft ?? readFileSync(path, 'utf8'), updatedAt: statSync(path).mtimeMs }];
+      } catch {
+        return draft === undefined ? [] : [{ fileName, content: draft, updatedAt: 0 }];
+      }
     });
-    return { ...this.state, files: [...this.state.files], notes, unsavedFiles: [...this.drafts.keys()] };
+    return { ...this.state, activeSaveError: this.saveErrors.get(this.state.activeFile), files: [...this.state.files], notes, unsavedFiles: [...this.drafts.keys()] };
   }
 
   private publish() {

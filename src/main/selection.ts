@@ -20,7 +20,6 @@ export interface SelectionInputHandlers {
 export class SelectionCapture {
   private hook: SelectionHook | null = null;
   private suppressUntil = 0;
-  private permissionPrompted = false;
   private trustTimer: ReturnType<typeof setInterval> | null = null;
   private ignoredApps: IgnoredAppRule[] = [];
   private settings: Settings | null = null;
@@ -44,12 +43,6 @@ export class SelectionCapture {
     if (this.trustTimer) { clearInterval(this.trustTimer); this.trustTimer = null; }
     if (!settings.selectionEnabled) return this.onStatus({ status: 'paused', message: '划词已暂停' });
     if (!systemPreferences.isTrustedAccessibilityClient(false)) {
-      // Signed installs keep a stable identity. Only first-time/migration consent
-      // needs a prompt; reopening settings must not repeatedly prompt the user.
-      if (!this.permissionPrompted) {
-        this.permissionPrompted = true;
-        systemPreferences.isTrustedAccessibilityClient(true);
-      }
       this.trustTimer = setInterval(() => {
         if (!systemPreferences.isTrustedAccessibilityClient(false)) return;
         this.configure(settings);

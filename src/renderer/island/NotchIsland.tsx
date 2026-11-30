@@ -812,14 +812,27 @@ export function NotchIsland() {
                     )}
 
                     {wingKind === 'toast' && toast && (
-                      <div className="isl-wing-hit">
-                        <span className="isl-wing isl-wing-left">
-                          <span className="isl-dot-olive" />
-                          <span className="isl-wing-title">{toast.text}</span>
-                        </span>
+                      <div className={'isl-wing-hit' + (toast.severity === 'error' ? ' error' : '')}>
+                        {toast.action ? (
+                          <button
+                            type="button"
+                            className="isl-wing isl-wing-left isl-wing-act"
+                            aria-label={`${toast.text}，点击处理`}
+                            title={toast.text}
+                            onClick={() => void window.island.openToastAction(toast.id)}
+                          >
+                            <span className={toast.severity === 'error' ? 'isl-dot-clay' : 'isl-dot-olive'} />
+                            <span className="isl-wing-title">{toast.text}</span>
+                          </button>
+                        ) : (
+                          <span className="isl-wing isl-wing-left" title={toast.text}>
+                            <span className={toast.severity === 'error' ? 'isl-dot-clay' : 'isl-dot-olive'} />
+                            <span className="isl-wing-title">{toast.text}</span>
+                          </span>
+                        )}
                         {hasNotch && <span className="isl-wing-notch-gap" aria-hidden="true" />}
                         <span className="isl-wing isl-wing-right">
-                          {toast.badge && <kbd className="isl-kbd mono">{toast.badge}</kbd>}
+                          {toast.badge && toast.severity !== 'error' && <kbd className="isl-kbd mono">{toast.badge}</kbd>}
                           <button
                             type="button"
                             className="isl-ib sm"
@@ -1019,6 +1032,26 @@ export function NotchIsland() {
 
                     {/* 1. Alert Block (only when pending alerts exist) */}
                     <AnimatePresence initial={false}>
+                      {state.noteFailure && (
+                        <motion.div key="note-failure" className="isl-alert-motion" {...collapse}>
+                          <div className="isl-blk alert isl-alert-card">
+                            <div className="isl-alert-head">
+                              <span className="isl-dot-clay" aria-hidden="true" />
+                              <span className="isl-alert-title trunc">便签没保存上 · 草稿已保留</span>
+                              <span className="isl-alert-kind mono">便签</span>
+                            </div>
+                            <div className="isl-alert-sub trunc" title={`${state.noteFailure.file}：${state.noteFailure.message}`}>
+                              {state.noteFailure.file} · {state.noteFailure.message}
+                            </div>
+                            <div className="isl-alert-acts">
+                              <button type="button" className="isl-ink-btn line" onClick={() => void window.island.openFailedNote()}>
+                                去处理
+                                <ArrowUpRight size={12} />
+                              </button>
+                            </div>
+                          </div>
+                        </motion.div>
+                      )}
                       {alerts.map(item => (
                         <motion.div key={item.id} className="isl-alert-motion" {...collapse}>
                           <IslandAlertCard item={item} />

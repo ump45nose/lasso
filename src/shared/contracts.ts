@@ -257,6 +257,10 @@ export type PaletteScope = 'all' | 'tasks' | 'new';
 export interface PaletteEvent { scope: PaletteScope | null; backdrop: string | null }
 
 export interface DesktopAPI {
+  launcherPermissions(): Promise<{ accessibility: boolean; screen: boolean }>;
+  requestScreenPermission(): Promise<boolean>;
+  trySelection(text: string): Promise<void>;
+  tryScreenshot(): Promise<void>;
   saveGeneral(options: GeneralSettings): Promise<{ error: string | null }>;
   saveActionBarConfig(config: ActionBarConfig): Promise<{ error: string | null }>;
   saveSuiteSettings(patch: Partial<SuiteSettings>): Promise<{ error: string | null }>;
@@ -361,7 +365,9 @@ export interface DesktopAPI {
   onVoiceSnapshot(callback: (snapshot: VoiceSnapshot) => void): () => void;
 }
 
+export type WritebackStatus = 'writing' | 'verified' | 'retry' | 'stale' | 'unsupported' | 'unconfirmed';
 export interface FastApiCardState {
+  writeback?: { status: WritebackStatus; message: string };
   presetId: string;
   presetName: string;
   connectionId: string;
@@ -406,7 +412,7 @@ export interface ActionBarAPI {
   cardHeight(height: number): void;
   closeFastCard(): void;
   retryFastCard(): Promise<void>;
-  continueFastInChat(): Promise<void>;
+  continueFastInChat(draft?: string): Promise<void>;
   copyFastResult(text: string): Promise<void>;
   replaceSelection(text: string): Promise<void>;
   noteFastResult(text: string): Promise<void>;
@@ -479,7 +485,8 @@ export interface IslandState {
     remainingSeconds: number;
     totalSeconds: number;
   } | null;
-  toast: { id: string; text: string; badge?: string } | null;
+  toast: { id: string; text: string; badge?: string; severity?: 'error'; action?: 'note' | 'reply' } | null;
+  noteFailure?: {file: string; message: string} | null;
   alerts: IslandAlertItem[];
   nookReviewBadge: NookReviewBadge | null;
   nookTaskLists: IslandTaskListMeta[];
@@ -549,6 +556,8 @@ export interface TranslatorEngineOption {
 }
 
 export interface TranslatorWindowState {
+  defaultEngineId: string;
+  inputOrigin?: 'ocr';
   open: boolean;
   pinnedOnTop: boolean;
   fromSelection: boolean;
@@ -600,6 +609,7 @@ export interface EdgeNoteItem {
 export type NotesResizeEdge = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
 
 export type EdgeNotesState = {
+  activeSaveError?: string;
   open: boolean;
   focused: boolean;
   pinnedOnTop: boolean;
@@ -648,6 +658,9 @@ export type FinderActionReq =
   | { kind: 'symlink-to-target'; targetDir: string };
 
 export interface IslandAPI {
+  openToastAction(id: string): Promise<void>;
+  openFailedNote(): Promise<void>;
+  copyNoteDraft(text: string): Promise<void>;
   getState(): Promise<IslandState>;
   setMode(mode: IslandMode): void;
   hit(inside: boolean): void;
@@ -665,7 +678,7 @@ export interface IslandAPI {
   setNookReminderPrefs(patch: Partial<NookReminderPrefs>): Promise<void>;
   setCopyTranslate(enabled: boolean): Promise<void>;
   getTranslatorState(): Promise<TranslatorWindowState>;
-  translateInput(req: { text: string; targetLang: TranslationLang }): Promise<{ error: string | null }>;
+  translateInput(req: { text: string; targetLang: TranslationLang; expectedEngineId: string }): Promise<{ error: string | null }>;
   cancelTranslation(): void;
   setTranslatorLang(lang: TranslationLang): Promise<void>;
   setTranslatorEngine(req: { provider: TranslationProvider; connectionId?: string; model?: string }): Promise<{ error: string | null }>;

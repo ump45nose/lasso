@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { Check, ChevronDown, Copy, ExternalLink, FileText, Image as ImageIcon, Lock, LockOpen, Pencil, Pin, Plus, Search, Trash2, X } from '../icons';
+import { Check, ChevronDown, CircleAlert, Copy, ExternalLink, FileText, Image as ImageIcon, Lock, LockOpen, Pencil, Pin, Plus, RotateCcw, Search, Trash2, X } from '../icons';
 import type { EdgeNotesState, IslandAPI, NotesResizeEdge } from '../../shared/contracts';
 import { useAppearance } from '../fonts';
 import { dropdown, ease, fade, pop, spring, useSurfaceReveal } from '../motion';
@@ -29,6 +29,7 @@ export function EdgeNotes() {
   const [draft, setDraft] = useState('');
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [draftCopied, setDraftCopied] = useState<number | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
@@ -80,7 +81,8 @@ export function EdgeNotes() {
         await done;
       } catch (error) {
         setSaving(false);
-        setSaveError(error instanceof Error ? error.message : String(error));
+        // Electron prefixes rejected invokes with the channel name; keep only the reason main reported.
+        setSaveError((error instanceof Error ? error.message : String(error)).replace(/^Error invoking remote method '[^']+': (Error: )?/, ''));
         return false;
       } finally {
         savesRef.current = savesRef.current.filter(save => save.done !== done);
@@ -132,7 +134,7 @@ export function EdgeNotes() {
       if (!pendingRef.current || pendingRef.current.file !== nextFile) setDraft(nextContent);
       if (unsaved && !pendingRef.current) {
         pendingRef.current = { file: nextFile, content: nextContent };
-        setSaveError('草稿尚未保存，请重试');
+        setSaveError(next.activeSaveError ?? '草稿尚未保存');
       }
     };
     const stop = window.island.onNotesState(sync);
@@ -143,7 +145,7 @@ export function EdgeNotes() {
       setDraft(initial.content);
       if (initial.unsavedFiles?.includes(initial.activeFile)) {
         pendingRef.current = { file: initial.activeFile, content: initial.content };
-        setSaveError('草稿尚未保存，请重试');
+        setSaveError(initial.activeSaveError ?? '草稿尚未保存');
       }
     });
     return () => {
@@ -751,6 +753,42 @@ export function EdgeNotes() {
           </AnimatePresence>
         </div>
 
+        <AnimatePresence initial={false}>
+          {saveError && (
+            <motion.div key="save-error" className="en-save-error" role="alert" {...fade}>
+              <CircleAlert size={14} />
+              <div className="en-save-error-body">
+                <strong>没写进磁盘，草稿还在这里</strong>
+                <span>
+                  写入 <span className="mono">{activeFile}</span> 失败：{saveError.replace(/，?草稿已保留$/, '')}。可以继续写，处理后点重试；也可以先复制草稿。
+                </span>
+                <div className="en-save-error-acts">
+                  <button type="button" className="l-btn primary small" aria-label="重试保存便签" disabled={saving} onClick={() => void flushSave()}>
+                    <RotateCcw size={13} />
+                    {saving ? '保存中…' : '重试保存'}
+                  </button>
+                  <button
+                    type="button"
+                    className="l-btn small"
+                    onClick={() =>
+                      void window.island.copyNoteDraft(draft).then(
+                        () => {
+                          setDraftCopied(Array.from(draft).length);
+                          setTimeout(() => setDraftCopied(null), 1800);
+                        },
+                        error => showNotice(error instanceof Error ? error.message : String(error))
+                      )
+                    }
+                  >
+                    {draftCopied !== null ? <Check size={13} /> : <Copy size={13} />}
+                    {draftCopied !== null ? `已复制 ${draftCopied} 字` : '复制草稿'}
+                  </button>
+                </div>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
         <footer className="en-foot">
           <span className="mono">
             {draft.length} 字 · {lineCount} 行{imageCount > 0 ? ` · ${imageCount} 图` : ''}
@@ -759,7 +797,6 @@ export function EdgeNotes() {
             {!saving && !saveError && <Check size={12} />}
             <span>{saveError ? '保存失败' : saving ? '保存中…' : '已保存'}</span>
           </span>
-          {saveError && <button className="l-ghost" aria-label="重试保存便签" title={saveError} onClick={() => void flushSave()}>重试</button>}
           <span className="grow" />
           <span className="en-foot-path mono trunc" title={`${state.notesDir}/${activeFile}`}>
             ~/Documents/LassoNotes/{activeFile}

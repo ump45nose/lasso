@@ -3,6 +3,8 @@ import { AnimatePresence, motion, useAnimationControls } from 'motion/react';
 import {
   ActionIcon,
   ArrowUpRight,
+  Check,
+  CircleAlert,
   Copy,
   CornerDownLeft,
   Ellipsis,
@@ -19,11 +21,12 @@ import {
   type ActionBarItem,
   type ActionBarLayout,
   type ActionBarState,
-  type FastApiCardState
+  type FastApiCardState,
+  type WritebackStatus
 } from '../shared/contracts';
 import { BrandMark } from './BrandMark';
 import { useAppearance } from './fonts';
-import { Glide, replaySketchDraw, spring } from './motion';
+import { Glide, pop, replaySketchDraw, spring } from './motion';
 import { Badge } from './targets';
 
 declare global {
@@ -48,8 +51,40 @@ function renderInlineCode(line: string) {
   );
 }
 
+const WRITEBACK_TITLE: Record<WritebackStatus, string> = {
+  writing: '正在写回原选区',
+  verified: '已写回原选区',
+  retry: '没有写回原选区',
+  stale: '原选区已变，没有写入',
+  unsupported: '这里不支持安全写回',
+  unconfirmed: '已尝试写入，但没能核实'
+};
+const WRITEBACK_BUTTON: Record<WritebackStatus, string> = {
+  writing: '写入中…',
+  verified: '已写回并核实',
+  retry: '重试写回',
+  stale: '需重新划词',
+  unsupported: '无法写回此处',
+  unconfirmed: '已阻止重复写回'
+};
+
 function FastApiCard({ card, side }: { card: FastApiCardState; side: 'above' | 'below' }) {
   const box = useRef<HTMLDivElement>(null);
+  const writeback = card.writeback;
+  const status = writeback?.status;
+  /** Once a write-back has been tried the answer becomes an editable draft; replace/copy/note all use the draft. */
+  const [draft, setDraft] = useState(card.text);
+  const [closeArmed, setCloseArmed] = useState(false);
+  useEffect(() => {
+    if (!writeback) setDraft(card.text);
+  }, [card.text, writeback]);
+  useEffect(() => setCloseArmed(false), [status]);
+  const editable = !!status && status !== 'writing' && status !== 'verified';
+  const canReplace = card.status !== 'streaming' && !!draft.trim() && (!status || status === 'retry');
+  const copyFirst = status === 'stale' || status === 'unsupported' || status === 'unconfirmed';
+  /** Closing loses the answer; ask once when it never reached the original text. */
+  const needsCloseConfirm = !!status && status !== 'verified' && status !== 'writing';
+
   useEffect(() => {
     if (!box.current) return;
     const report = () => {
@@ -62,26 +97,39 @@ function FastApiCard({ card, side }: { card: FastApiCardState; side: 'above' | '
       observer.disconnect();
       window.actionBar.cardHeight(0);
     };
-  }, [card.status, card.text, card.error]);
+  }, [card.status, card.text, card.error, status]);
+
+  const close = () => {
+    if (needsCloseConfirm && !closeArmed) {
+      setCloseArmed(true);
+      return;
+    }
+    window.actionBar.closeFastCard();
+  };
+  const replace = () => {
+    if (canReplace) void window.actionBar.replaceSelection(draft);
+  };
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
-        window.actionBar.closeFastCard();
-      } else if (event.key === 'Enter' && !event.shiftKey && card.text.trim()) {
+        close();
+      } else if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && canReplace) {
         event.preventDefault();
-        void window.actionBar.replaceSelection(card.text);
-      } else if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'c' && !window.getSelection()?.toString() && card.text.trim()) {
+        replace();
+      } else if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'c' && draft.trim()) {
+        const field = event.target instanceof HTMLTextAreaElement ? event.target : null;
+        if (field ? field.selectionStart !== field.selectionEnd : !!window.getSelection()?.toString()) return;
         event.preventDefault();
-        void window.actionBar.copyFastResult(card.text);
+        void window.actionBar.copyFastResult(draft);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [card.text]);
+  });
 
-  const dotClass = card.status === 'streaming' ? 'running' : card.status === 'error' ? 'error' : 'complete';
+  const dotClass = card.status === 'streaming' || status === 'writing' ? 'running' : card.status === 'error' || (status && status !== 'verified') ? 'error' : 'complete';
   const paragraphs = (card.text || '').split(/\n{2,}/);
 
   return (
@@ -104,11 +152,29 @@ function FastApiCard({ card, side }: { card: FastApiCardState; side: 'above' | '
           {card.model || 'API'}
           {card.firstTokenMs ? ` · 首字 ${card.firstTokenMs}ms` : ''}
         </span>
-        <button type="button" className="ab-fast-icon push" aria-label="关闭快答卡" onClick={() => window.actionBar.closeFastCard()}>
-          <X size={14} />
-        </button>
+        <AnimatePresence mode="wait" initial={false}>
+          {closeArmed ? (
+            <motion.button key="armed" type="button" className="ab-fast-btn danger-solid push" aria-label="确认关闭快答卡" {...pop} onClick={close}>
+              <X size={12} />
+              {status === 'unconfirmed' ? '写回未确认，再点关闭' : '回答还没写回，再点关闭'}
+            </motion.button>
+          ) : (
+            <motion.button key="x" type="button" className="ab-fast-icon push" aria-label="关闭快答卡" {...pop} onClick={close}>
+              <X size={14} />
+            </motion.button>
+          )}
+        </AnimatePresence>
       </div>
-      <div className="ab-fast-body">
+      {writeback && (
+        <div className={'ab-wb ' + status} role={status === 'writing' || status === 'verified' ? 'status' : 'alert'}>
+          {status === 'verified' ? <Check size={14} /> : status === 'writing' ? <span className="dot running" /> : <CircleAlert size={14} />}
+          <div className="ab-wb-text">
+            {status !== 'writing' && status !== 'verified' && <strong>{WRITEBACK_TITLE[status!]}</strong>}
+            <span>{writeback.message}</span>
+          </div>
+        </div>
+      )}
+      <div className={'ab-fast-body' + (editable ? ' editing' : '')}>
         {card.status === 'error' ? (
           <div className="ab-fast-error" role="alert">
             <span>{card.error || '请求失败'}</span>
@@ -117,6 +183,14 @@ function FastApiCard({ card, side }: { card: FastApiCardState; side: 'above' | '
               重试
             </button>
           </div>
+        ) : editable ? (
+          <textarea
+            className="ab-fast-draft"
+            aria-label="快答结果，可编辑"
+            value={draft}
+            onChange={event => setDraft(event.target.value)}
+            onFocus={() => window.actionBar.hit(true)}
+          />
         ) : (
           <div className="ab-fast-prose">
             {(card.text ? paragraphs : ['正在连接模型…']).map((para, idx) => (
@@ -129,15 +203,15 @@ function FastApiCard({ card, side }: { card: FastApiCardState; side: 'above' | '
         )}
       </div>
       <div className="ab-fast-foot">
-        <button type="button" className="ab-fast-btn primary" disabled={!card.text.trim()} onClick={() => void window.actionBar.replaceSelection(card.text)}>
+        <button type="button" className={'ab-fast-btn' + (copyFirst ? '' : ' primary')} disabled={!canReplace} onClick={replace}>
           <CornerDownLeft size={13} />
-          替换选中文本
+          {status ? WRITEBACK_BUTTON[status] : '替换选中文本'}
         </button>
-        <button type="button" className="ab-fast-btn ghost" disabled={!card.text.trim()} onClick={() => void window.actionBar.copyFastResult(card.text)}>
+        <button type="button" className={'ab-fast-btn' + (copyFirst ? ' primary' : ' ghost')} disabled={!draft.trim()} onClick={() => void window.actionBar.copyFastResult(draft)}>
           <Copy size={13} />
           复制<kbd>⌘C</kbd>
         </button>
-        <button type="button" className="ab-fast-icon" aria-label="存入便签" title="存入便签" disabled={!card.text.trim()} onClick={() => void window.actionBar.noteFastResult(card.text)}>
+        <button type="button" className="ab-fast-icon" aria-label="存入便签" title="存入便签" disabled={!draft.trim()} onClick={() => void window.actionBar.noteFastResult(draft)}>
           <NotebookPen size={14} />
         </button>
         <button
@@ -145,19 +219,22 @@ function FastApiCard({ card, side }: { card: FastApiCardState; side: 'above' | '
           className="ab-fast-icon"
           aria-label="钉为贴图"
           title="钉为贴图"
-          disabled={!card.text.trim() || card.status === 'streaming'}
-          onClick={() => void window.actionBar.pinFastResult(card.text)}
+          disabled={!draft.trim() || card.status === 'streaming'}
+          onClick={() => void window.actionBar.pinFastResult(draft)}
         >
           <Pin size={14} />
         </button>
-        <button type="button" className="ab-fast-icon" aria-label="重新生成" title="重新生成" onClick={() => void window.actionBar.retryFastCard()}>
-          <RotateCcw size={14} />
-        </button>
-        <button type="button" className="ab-fast-link push" onClick={() => void window.actionBar.continueFastInChat()}>
+        {!writeback && (
+          <button type="button" className="ab-fast-icon" aria-label="重新生成" title="重新生成" onClick={() => void window.actionBar.retryFastCard()}>
+            <RotateCcw size={14} />
+          </button>
+        )}
+        <button type="button" className="ab-fast-link push" onClick={() => void window.actionBar.continueFastInChat(draft)}>
           继续追问
           <ArrowUpRight size={13} />
         </button>
       </div>
+      {writeback && status !== 'verified' && <div className="ab-fast-note">写回直接改原选区并读回核对，不经过剪贴板</div>}
     </motion.div>
   );
 }

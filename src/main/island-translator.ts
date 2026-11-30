@@ -461,7 +461,6 @@ export interface TranslatorPanelDeps {
   mediaService: Pick<MediaService, 'connections' | 'streamChat'>;
   translationSettings: () => TranslationSettings;
   saveTargetLang?: (lang: TranslationLang) => void | Promise<void>;
-  saveTranslation?: (settings: TranslationSettings) => void | Promise<void>;
   openSettings?: (section?: SettingsSection) => void;
   writeText?: (text: string, options?: { transient?: boolean }) => void | Promise<void>;
   replaceSelection: (source: SelectionSource | undefined, text: string) => Promise<void>;
@@ -483,9 +482,11 @@ export class TranslatorPanel {
   readonly window: BrowserWindow;
   private state: TranslatorWindowState;
   private readonly ax: Partial<NativeAx>;
+  private routeKey = '';
   private requestId = 0;
   private controller: AbortController | null = null;
   private sourceSelection: SelectionSource | undefined;
+  private sessionEngine?: Pick<TranslationSettings, 'provider' | 'connectionId' | 'model'>;
   private replacing = false;
   private quitting = false;
 
@@ -501,6 +502,7 @@ export class TranslatorPanel {
       status: 'idle',
       error: null,
       targetLang: deps.translationSettings().targetLang,
+      defaultEngineId: 'youdao',
       provider: 'youdao',
       connectionId: '',
       connectionName: '',
@@ -530,9 +532,15 @@ export class TranslatorPanel {
     });
     const { check } = deps;
     ipcMain.handle('translator:state', event => { check(event); return this.snapshot(); });
-    ipcMain.handle('translator:translate', (event, req: { text: string; targetLang: TranslationLang }) => {
+    ipcMain.handle('translator:translate', (event, req: { text: string; targetLang: TranslationLang; expectedEngineId: string }) => {
       check(event);
-      return this.translate(req?.text, req?.targetLang);
+      this.refreshConnection();
+      const engineId = this.state.provider === 'llm' ? 'llm:' + this.state.connectionId : this.state.provider;
+      if (!this.state.open || req?.expectedEngineId !== engineId) {
+        this.publish();
+        return { error: '翻译渠道已变化，请核对接收方后再发送' };
+      }
+      return this.translate(req.text, req.targetLang);
     });
     ipcMain.on('translator:cancel', event => { check(event); this.cancel(); });
     ipcMain.handle('translator:lang', async (event, lang: TranslationLang) => { check(event); await this.setTargetLang(lang); });
@@ -555,10 +563,14 @@ export class TranslatorPanel {
 
   snapshot(): TranslatorWindowState { return structuredClone(this.state); }
 
-  open(text?: string, sourcePid?: number, sourceSelection?: SelectionSource) {
+  open(text?: string, sourcePid?: number, sourceSelection?: SelectionSource, options: { autoSend?: boolean; origin?: 'ocr' } = {}) {
     if (this.window.isDestroyed()) return;
     const hasSelectionText = typeof text === 'string' && text.trim().length > 0;
     this.sourceSelection = sourceSelection ?? (sourcePid && hasSelectionText ? captureSelectionSource(sourcePid, text!, this.ax) : undefined);
+    this.cancel();
+    this.sessionEngine = undefined;
+    Object.assign(this.state, { sourceText: normalizeTranslationMarkdown(text ?? ''), translatedText: '', status: 'idle', error: null, firstTokenMs: null });
+    this.state.inputOrigin = options.origin;
     this.state.fromSelection = hasSelectionText;
     this.state.canReplace = hasSelectionText && Boolean(this.sourceSelection && this.ax.replaceSelectionText);
     this.state.open = true;
@@ -575,7 +587,7 @@ export class TranslatorPanel {
     this.window.show();
     this.window.focus();
     this.publish();
-    if (text !== undefined) void this.translate(normalizeTranslationMarkdown(text));
+    if (options.autoSend && hasSelectionText) void this.translate(this.state.sourceText);
   }
 
   resize(size: { width?: number; height: number }) {
@@ -599,7 +611,7 @@ export class TranslatorPanel {
     this.state = { ...this.state, sourceText: text, targetLang, translatedText: '', firstTokenMs: null, error: null, status: 'idle' };
     this.refreshConnection();
     if (!text.trim()) { this.publish(); return { error: null }; }
-    const settings = this.deps.translationSettings();
+    const settings = { ...this.deps.translationSettings(), ...this.sessionEngine };
     const requestId = ++this.requestId;
     const controller = this.controller = new AbortController();
     this.state.status = 'streaming';
@@ -650,29 +662,28 @@ export class TranslatorPanel {
   async setTargetLang(lang: TranslationLang) {
     if (!Object.hasOwn(LANGUAGES, lang)) throw Error('目标语言无效');
     await this.deps.saveTargetLang?.(lang);
+    this.invalidateResult();
     this.state.targetLang = lang;
     this.publish();
-    if (this.state.sourceText.trim()) void this.translate(this.state.sourceText, lang);
+  }
+
+  private invalidateResult() {
+    this.cancel();
+    Object.assign(this.state, { status: 'idle', translatedText: '', error: null, firstTokenMs: null });
   }
 
   async setEngine(req: { provider: TranslationProvider; connectionId?: string; model?: string }): Promise<{ error: string | null }> {
     try {
-      if (!req || !['youdao', 'system', 'deepl', 'google', 'llm'].includes(req.provider)) throw Error('翻译引擎无效');
-      const current = this.deps.translationSettings();
-      const next: TranslationSettings = {
-        ...current,
-        provider: req.provider,
-        ...(req.provider === 'llm'
-          ? {
-              connectionId: typeof req.connectionId === 'string' ? req.connectionId : current.connectionId,
-              model: typeof req.model === 'string' ? req.model.trim() : current.model
-            }
-          : {})
+      this.refreshConnection();
+      const option = this.state.engines.find(item => item.provider === req?.provider &&
+        (item.provider !== 'llm' || item.connectionId === req.connectionId));
+      if (!option || option.needsKey || (option.provider === 'llm' && !option.model)) throw Error('渠道尚未配置，请先在设置中填写连接或密钥');
+      this.invalidateResult();
+      this.sessionEngine = option.id === this.state.defaultEngineId ? undefined : {
+        provider: option.provider, connectionId: option.connectionId ?? '', model: option.model ?? ''
       };
-      await this.deps.saveTranslation?.(next);
       this.refreshConnection();
       this.publish();
-      if (this.state.sourceText.trim()) void this.translate(this.state.sourceText, this.state.targetLang);
       return { error: null };
     } catch (error) {
       return { error: error instanceof Error ? error.message : String(error) };
@@ -720,8 +731,18 @@ export class TranslatorPanel {
 
   updateSettings(settings: Settings) {
     this.state.fonts = appearanceOf(settings);
+    const previousRoute = this.routeKey;
+    const previousLang = this.state.targetLang;
+    const resultModel = this.state.model;
+    const resultChannel = this.state.connectionName;
     this.state.targetLang = settings.translation.targetLang;
     this.refreshConnection();
+    if (previousRoute !== this.routeKey || previousLang !== this.state.targetLang) {
+      this.invalidateResult();
+    } else if (this.state.status === 'done') {
+      this.state.model = resultModel;
+      this.state.connectionName = resultChannel;
+    }
     this.publish();
   }
 
@@ -734,12 +755,16 @@ export class TranslatorPanel {
   }
 
   private refreshConnection() {
-    const settings = this.deps.translationSettings();
+    const defaults = this.deps.translationSettings();
+    const settings = { ...defaults, ...this.sessionEngine };
+    const defaultProvider = defaults.provider ?? (defaults.connectionId && defaults.model ? 'llm' : 'system');
+    this.state.defaultEngineId = defaultProvider === 'llm' ? 'llm:' + defaults.connectionId : defaultProvider;
     const connections = this.deps.mediaService.connections();
     const conn = connections.find(item => item.id === settings.connectionId);
     const hasLlm = Boolean(conn && settings.model.trim());
     const provider: TranslationProvider = settings.provider || (hasLlm ? 'llm' : 'system');
 
+    this.routeKey = provider === 'llm' ? JSON.stringify([provider, settings.connectionId, conn?.baseURL, settings.model]) : provider;
     const engines: TranslatorEngineOption[] = [];
     for (const item of connections) {
       const isOpenAI = item.id === DEFAULT_OPENAI_CONNECTION_ID || /^https:\/\/api\.openai\.com(?:\/|$)/i.test(item.baseURL);

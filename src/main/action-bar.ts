@@ -1,3 +1,4 @@
+import { SelectionWriteError } from './selection-replacement';
 import { BrowserWindow, ipcMain, screen } from 'electron';
 import type { IpcMainEvent, IpcMainInvokeEvent, NativeImage } from 'electron';
 import { join } from 'node:path';
@@ -31,7 +32,7 @@ export interface ActionBarFastCallbacks {
   writeText(text: string, options?: { transient?: boolean }): Promise<void>;
   replaceSelection(selection: SelectionContext, text: string): Promise<void>;
   pin(image: NativeImage): Promise<void>;
-  toast(text: string, badge?: string): void;
+  toast(text: string, badge?: string, severity?: 'error'): void;
   appPrompts(): AppPrompt[];
   onTranslate(selection: SelectionContext): void | Promise<void>;
   onAppendNote(text: string, sourceApp?: string): Promise<void> | void;
@@ -213,7 +214,7 @@ export class ActionBar {
       await this.startFastCard(this.fastPreset, this.selection);
     });
 
-    ipcMain.handle('bar:fast-continue', async event => {
+    ipcMain.handle('bar:fast-continue', async (event, draft?: string) => {
       check(event);
       if (!this.fastCard) return;
       const payload = {
@@ -221,7 +222,7 @@ export class ActionBar {
         connectionId: this.fastCard.connectionId,
         model: this.fastCard.model,
         userText: this.fastPrompt || this.selection?.text || '',
-        assistantText: this.fastCard.text
+        assistantText: typeof draft === 'string' ? draft : this.fastCard.text
       };
       this.hide(true);
       this.fast.onContinueInChat(payload);
@@ -232,8 +233,8 @@ export class ActionBar {
       if (typeof text === 'string' && text.trim()) {
         await this.fast.writeText(text);
         const ms = this.fastCard?.firstTokenMs;
-        this.hide();
-        this.fast.toast('已复制结果到剪贴板', ms ? `${ms}ms` : undefined);
+        if (!this.fastCard?.writeback) this.hide();
+        this.fast.toast('已复制 ' + Array.from(text).length + ' 字', ms ? `${ms}ms` : undefined);
       }
     });
 
@@ -241,20 +242,32 @@ export class ActionBar {
       check(event);
       if (typeof text === 'string' && text.trim()) {
         await this.fast.onAppendNote(text, this.selection?.sourceApp);
-        this.hide();
+        if (!this.fastCard?.writeback) this.hide();
       }
     });
 
     ipcMain.handle('bar:fast-replace', async (event, text: string) => {
       check(event);
+      const card = this.fastCard;
+      const selection = this.selection;
+      if (!card || !selection || typeof text !== 'string' || !text.trim() || card.status === 'streaming') return;
+      if (card.writeback && card.writeback.status !== 'retry') return;
+      card.text = text;
+      card.writeback = { status: 'writing', message: '正在写回原选区并核对结果…' };
+      this.publish();
       try {
-        if (!this.selection || typeof text !== 'string' || !text.trim()) throw Error('没有可回贴的原选区或结果');
-        await this.fast.replaceSelection(this.selection, text);
-        this.hide(true);
-        this.fast.toast('已核实原选区替换完成', '↵');
+        await this.fast.replaceSelection(selection, text);
+        if (this.fastCard !== card) return;
+        card.writeback = { status: 'verified', message: '已写回原选区，读回核对一致' };
+        this.fast.toast(card.writeback.message, '↵');
       } catch (error) {
-        this.fast.toast(error instanceof Error ? error.message : String(error));
+        if (this.fastCard !== card) return;
+        card.writeback = error instanceof SelectionWriteError
+          ? { status: error.status, message: error.message }
+          : { status: 'unconfirmed', message: '未能核实写回结果，请先检查原文。回答已保留。' };
+        this.fast.toast(card.writeback.message, '↵', 'error');
       }
+      this.publish();
     });
 
     ipcMain.handle('bar:fast-pin', async (event, text: string) => {
@@ -308,6 +321,7 @@ export class ActionBar {
     this.fastPreset = null;
     this.fastPrompt = '';
     this.fastCard = null;
+    if (!this.window.isDestroyed()) this.window.setFocusable(false);
     this.fastCardHeight = 0;
   }
 
@@ -331,6 +345,7 @@ export class ActionBar {
       firstTokenMs: null
     };
     if (this.window.isDestroyed()) return;
+    this.window.setFocusable(true);
     const wasVisible = this.window.isVisible();
     if (!wasVisible) {
       this.position(selection);
@@ -411,6 +426,16 @@ export class ActionBar {
     this.motion.show(true);
     this.window.webContents.send('bar:enter', this.layout);
     this.publish();
+  }
+
+  focusWriteback() {
+    if (!this.fastCard?.writeback || this.window.isDestroyed()) return;
+    this.window.show();
+    this.window.focus();
+  }
+
+  keepCardOnInput() {
+    return !!this.fastCard && (this.window.isFocused() || (!!this.fastCard.writeback && this.fastCard.writeback.status !== 'verified'));
   }
 
   contains(point: { x: number; y: number }) {

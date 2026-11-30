@@ -536,6 +536,7 @@ function readNookFocusData(): NookFocusSnapshot {
 }
 
 export interface NotchIslandCallbacks {
+  onOpenWriteback: () => void;
   onQuickAction: (action: 'open-launcher' | 'screenshot-area' | 'open-settings') => void;
   getMenuState?: () => IslandMenuState;
   onMenuAction?: (action: IslandMenuAction) => Promise<void> | void;
@@ -631,6 +632,11 @@ export class NotchIsland {
       check,
       toast,
       onPinImage: callbacks.onPinImage,
+      writeDraftClipboard: text => this.clipboardHistory.writeText(text),
+      onDraftStatus: failure => {
+        if (failure) this.toast(failure, '便签', 'error', 'note');
+        else this.publish();
+      },
       writeClipboardImage: image => this.clipboardHistory.writeImage(image),
       settings: callbacks.settings
     });
@@ -660,7 +666,6 @@ export class NotchIsland {
       mediaService: callbacks.mediaService,
       translationSettings: () => callbacks.settings().translation,
       saveTargetLang: targetLang => callbacks.saveTranslation({ ...callbacks.settings().translation, targetLang }),
-      saveTranslation: next => callbacks.saveTranslation(next),
       openSettings: section => callbacks.openSettings ? callbacks.openSettings(section) : callbacks.onQuickAction('open-settings'),
       writeText: (text, options) => this.clipboardHistory.writeText(text, options),
       replaceSelection: (source, text) => this.clipboardHistory.replaceSelection(source, text),
@@ -679,6 +684,22 @@ export class NotchIsland {
       check(event);
       this.refreshNookData();
       return this.snapshot();
+    });
+    ipcMain.handle('island:toast-action', (event, id: string) => {
+      check(event);
+      if (!this.toastItem || id !== this.toastItem.id) return;
+      if (this.toastItem.action === 'reply') this.callbacks.onOpenWriteback();
+      if (this.toastItem.action === 'note') {
+        const failure = this.notes.latestFailure();
+        if (failure) this.notes.openDrawer(failure.file);
+      }
+    });
+    ipcMain.handle('island:failed-note', event => {
+      check(event);
+      const failure = this.notes.latestFailure();
+      if (!failure) return;
+      if (this.mode === 'board') this.closeBoard();
+      this.notes.openDrawer(failure.file);
     });
     ipcMain.on('island:mode', (event, mode: IslandMode) => {
       if (this.destroyed || !fromMainFrame(event, this.window) || !MODES.includes(mode)) return;
@@ -1021,6 +1042,7 @@ export class NotchIsland {
       pomodoroPrefs: { ...this.pomodoroPrefs },
       pomodoro: this.pomodoro,
       toast: this.toastItem,
+      noteFailure: this.notes?.latestFailure() ?? null,
       alerts: this.alerts,
       nookReviewBadge: this.nookReviewBadge,
       nookTaskLists: this.nookTaskLists,
@@ -1178,7 +1200,7 @@ export class NotchIsland {
     if (!meta || meta.concealed || meta.changeCount !== copy.changeCount) return;
     this.pendingDoubleCopyAt = 0;
     this.lastTranslatedChangeCount = copy.changeCount;
-    this.translator.open(copy.markdown || copy.entry.text, copy.pid);
+    this.translator.open(copy.markdown || copy.entry.text, copy.pid, undefined, { autoSend: true });
   }
 
   private persistDismissedAlerts() {
@@ -1299,9 +1321,9 @@ export class NotchIsland {
     this.toast(moved ? `已调整窗口：${label}` : '未能调整窗口，请检查辅助功能权限及前台窗口', '分屏');
   }
 
-  toast(text: string, badge?: string) {
+  toast(text: string, badge?: string, severity?: 'error', action?: 'note' | 'reply') {
     if (this.toastTimer) clearTimeout(this.toastTimer);
-    this.toastItem = { id: String(Date.now()), text, badge };
+    this.toastItem = { id: String(Date.now()), text, badge, severity, action };
     const previousMode = this.mode;
     if (this.mode !== 'board') this.mode = 'toast';
     this.publish();
@@ -1316,7 +1338,7 @@ export class NotchIsland {
       }
       this.syncMousePassthrough();
       this.publish();
-    }, 2400);
+    }, severity === 'error' ? 5000 : 2500);
   }
 
   startPomodoro(task?: { id: string | null; title: string }, minutes?: number, kind: 'focus' | 'slacking' = 'focus') {
@@ -1626,6 +1648,8 @@ export class NotchIsland {
     this.ax.stopCopyWatch?.();
     this.ax.setWindowDragSnapEnabled?.(false);
     if (!this.window.isDestroyed()) this.window.destroy();
+    ipcMain.removeHandler('island:toast-action');
+    ipcMain.removeHandler('island:failed-note');
     this.notes.destroy();
     this.finder.destroy();
     this.translator.destroy();

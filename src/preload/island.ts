@@ -3,6 +3,9 @@ import type { ClipboardWindowState, EdgeNotesState, FinderPanelState, IslandAPI,
 import { on } from './bridge';
 
 const api: IslandAPI = {
+  openToastAction: id => ipcRenderer.invoke('island:toast-action', id),
+  openFailedNote: () => ipcRenderer.invoke('island:failed-note'),
+  copyNoteDraft: text => ipcRenderer.invoke('notes:copy-draft', text),
   getState: () => ipcRenderer.invoke('island:state'),
   setMode: mode => ipcRenderer.send('island:mode', mode),
   hit: inside => ipcRenderer.send('island:hit', inside),

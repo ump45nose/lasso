@@ -108,7 +108,9 @@ export function ClipboardWindow() {
 
   const activeId = filtered.length ? (selectedId && filtered.some(item => item.id === selectedId) ? selectedId : filtered[0].id) : null;
   const selected = filtered.find(item => item.id === activeId) ?? null;
+  const totalCount = state?.entries.length ?? 0;
   const clearableCount = (state?.entries ?? []).filter(entry => !entry.favorite).length;
+  const favoriteCount = totalCount - clearableCount;
 
   const runAct = useCallback(
     async (req: Parameters<IslandAPI['clipboardAct']>[0], okMsg?: string) => {
@@ -240,10 +242,31 @@ export function ClipboardWindow() {
             )}
           </AnimatePresence>
 
+          {confirmClear && (
+            <button type="button" className="sw-btn ghost sm" onClick={() => setConfirmClear(false)}>
+              取消
+            </button>
+          )}
+
           <button type="button" className="sw-ib" aria-label="关闭剪贴板历史" onClick={() => window.island.closeClipboard()}>
             <X size={15} />
           </button>
         </header>
+
+        {totalCount > 0 && (
+          <div className="sw-clip-sum" role="status">
+            <span>
+              共 <b className="mono">{totalCount}</b> 条
+            </span>
+            <span>
+              可清理 <b className="mono">{clearableCount}</b> 条历史
+            </span>
+            <span className="fav">
+              收藏 <b className="mono">{favoriteCount}</b> 条，清理时保留
+            </span>
+            {clearableCount === 0 && <span className="muted">只剩收藏，没有可清理的历史</span>}
+          </div>
+        )}
 
         <div className="sw-clip-body" onPointerDown={() => confirmClear && setConfirmClear(false)}>
           <LayoutGroup id="clip-list">

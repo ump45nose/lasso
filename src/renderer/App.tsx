@@ -76,7 +76,7 @@ export default function App() {
                 </button>
               </div>
             ) : view === 'launcher' ? (
-              <Launcher state={state} openPermission={() => void window.desktop.openSettings('selection')} />
+              <Launcher state={state} openPermission={() => void window.desktop.act('selection-permission')} />
             ) : (
               <div className="l-web-slot" aria-label={`${state.hostname} 网页区域`} />
             )}

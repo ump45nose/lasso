@@ -238,6 +238,10 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
 
   const [ready, setReady] = useState(false);
   const [tool, setTool] = useState<Tool>(initialTool);
+  const [annotateOpen, setAnnotateOpen] = useState(initialTool !== 'text-select' && initialTool !== 'select');
+  useEffect(() => {
+    if (tool !== 'text-select' && tool !== 'select') setAnnotateOpen(true);
+  }, [tool]);
   const [style, setStyle] = useState<Style>(() => rememberedStyle(initialTool));
   const [revision, setRevision] = useState(0);
   const [zoom, setZoom] = useState(1);
@@ -258,6 +262,8 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
   const [recognizeOpen, setRecognizeOpen] = useState(false);
   const [aiOpen, setAiOpen] = useState(false);
   const [ocrAiOpen, setOcrAiOpen] = useState(false);
+  const [ocrConfirm, setOcrConfirm] = useState<{ id: string; text: string } | null>(null);
+  useEffect(() => { if (!ocrAiOpen) setOcrConfirm(null); }, [ocrAiOpen]);
   const [mosaicWord, setMosaicWord] = useState('');
   const [selectionShape, setSelectionShape] = useState(settings.selectionShape);
   const [magnifierShape, setMagnifierShape] = useState<'circle' | 'rect'>('circle');
@@ -341,8 +347,8 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
           ? `已识别 ${codes.length} 个条码`
           : '未识别到文字，可试小字增强'
         : next.some(line => line.confidence < 0.8)
-          ? '拖选图中文字；部分结果需核对'
-          : '拖选图中文字，可跨行复制'
+          ? `本机识别 ${next.length} 行，拖选即可复制；部分结果需核对`
+          : `本机识别 ${next.length} 行，拖选即可复制`
     );
   };
 
@@ -1144,10 +1150,11 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
 
   const presets = state.presets ?? [];
   const chatPresets = presets.filter(p => p.kind !== 'image');
+  const confirmedPreset = ocrConfirm?.text === selectedText ? chatPresets.find(p => p.id === ocrConfirm?.id) : undefined;
   const imagePresets = presets.filter(p => p.kind === 'image');
   const isMoreToolActive = adjustOpen || moreEffectTools.some(([id]) => id === tool);
 
-  // Floating OCR selection bar (B8B: 复制文字 | 翻译 | 问 AI ▾ | 入便签 | 遮挡同词)
+  // Floating OCR selection bar: local actions (复制文字 | 存入便签 | 遮挡同词) first, then the ones that leave this Mac (翻译 | 问 AI ▾).
   const ocrSelectionBar = selectedText ? (
     <motion.div
       key="ocr-bar"
@@ -1158,13 +1165,24 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
       exit={{ opacity: 0, transition: { duration: 0.1 } }}
       transition={spring}
     >
+      <span className="ed-ocr-count mono" title="识字在本机完成；复制、存便签、遮挡不会把文字发出本机">{Array.from(selectedText).length} 字</span>
       <button type="button" className="ed-text" onMouseDown={e => e.preventDefault()} disabled={busy} onClick={() => void copyText()}>
         <Copy />
         <span>复制文字</span>
       </button>
+      <button type="button" className="ed-text" onMouseDown={e => e.preventDefault()} disabled={busy} onClick={() => void noteText()}>
+        <NotebookPen />
+        <span>存入便签</span>
+      </button>
+      <button type="button" className="ed-text" onMouseDown={e => e.preventDefault()} disabled={busy} onClick={() => maskSame()}>
+        <EyeOff />
+        <span>遮挡同词</span>
+      </button>
+      <span className="ed-sep" />
       <button type="button" className="ed-text" onMouseDown={e => e.preventDefault()} disabled={busy} onClick={() => void fastText()}>
         <Languages />
         <span>翻译</span>
+        <span className="ed-text-hint">发送前确认</span>
       </button>
       <div className="ed-menu-anchor">
         <button
@@ -1181,9 +1199,18 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
         <AnimatePresence>
           {ocrAiOpen && (
             <motion.div key="ocr-ai-menu" className="ed-ink-menu ed-ocr-ai-menu" role="menu" {...dropdown()}>
-              {chatPresets.length > 0 ? (
+              {ocrConfirm && confirmedPreset ? (
+                <>
+                  <button type="button" role="menuitem" className="ed-mi" onMouseDown={e => e.preventDefault()} onClick={() => {
+                    if (selection.current === ocrConfirm.text) void sendText(ocrConfirm.id);
+                  }}>
+                    发送 {Array.from(selectedText).length} 字及预设提示到 {confirmedPreset.recipient || presetTargetLabels[confirmedPreset.target]}
+                  </button>
+                  <button type="button" role="menuitem" className="ed-mi" onClick={() => setOcrConfirm(null)}>返回</button>
+                </>
+              ) : chatPresets.length > 0 ? (
                 chatPresets.map(p => (
-                  <button key={p.id} type="button" role="menuitem" className="ed-mi" onMouseDown={e => e.preventDefault()} onClick={() => void sendText(p.id)}>
+                  <button key={p.id} type="button" role="menuitem" className="ed-mi" onMouseDown={e => e.preventDefault()} onClick={() => setOcrConfirm({ id: p.id, text: selectedText })}>
                     <Badge target={p.target} dark />
                     <span>{p.name}</span>
                     <span className="ed-mi-r">{presetTargetLabels[p.target]}</span>
@@ -1192,21 +1219,13 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
               ) : (
                 <button type="button" role="menuitem" className="ed-mi" onMouseDown={e => e.preventDefault()} onClick={() => void sendText()}>
                   <Sparkles />
-                  <span>发送到 AI 对话窗</span>
+                  <span>放入 AI 对话草稿</span>
                 </button>
               )}
             </motion.div>
           )}
         </AnimatePresence>
       </div>
-      <button type="button" className="ed-text" onMouseDown={e => e.preventDefault()} disabled={busy} onClick={() => void noteText()}>
-        <NotebookPen />
-        <span>存入便签</span>
-      </button>
-      <button type="button" className="ed-text" onMouseDown={e => e.preventDefault()} disabled={busy} onClick={() => maskSame()}>
-        <EyeOff />
-        <span>遮挡同词</span>
-      </button>
     </motion.div>
   ) : null;
 
@@ -1501,7 +1520,8 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
 
         {/* 2-Row Compact Ink Toolbar (B8B) */}
         <div className="ed-bars">
-          {/* Row 1: Annotation Tools */}
+          {/* Row 1: Annotation Tools (only after 标注 is opened) */}
+          {annotateOpen && (
           <div className={'ed-bar' + (moreOpen ? ' menu-open' : '')} role="toolbar" aria-label="标注工具">
             {primaryToolGroups
               .map(group => group.filter(([id]) => visibleTool(id)))
@@ -1626,9 +1646,158 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
               </button>
             )}
           </div>
+          )}
 
           {/* Row 2: Output Actions */}
           <div className={'ed-bar' + (recognizeOpen || formatOpen || aiOpen ? ' menu-open' : '')} role="toolbar" aria-label="输出">
+            {/* Primary solid clay CTA first: 复制, then 保存 / 贴图 */}
+            <button type="button" className="ed-primary" disabled={!ready || busy} onClick={() => void output('copy')}>
+              <Copy />
+              <span>复制</span>
+            </button>
+
+
+            {/* 保存 ▾ */}
+            <div className="ed-menu-anchor">
+              <span className="ed-split">
+                <button
+                  type="button"
+                  className="ed-text"
+                  data-tip={`另存副本 ${format.toUpperCase()}`}
+                  aria-label="保存"
+                  disabled={!ready || busy}
+                  onClick={() => void output('save')}
+                >
+                  <Download />
+                  <span>保存</span>
+                </button>
+                <button
+                  type="button"
+                  className="ed-caret"
+                  aria-label="保存格式与更多导出"
+                  aria-expanded={formatOpen}
+                  disabled={busy}
+                  onClick={() => {
+                    const next = !formatOpen;
+                    closeMenus();
+                    setFormatOpen(next);
+                  }}
+                >
+                  <ChevronDown />
+                </button>
+              </span>
+
+              <AnimatePresence>
+                {formatOpen && (
+                  <motion.div key="format-menu" className="ed-ink-menu ed-format-panel" role="menu" aria-label="保存与导出" {...dropdown(menuUp || up)}>
+                    <span className="ed-menu-label">保存格式</span>
+                    <Segmented
+                      label="保存格式"
+                      value={format}
+                      onChange={setFormat}
+                      options={screenshotOutputFormats.map(f => [f, f.toUpperCase()] as const)}
+                    />
+                    <span className="ed-menu-label">导出内容</span>
+                    <Segmented
+                      label="导出内容"
+                      value={contentMode ?? 'settings'}
+                      onChange={mode => setContentMode(mode === 'settings' ? undefined : mode)}
+                      options={[
+                        ['settings', '按设置'],
+                        ['result', '编辑结果'],
+                        ['original', '原图'],
+                        ['display', '显示效果']
+                      ]}
+                    />
+                    <div className="ed-msep" />
+                    {(
+                      [
+                        ['quick-save', '快速保存到默认目录'],
+                        ['copy-file', '复制为文件'],
+                        ['copy-path', '保存并复制路径']
+                      ] as const
+                    ).map(([action, label]) => (
+                      <button key={action} type="button" role="menuitem" className="ed-mi" onClick={() => void output(action)}>
+                        <span>{label}</span>
+                      </button>
+                    ))}
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            </div>
+
+            <button
+              type="button"
+              className="ed-tool"
+              data-tip={state.pinId ? '更新贴图' : '钉为贴图'}
+              aria-label={state.pinId ? '更新贴图' : '钉为贴图'}
+              disabled={!ready || busy}
+              onClick={() => void output('pin')}
+            >
+              <Pin />
+            </button>
+
+
+            <span className="ed-sep" />
+
+            {/* 问 AI ▾ (B8B: Direct preset menu replacing old 图片预设 staging!) */}
+            <div className="ed-menu-anchor">
+              <button
+                type="button"
+                className={'ed-text' + (aiOpen ? ' act' : '')}
+                aria-label="问 AI"
+                aria-expanded={aiOpen}
+                disabled={!ready || busy}
+                onClick={() => {
+                  const next = !aiOpen;
+                  closeMenus();
+                  setAiOpen(next);
+                }}
+              >
+                <Sparkles />
+                <span>问 AI</span>
+                {aiOpen ? <ChevronUp /> : <ChevronDown />}
+              </button>
+
+              <AnimatePresence>
+                {aiOpen && (
+                  <motion.div key="ai-menu" className="ed-ink-menu ed-ai-menu" role="menu" aria-label="问 AI 预设" {...dropdown(menuUp || up)}>
+                    {chatPresets.length > 0 && (
+                      <>
+                        <div className="ed-mh">对话预设 · 带图进 AI 小窗</div>
+                        {chatPresets.map(p => (
+                          <button key={p.id} type="button" role="menuitem" className="ed-mi" onClick={() => void output('image', p.id)}>
+                            <Badge target={p.target} dark />
+                            <span>{p.name}</span>
+                            <span className="ed-mi-r">{presetTargetLabels[p.target]}</span>
+                          </button>
+                        ))}
+                      </>
+                    )}
+                    {imagePresets.length > 0 && (
+                      <>
+                        {chatPresets.length > 0 && <div className="ed-msep" />}
+                        <div className="ed-mh">生图预设 · 作为参考图进生图窗</div>
+                        {imagePresets.map(p => (
+                          <button key={p.id} type="button" role="menuitem" className="ed-mi" onClick={() => void output('image', p.id)}>
+                            <ImageIcon />
+                            <span>{p.name}</span>
+                            <span className="ed-mi-r mono">API</span>
+                          </button>
+                        ))}
+                      </>
+                    )}
+                    {chatPresets.length === 0 && imagePresets.length === 0 && (
+                      <button type="button" role="menuitem" className="ed-mi" onClick={() => void output('image')}>
+                        <Sparkles />
+                        <span>带图打开 AI 对话窗</span>
+                      </button>
+                    )}
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            </div>
+
             {/* 识别 ▾ */}
             <div className="ed-menu-anchor">
               <button
@@ -1736,6 +1905,24 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
               </AnimatePresence>
             </div>
 
+            {/* 标注 ▾: annotation tools stay folded until asked for */}
+            <button
+              type="button"
+              className={'ed-text' + (annotateOpen ? ' act' : '')}
+              aria-label="标注工具"
+              aria-expanded={annotateOpen}
+              disabled={!ready || busy}
+              onClick={() => {
+                closeMenus();
+                if (annotateOpen && tool !== 'text-select' && tool !== 'select') choose('text-select');
+                setAnnotateOpen(open => !open);
+              }}
+            >
+              <PenLine />
+              <span>标注</span>
+              {annotateOpen ? <ChevronUp /> : <ChevronDown />}
+            </button>
+
             {(inline || region) && <span className="ed-sep" />}
 
             {inline &&
@@ -1770,152 +1957,6 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
             )}
 
             <span className="ed-sep" />
-
-            {/* 保存 ▾ */}
-            <div className="ed-menu-anchor">
-              <span className="ed-split">
-                <button
-                  type="button"
-                  className="ed-text"
-                  data-tip={`另存副本 ${format.toUpperCase()}`}
-                  aria-label="保存"
-                  disabled={!ready || busy}
-                  onClick={() => void output('save')}
-                >
-                  <Download />
-                  <span>保存</span>
-                </button>
-                <button
-                  type="button"
-                  className="ed-caret"
-                  aria-label="保存格式与更多导出"
-                  aria-expanded={formatOpen}
-                  disabled={busy}
-                  onClick={() => {
-                    const next = !formatOpen;
-                    closeMenus();
-                    setFormatOpen(next);
-                  }}
-                >
-                  <ChevronDown />
-                </button>
-              </span>
-
-              <AnimatePresence>
-                {formatOpen && (
-                  <motion.div key="format-menu" className="ed-ink-menu ed-format-panel" role="menu" aria-label="保存与导出" {...dropdown(menuUp || up)}>
-                    <span className="ed-menu-label">保存格式</span>
-                    <Segmented
-                      label="保存格式"
-                      value={format}
-                      onChange={setFormat}
-                      options={screenshotOutputFormats.map(f => [f, f.toUpperCase()] as const)}
-                    />
-                    <span className="ed-menu-label">导出内容</span>
-                    <Segmented
-                      label="导出内容"
-                      value={contentMode ?? 'settings'}
-                      onChange={mode => setContentMode(mode === 'settings' ? undefined : mode)}
-                      options={[
-                        ['settings', '按设置'],
-                        ['result', '编辑结果'],
-                        ['original', '原图'],
-                        ['display', '显示效果']
-                      ]}
-                    />
-                    <div className="ed-msep" />
-                    {(
-                      [
-                        ['quick-save', '快速保存到默认目录'],
-                        ['copy-file', '复制为文件'],
-                        ['copy-path', '保存并复制路径']
-                      ] as const
-                    ).map(([action, label]) => (
-                      <button key={action} type="button" role="menuitem" className="ed-mi" onClick={() => void output(action)}>
-                        <span>{label}</span>
-                      </button>
-                    ))}
-                  </motion.div>
-                )}
-              </AnimatePresence>
-            </div>
-
-            <button
-              type="button"
-              className="ed-tool"
-              data-tip={state.pinId ? '更新贴图' : '钉为贴图'}
-              aria-label={state.pinId ? '更新贴图' : '钉为贴图'}
-              disabled={!ready || busy}
-              onClick={() => void output('pin')}
-            >
-              <Pin />
-            </button>
-
-            {/* 问 AI ▾ (B8B: Direct preset menu replacing old 图片预设 staging!) */}
-            <div className="ed-menu-anchor">
-              <button
-                type="button"
-                className={'ed-text' + (aiOpen ? ' act' : '')}
-                aria-label="问 AI"
-                aria-expanded={aiOpen}
-                disabled={!ready || busy}
-                onClick={() => {
-                  const next = !aiOpen;
-                  closeMenus();
-                  setAiOpen(next);
-                }}
-              >
-                <Sparkles />
-                <span>问 AI</span>
-                {aiOpen ? <ChevronUp /> : <ChevronDown />}
-              </button>
-
-              <AnimatePresence>
-                {aiOpen && (
-                  <motion.div key="ai-menu" className="ed-ink-menu ed-ai-menu" role="menu" aria-label="问 AI 预设" {...dropdown(menuUp || up)}>
-                    {chatPresets.length > 0 && (
-                      <>
-                        <div className="ed-mh">对话预设 · 带图进 AI 小窗</div>
-                        {chatPresets.map(p => (
-                          <button key={p.id} type="button" role="menuitem" className="ed-mi" onClick={() => void output('image', p.id)}>
-                            <Badge target={p.target} dark />
-                            <span>{p.name}</span>
-                            <span className="ed-mi-r">{presetTargetLabels[p.target]}</span>
-                          </button>
-                        ))}
-                      </>
-                    )}
-                    {imagePresets.length > 0 && (
-                      <>
-                        {chatPresets.length > 0 && <div className="ed-msep" />}
-                        <div className="ed-mh">生图预设 · 作为参考图进生图窗</div>
-                        {imagePresets.map(p => (
-                          <button key={p.id} type="button" role="menuitem" className="ed-mi" onClick={() => void output('image', p.id)}>
-                            <ImageIcon />
-                            <span>{p.name}</span>
-                            <span className="ed-mi-r mono">API</span>
-                          </button>
-                        ))}
-                      </>
-                    )}
-                    {chatPresets.length === 0 && imagePresets.length === 0 && (
-                      <button type="button" role="menuitem" className="ed-mi" onClick={() => void output('image')}>
-                        <Sparkles />
-                        <span>带图打开 AI 对话窗</span>
-                      </button>
-                    )}
-                  </motion.div>
-                )}
-              </AnimatePresence>
-            </div>
-
-            <span className="ed-sep" />
-
-            {/* Primary solid clay CTA: 复制 */}
-            <button type="button" className="ed-primary" disabled={!ready || busy} onClick={() => void output('copy')}>
-              <Copy />
-              <span>复制</span>
-            </button>
 
             <button
               type="button"

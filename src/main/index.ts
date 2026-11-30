@@ -790,7 +790,7 @@ async function triggerFastText(text: string, anchorRect?: CaptureRect) {
   }
   capture.suppress();
   actionBar.hide();
-  island.translator.open(text, 0);
+  island.translator.open(text, 0, undefined, { origin: 'ocr' });
 }
 
 function appendNoteText(text: string, sourceApp?: string) {
@@ -870,6 +870,7 @@ function editorPresetList(): EditorPresetSummary[] {
       name: p.name,
       kind: p.kind === 'image' ? 'image' : 'chat',
       target: p.target,
+      recipient: p.target === 'api' ? media.service.connections().find(c => c.id === p.connectionId)?.name || 'API 对话' : p.target === 'chatgpt' ? 'ChatGPT' : 'Gemini',
       mode: p.mode,
       needsSelection: p.needsSelection
     }));
@@ -1525,6 +1526,28 @@ function installIPC() {
     screenshots.deleteRegionPreset(id);
     publish();
   });
+  ipcMain.handle('shell:launcher-permissions', event => {
+    assertLocal(event);
+    return { accessibility: systemPreferences.isTrustedAccessibilityClient(false), screen: systemPreferences.getMediaAccessStatus('screen') === 'granted' };
+  });
+  ipcMain.handle('shell:screen-permission', async event => {
+    assertLocal(event);
+    if (systemPreferences.getMediaAccessStatus('screen') === 'granted' || await nativeAx().requestScreen()) return true;
+    await shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture');
+    return false;
+  });
+  ipcMain.handle('shell:try-selection', (event, text: string) => {
+    assertLocal(event);
+    if (typeof text !== 'string' || !text.trim() || text.length > 4096) throw Error('请先选中示例中的一段文字');
+    const { x, y } = screen.getCursorScreenPoint();
+    actionBar.show({ text, sourceApp: 'Lasso', anchor: { x, y, width: 0, height: 0 } });
+  });
+  ipcMain.handle('shell:try-screenshot', async event => {
+    assertLocal(event);
+    const image = await win.webContents.capturePage();
+    if (image.isEmpty()) throw Error('无法读取小窗示例，请重试');
+    await screenshots.openImage(image);
+  });
   ipcMain.handle('shell:screenshot', async (event, mode: EfficiencyCaptureMode, delay: CaptureDelay = 0) => {
     assertLocal(event);
     if ((mode === 'repeat' || captureModes.includes(mode)) && [0, 3, 5, 10].includes(delay)) {
@@ -1831,6 +1854,7 @@ async function boot() {
       await screenshots.pins.create({ kind: 'text', text });
     },
     onAskAi: handleClipboardAskAi,
+    onOpenWriteback: () => actionBar?.focusWriteback(),
     onSendFilesToAi: sendFinderFilesToAi,
     mediaService: media.service,
     settings: () => state.settings,
@@ -1858,7 +1882,7 @@ async function boot() {
       writeText: (text, opts) => island.clipboardHistory.writeText(text, opts),
       replaceSelection: (selection, text) => island.clipboardHistory.replaceSelection(selection.sourceSelection, text),
       pin: pinImage,
-      toast: (text, badge) => island.toast(text, badge),
+      toast: (text, badge, severity) => island.toast(text, badge, severity, severity === 'error' ? 'reply' : undefined),
       appPrompts: () => state.settings.appPrompts,
       onTranslate: async selection => {
         capture?.suppress();
@@ -1888,12 +1912,13 @@ async function boot() {
       publish();
     },
     point => {
-      if (!actionBar.contains(point)) {
+      if (!actionBar.contains(point) && !actionBar.keepCardOnInput()) {
         actionBar.hide();
         if (!palette) clearSelection();
       }
     },
     () => {
+      if (actionBar.keepCardOnInput()) return;
       actionBar.hide();
       if (!palette) clearSelection();
     }
