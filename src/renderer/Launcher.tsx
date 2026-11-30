@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { ActionIcon, Check, ChevronDown, ChevronRight, ClipboardPaste, FolderOpen, Lock, Scan, SquareDashed, TextSelect, Sparkles, X, Zap } from './icons';
+import { ActionIcon, Check, ChevronDown, ChevronRight, ClipboardPaste, FolderOpen, Lock, Scan, SquareDashed, TextSelect, NewChat, X, Zap } from './icons';
 import { presetIconFor, presetTargetLabels as targetLabels, type ShellState, type Target } from '../shared/contracts';
 import { isValidShortcut, type GlobalActionId } from '../shared/shortcuts';
 import { collapse } from './motion';
@@ -323,7 +323,7 @@ export function Launcher({ state, openPermission }: { state: ShellState; openPer
               </AnimatePresence>
             </div>
             <div className="l-try">
-              {entryHead('chat', <Sparkles size={16} />, '开始对话', '从这里打开一个新对话', null)}
+              {entryHead('chat', <NewChat size={16} />, '开始对话', '从这里打开一个新对话', null)}
               {open === 'chat' && (
                 <div className="l-try-body">
                   {targets.map((target, i) => (
