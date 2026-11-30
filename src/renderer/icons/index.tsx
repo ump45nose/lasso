@@ -71,6 +71,7 @@ import {
   LockOpen as LLockOpen,
   Mail as LMail,
   Maximize2 as LMaximize2,
+  MessageSquarePlus as LMessageSquarePlus,
   MessageCircle as LMessageCircle,
   Mic as LMic,
   Minimize2 as LMinimize2,
@@ -199,6 +200,7 @@ function make(name: string, Lucide: LucideIcon, body: JSX.Element): IconComponen
 
 export const X = make('X', LX, generalSketches.X);
 export const Check = make('Check', LCheck, generalSketches.Check);
+export const NewChat = make('NewChat', LMessageSquarePlus, generalSketches.NewChat);
 export const Plus = make('Plus', LPlus, generalSketches.Plus);
 export const Minus = make('Minus', LMinus, generalSketches.Minus);
 export const ChevronDown = make('ChevronDown', LChevronDown, generalSketches.ChevronDown);

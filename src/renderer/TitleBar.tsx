@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { Maximize2, Minimize2, Pin, Plus, Search, X } from './icons';
+import { Maximize2, Minimize2, NewChat, Pin, Plus, Search, X } from './icons';
 import { targetLabels, type ShellState } from '../shared/contracts';
 import { BrandMark } from './BrandMark';
 import { Badge, taskDot, taskStatus } from './targets';
@@ -73,7 +73,9 @@ export function TitleBar({ state }: { state: ShellState }) {
                     onKeyDown={event => navigate(event, task.id)}
                   >
                     <span className={'dot ' + taskDot(task)} aria-label={status} />
-                    <Badge target={task.target} />
+                    {task.target === 'api' && task.title === '新对话'
+                      ? <NewChat size={15} className="l-badge" aria-label="API 新对话" />
+                      : <Badge target={task.target} />}
                     <span className="l-tab-title">{task.title}</span>
                   </button>
                   <button
