@@ -231,6 +231,7 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
   const shortcuts: EditorShortcutMap & Partial<Record<Tool, string>> = { ...defaultEditorShortcuts(), ...state.editorShortcuts };
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const editorRoot = useRef<HTMLElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const textRef = useRef<HTMLDivElement>(null);
   const engine = useRef<AnnotationEditor | null>(null);
@@ -441,6 +442,7 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
       window.screenshot.ready(state.id, state.editId);
       return;
     }
+    editorRoot.current?.focus({ preventScroll: true });
     // Give the committed crop and backdrop a paint before main requests their composited frame.
     let pending = requestAnimationFrame(() => {
       pending = requestAnimationFrame(() => window.screenshot.ready(state.id, state.editId));
@@ -1250,6 +1252,8 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
 
   return (
     <section
+      ref={editorRoot}
+      tabIndex={region ? -1 : undefined}
       onDoubleClick={e => {
         if (
           !contentPointer(e.target) ||
