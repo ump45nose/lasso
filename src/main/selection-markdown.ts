@@ -3,6 +3,7 @@ import TurndownService from 'turndown';
 import { gfm } from 'turndown-plugin-gfm';
 import type { NativeAx } from './native-ax';
 import { normalizeTranslationMarkdown } from '../shared/translation-markdown';
+import { withClipboardAccess } from './clipboard-access';
 
 const converter = new TurndownService({ headingStyle: 'atx', bulletListMarker: '-', codeBlockStyle: 'fenced' });
 converter.use(gfm);
@@ -84,6 +85,10 @@ async function snapshotClipboard(items: ClipboardItem[]): Promise<ClipboardItem[
 
 /** Explicit translation only: copy the selected rich text and restore every clipboard format. */
 export async function readSelectionMarkdown(pid: number, ax: Partial<NativeAx>): Promise<string | null> {
+  return withClipboardAccess(() => readSelectionMarkdownUnlocked(pid, ax));
+}
+
+async function readSelectionMarkdownUnlocked(pid: number, ax: Partial<NativeAx>): Promise<string | null> {
   const before = ax.pasteboardMeta?.();
   if (!before || before.concealed || !ax.copySelectionToProcess) return null;
 

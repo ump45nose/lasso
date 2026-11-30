@@ -10,6 +10,7 @@ import type { MediaService } from './media-service';
 import { createIslandWindow } from './island-window';
 import { nativeAx, type NativeAx } from './native-ax';
 import { readClipboardMarkdown, selectionMarkdown } from './selection-markdown';
+import { captureSelectionSource, type SelectionSource } from './selection-replacement';
 
 const WIN_W = 540, WIN_H = 440, MIN_W = 500, MAX_W = 700, MIN_H = 340;
 const LANGUAGES: Record<TranslationLang, string> = { auto: '自动互译', zh: '简体中文', en: '英语', ja: '日语', ko: '韩语', fr: '法语', de: '德语' };
@@ -463,6 +464,8 @@ export interface TranslatorPanelDeps {
   saveTranslation?: (settings: TranslationSettings) => void | Promise<void>;
   openSettings?: (section?: SettingsSection) => void;
   writeText?: (text: string, options?: { transient?: boolean }) => void | Promise<void>;
+  replaceSelection: (source: SelectionSource | undefined, text: string) => Promise<void>;
+  notice?: (text: string) => void;
   pinText: (text: string, title?: string) => Promise<void>;
   noteText: (text: string) => void | Promise<void>;
   ax?: Partial<NativeAx>;
@@ -482,7 +485,8 @@ export class TranslatorPanel {
   private readonly ax: Partial<NativeAx>;
   private requestId = 0;
   private controller: AbortController | null = null;
-  private targetPid = 0;
+  private sourceSelection: SelectionSource | undefined;
+  private replacing = false;
   private quitting = false;
 
   constructor(fonts: TranslatorWindowState['fonts'], private readonly deps: TranslatorPanelDeps) {
@@ -517,7 +521,7 @@ export class TranslatorPanel {
         this.close();
       }
     });
-    this.window.on('blur', () => { if (!this.state.pinnedOnTop) this.close(); });
+    this.window.on('blur', () => { if (!this.state.pinnedOnTop && !this.replacing) this.close(); });
     this.window.webContents.on('before-input-event', (event, input) => {
       if (input.type === 'keyDown' && (input.key === 'Escape' || (input.meta && input.key.toLowerCase() === 'w'))) {
         event.preventDefault();
@@ -551,15 +555,12 @@ export class TranslatorPanel {
 
   snapshot(): TranslatorWindowState { return structuredClone(this.state); }
 
-  open(text?: string, sourcePid?: number) {
+  open(text?: string, sourcePid?: number, sourceSelection?: SelectionSource) {
     if (this.window.isDestroyed()) return;
-    if (!this.state.open || sourcePid !== undefined) {
-      const pid = sourcePid ?? this.ax.frontmostApp?.().pid ?? 0;
-      this.targetPid = Number.isInteger(pid) && pid > 0 && pid !== process.pid ? pid : 0;
-    }
     const hasSelectionText = typeof text === 'string' && text.trim().length > 0;
+    this.sourceSelection = sourceSelection ?? (sourcePid && hasSelectionText ? captureSelectionSource(sourcePid, text!, this.ax) : undefined);
     this.state.fromSelection = hasSelectionText;
-    this.state.canReplace = hasSelectionText && this.targetPid > 0 && Boolean(this.ax.pasteToProcess);
+    this.state.canReplace = hasSelectionText && Boolean(this.sourceSelection && this.ax.pasteToSelection);
     this.state.open = true;
     this.refreshConnection();
     const cursor = screen.getCursorScreenPoint(), area = screen.getDisplayNearestPoint(cursor).workArea;
@@ -685,7 +686,7 @@ export class TranslatorPanel {
     this.publish();
   }
 
-  async act(action: 'copy' | 'replace' | 'pin' | 'note', text: string): Promise<{ error: string | null }> {
+  async act(action: 'copy' | 'replace' | 'pin' | 'note', text: string): Promise<{ error: string | null; message?: string }> {
     try {
       if (typeof text !== 'string' || !text.trim() || text.length > 1_000_000) throw Error('没有可操作的译文');
       if (action === 'copy') {
@@ -694,16 +695,12 @@ export class TranslatorPanel {
         if (!this.state.pinnedOnTop) this.close();
       } else if (action === 'replace') {
         if (!this.state.canReplace) throw Error('没有可替换的原应用选区');
-        const previous = await Promise.resolve(clipboard.readText());
-        if (this.deps.writeText) await this.deps.writeText(text, { transient: true });
-        else clipboard.writeText(text);
+        this.replacing = true;
+        await this.deps.replaceSelection(this.sourceSelection, text);
         this.close();
-        if (!this.ax.pasteToProcess?.(this.targetPid)) throw Error('未能回贴到原应用，请检查辅助功能权限');
-        setTimeout(() => {
-          void Promise.resolve(clipboard.readText()).then(current => {
-            if (current === text && this.deps.writeText) void this.deps.writeText(previous, { transient: true });
-          });
-        }, 280);
+        const message = '已向原选区发送粘贴，请在原应用确认';
+        this.deps.notice?.(message);
+        return { error: null, message };
       } else if (action === 'pin') {
         await this.deps.pinText(text, '翻译');
       } else if (action === 'note') {
@@ -713,8 +710,12 @@ export class TranslatorPanel {
       }
       return { error: null };
     } catch (error) {
+      if (action === 'replace' && this.replacing && !this.window.isDestroyed()) {
+        this.window.show();
+        this.window.focus();
+      }
       return { error: error instanceof Error ? error.message : String(error) };
-    }
+    } finally { this.replacing = false; }
   }
 
   updateSettings(settings: Settings) {

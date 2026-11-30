@@ -13,6 +13,7 @@ import { createIslandWindow } from './island-window';
 import { nativeAx, type NativeAx } from './native-ax';
 import { readSelectionMarkdown, selectionMarkdown } from './selection-markdown';
 import { withClipboardAccess } from './clipboard-access';
+import { replaceSelectedText, type SelectionSource } from './selection-replacement';
 
 const WIN_W = 708, WIN_H = 508;
 const SENSITIVE_APPS = /^(?:com\.agilebits\.onepassword(?:[0-9]|\.|$)|com\.1password(?:\.|$)|com\.bitwarden(?:\.|$)|com\.apple\.Passwords$|com\.apple\.keychainaccess$|org\.keepassxc\.keepassxc$|com\.lastpass(?:\.|$)|com\.keepassx(?:\.|$))/i;
@@ -121,6 +122,14 @@ export class ClipboardHistoryPanel {
     ++this.writing;
     try { return await readSelectionMarkdown(pid, this.ax); }
     finally { this.ignoreCurrentCopy(); --this.writing; }
+  }
+
+  async replaceSelection(source: SelectionSource | undefined, text: string): Promise<void> {
+    ++this.writing;
+    try {
+      const restoredCount = await replaceSelectedText(source, text, this.ax);
+      if (restoredCount !== undefined) this.changeCount = restoredCount;
+    } finally { --this.writing; }
   }
 
   private retained(entries: ClipboardEntry[]): ClipboardEntry[] {

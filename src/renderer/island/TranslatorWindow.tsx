@@ -176,7 +176,7 @@ export function TranslatorWindow() {
       setActError(null);
       const res = await window.island.translatorAct(action, state.translatedText);
       if (res.error) setActError(res.error);
-      else flashNotice(okMsg);
+      else flashNotice(res.message || okMsg);
     },
     [flashNotice, state?.translatedText]
   );

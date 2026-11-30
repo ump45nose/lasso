@@ -177,6 +177,177 @@ static napi_value activateProcess(napi_env e, napi_callback_info info) {
   return result;
 }
 
+struct SelectionSource {
+  std::string token;
+  pid_t pid = 0;
+  AXUIElementRef element = nullptr, window = nullptr;
+  CFStringRef text = nullptr;
+  CFRange range = CFRangeMake(0, 0);
+};
+static std::vector<SelectionSource> g_selection_sources;
+static uint64_t g_selection_sequence = 0;
+
+static void releaseSelectionSource(SelectionSource& source) {
+  if (source.element) CFRelease(source.element);
+  if (source.window) CFRelease(source.window);
+  if (source.text) CFRelease(source.text);
+}
+
+static bool readSelectionSource(pid_t pid, SelectionSource& out) {
+  if (!AXIsProcessTrusted() || pid <= 0 || pid == getpid() ||
+      NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid) return false;
+  AXUIElementRef app = AXUIElementCreateApplication(pid);
+  AXUIElementSetMessagingTimeout(app, 0.08f);
+  CFTypeRef element = nullptr, window = nullptr, text = nullptr, range = nullptr;
+  bool ok = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute, &element) == kAXErrorSuccess && element &&
+    CFGetTypeID(element) == AXUIElementGetTypeID() &&
+    AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute, &window) == kAXErrorSuccess && window &&
+    CFGetTypeID(window) == AXUIElementGetTypeID();
+  if (ok) {
+    AXUIElementSetMessagingTimeout((AXUIElementRef)element, 0.08f);
+    ok = AXUIElementCopyAttributeValue((AXUIElementRef)element, kAXSelectedTextAttribute, &text) == kAXErrorSuccess && text &&
+      CFGetTypeID(text) == CFStringGetTypeID() && CFStringGetLength((CFStringRef)text) > 0 &&
+      AXUIElementCopyAttributeValue((AXUIElementRef)element, kAXSelectedTextRangeAttribute, &range) == kAXErrorSuccess && range &&
+      CFGetTypeID(range) == AXValueGetTypeID() &&
+      AXValueGetValue((AXValueRef)range, (AXValueType)kAXValueCFRangeType, &out.range) && out.range.length > 0;
+  }
+  if (ok) {
+    out.pid = pid;
+    out.element = (AXUIElementRef)element;
+    out.window = (AXUIElementRef)window;
+    out.text = (CFStringRef)text;
+  } else {
+    if (element) CFRelease(element);
+    if (window) CFRelease(window);
+    if (text) CFRelease(text);
+  }
+  if (range) CFRelease(range);
+  CFRelease(app);
+  return ok;
+}
+
+static napi_value captureSelectionSource(napi_env e, napi_callback_info info) {
+  size_t count = 1;
+  napi_value args[1], result;
+  napi_get_cb_info(e, info, &count, args, nullptr, nullptr);
+  napi_get_null(e, &result);
+  int32_t pid = 0;
+  if (count != 1 || napi_get_value_int32(e, args[0], &pid) != napi_ok) return result;
+  @autoreleasepool {
+    SelectionSource source;
+    if (!readSelectionSource(pid, source)) return result;
+    source.token = std::to_string(++g_selection_sequence);
+    if (g_selection_sources.size() >= 32) {
+      releaseSelectionSource(g_selection_sources.front());
+      g_selection_sources.erase(g_selection_sources.begin());
+    }
+    g_selection_sources.push_back(source);
+    napi_create_object(e, &result);
+    napi_value token, text;
+    napi_create_string_utf8(e, source.token.c_str(), NAPI_AUTO_LENGTH, &token);
+    NSString* value = (__bridge NSString*)source.text;
+    napi_create_string_utf8(e, value.UTF8String, NAPI_AUTO_LENGTH, &text);
+    napi_set_named_property(e, result, "token", token);
+    napi_set_named_property(e, result, "text", text);
+  }
+  return result;
+}
+
+static NSArray<NSPasteboardItem*>* g_replacement_clipboard = nil;
+static NSInteger g_replacement_clipboard_count = -1;
+static NSString* g_replacement_clipboard_marker = nil;
+
+static bool restoreReplacementClipboardAt(NSInteger expected) {
+  NSPasteboard* board = NSPasteboard.generalPasteboard;
+  if (g_replacement_clipboard_count != expected) return false;
+  bool restored = true;
+  if (board.changeCount == expected && [[board stringForType:@"org.lasso.replacement"] isEqualToString:g_replacement_clipboard_marker]) {
+    [board clearContents];
+    if (g_replacement_clipboard.count) restored = [board writeObjects:g_replacement_clipboard];
+  }
+  g_replacement_clipboard = nil;
+  g_replacement_clipboard_count = -1;
+  g_replacement_clipboard_marker = nil;
+  return restored;
+}
+
+static napi_value restoreReplacementClipboard(napi_env e, napi_callback_info info) {
+  size_t count = 1;
+  napi_value args[1];
+  int64_t expected = -1;
+  napi_get_cb_info(e, info, &count, args, nullptr, nullptr);
+  if (count != 1 || napi_get_value_int64(e, args[0], &expected) != napi_ok) return number(e, -2);
+  NSPasteboard* board = NSPasteboard.generalPasteboard;
+  bool owned = board.changeCount == expected && [[board stringForType:@"org.lasso.replacement"] isEqualToString:g_replacement_clipboard_marker];
+  if (!restoreReplacementClipboardAt(expected)) return number(e, -2);
+  return number(e, owned ? board.changeCount : -1);
+}
+
+/** Snapshot every format, check selection, write and dispatch in one native call. */
+static napi_value pasteToSelection(napi_env e, napi_callback_info info) {
+  size_t count = 4;
+  napi_value args[4];
+  napi_get_cb_info(e, info, &count, args, nullptr, nullptr);
+  int32_t pid = 0;
+  int64_t expectedCount = -1;
+  char token[64] = {};
+  size_t length = 0, textLength = 0;
+  if (count != 4 || napi_get_value_int32(e, args[0], &pid) != napi_ok ||
+      napi_get_value_string_utf8(e, args[1], token, sizeof(token), &length) != napi_ok || length >= sizeof(token) - 1 ||
+      napi_get_value_string_utf8(e, args[2], nullptr, 0, &textLength) != napi_ok || !textLength || textLength > 4000000 ||
+      napi_get_value_int64(e, args[3], &expectedCount) != napi_ok) return number(e, -1);
+  std::string text(textLength + 1, '\0');
+  napi_get_value_string_utf8(e, args[2], text.data(), text.size(), &textLength);
+  @autoreleasepool {
+    auto found = std::find_if(g_selection_sources.begin(), g_selection_sources.end(), [&](const SelectionSource& item) { return item.pid == pid && item.token == token; });
+    SelectionSource current;
+    if (found == g_selection_sources.end() || !readSelectionSource(pid, current)) return number(e, -1);
+    bool matches = CFEqual(found->window, current.window) && CFEqual(found->element, current.element) &&
+      CFEqual(found->text, current.text) && found->range.location == current.range.location && found->range.length == current.range.length;
+    releaseSelectionSource(current);
+    if (!matches) return number(e, -1);
+    NSPasteboard* board = NSPasteboard.generalPasteboard;
+    if (board.changeCount != expectedCount || g_replacement_clipboard_count >= 0) return number(e, -1);
+    NSMutableArray<NSPasteboardItem*>* snapshot = [NSMutableArray array];
+    for (NSPasteboardItem* item in board.pasteboardItems) {
+      NSPasteboardItem* copy = [[NSPasteboardItem alloc] init];
+      for (NSPasteboardType type in item.types) {
+        NSData* data = [item dataForType:type];
+        if (!data || ![copy setData:data forType:type]) return number(e, -1);
+      }
+      [snapshot addObject:copy];
+    }
+    if (board.changeCount != expectedCount) return number(e, -1);
+    CGEventRef down = CGEventCreateKeyboardEvent(nullptr, 9, true), up = CGEventCreateKeyboardEvent(nullptr, 9, false);
+    if (!down || !up) {
+      if (down) CFRelease(down);
+      if (up) CFRelease(up);
+      return number(e, -1);
+    }
+    g_replacement_clipboard = snapshot;
+    g_replacement_clipboard_marker = NSUUID.UUID.UUIDString;
+    NSPasteboardItem* replacement = [[NSPasteboardItem alloc] init];
+    [replacement setString:[NSString stringWithUTF8String:text.c_str()] forType:NSPasteboardTypeString];
+    [replacement setString:g_replacement_clipboard_marker forType:@"org.lasso.replacement"];
+    [board clearContents];
+    bool written = [board writeObjects:@[replacement]];
+    g_replacement_clipboard_count = board.changeCount;
+    if (written && [[board stringForType:@"org.lasso.replacement"] isEqualToString:g_replacement_clipboard_marker] &&
+        NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == pid) {
+      CGEventSetFlags(down, kCGEventFlagMaskCommand);
+      CGEventSetFlags(up, kCGEventFlagMaskCommand);
+      CGEventPostToPid(pid, down);
+      CGEventPostToPid(pid, up);
+    } else {
+      restoreReplacementClipboardAt(g_replacement_clipboard_count);
+      written = false;
+    }
+    CFRelease(down);
+    CFRelease(up);
+    return number(e, written ? g_replacement_clipboard_count : -1);
+  }
+}
+
 static napi_value pasteboardRich(napi_env e, napi_callback_info) {
   napi_value result, textVal, htmlVal;
   napi_create_object(e, &result);
@@ -1983,6 +2154,9 @@ static napi_value init(napi_env e,napi_value exports){
     {"pasteboardRich",nullptr,pasteboardRich,nullptr,nullptr,nullptr,napi_default,nullptr},
     {"activateProcess",nullptr,activateProcess,nullptr,nullptr,nullptr,napi_default,nullptr},
     {"pasteToProcess",nullptr,pasteToProcess,nullptr,nullptr,nullptr,napi_default,nullptr},
+    {"captureSelectionSource",nullptr,captureSelectionSource,nullptr,nullptr,nullptr,napi_default,nullptr},
+    {"pasteToSelection",nullptr,pasteToSelection,nullptr,nullptr,nullptr,napi_default,nullptr},
+    {"restoreReplacementClipboard",nullptr,restoreReplacementClipboard,nullptr,nullptr,nullptr,napi_default,nullptr},
     {"copySelectionToProcess",nullptr,copySelectionToProcess,nullptr,nullptr,nullptr,napi_default,nullptr},
     {"startCopyWatch",nullptr,startCopyWatch,nullptr,nullptr,nullptr,napi_default,nullptr},
     {"stopCopyWatch",nullptr,stopCopyWatch,nullptr,nullptr,nullptr,napi_default,nullptr},

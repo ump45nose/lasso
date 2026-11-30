@@ -1,4 +1,4 @@
-import { BrowserWindow, clipboard, ipcMain, screen } from 'electron';
+import { BrowserWindow, ipcMain, screen } from 'electron';
 import type { IpcMainEvent, IpcMainInvokeEvent, NativeImage } from 'electron';
 import { join } from 'node:path';
 import { fromMainFrame, sealLocal } from './ipc';
@@ -29,7 +29,7 @@ export interface ActionBarFastCallbacks {
     onDelta: (text: string, firstTokenMs: number) => void
   ): Promise<{ text: string; model: string; firstTokenMs: number }>;
   writeText(text: string, options?: { transient?: boolean }): Promise<void>;
-  paste(): void;
+  replaceSelection(selection: SelectionContext, text: string): Promise<void>;
   pin(image: NativeImage): Promise<void>;
   toast(text: string, badge?: string): void;
   appPrompts(): AppPrompt[];
@@ -247,19 +247,13 @@ export class ActionBar {
 
     ipcMain.handle('bar:fast-replace', async (event, text: string) => {
       check(event);
-      if (typeof text === 'string' && text.trim()) {
-        const previous = await Promise.resolve(clipboard.readText());
-        await this.fast.writeText(text);
+      try {
+        if (!this.selection || typeof text !== 'string' || !text.trim()) throw Error('没有可回贴的原选区或结果');
+        await this.fast.replaceSelection(this.selection, text);
         this.hide(true);
-        setTimeout(() => {
-          this.fast.paste();
-          this.fast.toast('已替换选中文本', '↵');
-          setTimeout(() => {
-            void Promise.resolve(clipboard.readText()).then(current => {
-              if (current === text) void this.fast.writeText(previous, { transient: true });
-            });
-          }, 280);
-        }, 60);
+        this.fast.toast('已向原选区发送粘贴，请在原应用确认', '↵');
+      } catch (error) {
+        this.fast.toast(error instanceof Error ? error.message : String(error));
       }
     });
 

@@ -179,6 +179,8 @@ export interface SelectionContext {
   text: string;
   sourceApp: string;
   sourcePid?: number;
+  /** Native identity of the original window, input and selected range. */
+  sourceSelection?: { pid: number; token: string };
   anchor: { x: number; y: number; width: number; height: number };
 }
 export interface CaptureStatus { status: 'active' | 'paused' | 'permission' | 'error'; message: string }
@@ -671,7 +673,7 @@ export interface IslandAPI {
   readTranslatorClipboard(): Promise<string>;
   htmlToMarkdown(text: string, html: string): Promise<string>;
   setTranslatorPinned(pinned: boolean): Promise<void>;
-  translatorAct(action: 'copy' | 'replace' | 'pin' | 'note', text: string): Promise<{ error: string | null }>;
+  translatorAct(action: 'copy' | 'replace' | 'pin' | 'note', text: string): Promise<{ error: string | null; message?: string }>;
   resizeTranslator(size: { width?: number; height: number }): void;
   closeTranslator(): void;
   onTranslatorState(callback: (state: TranslatorWindowState) => void): () => void;

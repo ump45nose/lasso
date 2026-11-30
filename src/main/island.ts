@@ -663,6 +663,8 @@ export class NotchIsland {
       saveTranslation: next => callbacks.saveTranslation(next),
       openSettings: section => callbacks.openSettings ? callbacks.openSettings(section) : callbacks.onQuickAction('open-settings'),
       writeText: (text, options) => this.clipboardHistory.writeText(text, options),
+      replaceSelection: (source, text) => this.clipboardHistory.replaceSelection(source, text),
+      notice: text => this.toast(text),
       pinText: callbacks.onPinText,
       noteText: text => this.notes.appendScratchpad(text, '翻译'),
       ax: this.ax
@@ -1164,7 +1166,7 @@ export class NotchIsland {
       try { text = await this.clipboardHistory.selectionMarkdown(targetPid) ?? text; }
       catch { console.warn('未能读取划词原文的格式，使用所选文字'); }
     }
-    this.translator.open(text, targetPid || undefined);
+    this.translator.open(text, targetPid || undefined, selection.sourceSelection);
   }
 
   private translateCopy() {
@@ -1295,10 +1297,6 @@ export class NotchIsland {
     const [x, y, w, h, label] = rects[slot];
     const moved = this.ax.snapWindow?.(x, y, w, h);
     this.toast(moved ? `已调整窗口：${label}` : '未能调整窗口，请检查辅助功能权限及前台窗口', '分屏');
-  }
-
-  pasteSelection(): void {
-    this.ax.paste?.();
   }
 
   toast(text: string, badge?: string) {

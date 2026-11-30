@@ -14,6 +14,10 @@ export interface NativeAx {
   pasteboardRich(): { text: string; html: string };
   activateProcess(pid: number): boolean;
   pasteToProcess(pid: number): boolean;
+  captureSelectionSource(pid: number): { token: string; text: string } | null;
+  pasteToSelection(pid: number, token: string, text: string, expectedClipboardCount: number): number;
+  /** Restored changeCount, -1 for a newer external copy, or -2 on failure. */
+  restoreReplacementClipboard(changeCount: number): number;
   copySelectionToProcess(pid: number, forceKey?: boolean): boolean;
   startCopyWatch(cb: (event: { doubleCopy: boolean; timestamp: number }) => void): void;
   stopCopyWatch(): void;

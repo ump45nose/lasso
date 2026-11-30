@@ -5,6 +5,7 @@ import type { KeystrokeCue, MouseClickCue } from '../shared/recording';
 import type { CaptureStatus, SelectionContext, Settings } from '../shared/contracts';
 import type { IgnoredAppRule, IgnoredAppScope } from '../shared/shortcuts';
 import { nativeAx } from './native-ax';
+import { captureSelectionSource } from './selection-replacement';
 
 export function ignoresApplication(rules: IgnoredAppRule[], bundleId: string, scope: IgnoredAppScope) {
   return rules.some(rule => rule.enabled && rule.bundleId === bundleId && rule.scopes.includes(scope));
@@ -132,7 +133,8 @@ export class SelectionCapture {
     }
     const front = process.env.LASSO_DATA_ROOT ? undefined : nativeAx().frontmostApp?.();
     const sourcePid = front && front.pid > 0 && front.pid !== process.pid ? front.pid : undefined;
-    this.onSelection({ text: data.text, sourceApp: data.programName, sourcePid, anchor });
+    const sourceSelection = sourcePid ? captureSelectionSource(sourcePid, data.text, nativeAx()) : undefined;
+    this.onSelection({ text: data.text, sourceApp: data.programName, sourcePid, sourceSelection, anchor });
   }
   current() {
     if (this.inputs.size || this.disposed) return;

@@ -1856,7 +1856,7 @@ async function boot() {
     {
       stream: (input, onDelta) => media.service.streamChat(input, onDelta),
       writeText: (text, opts) => island.clipboardHistory.writeText(text, opts),
-      paste: () => island.pasteSelection(),
+      replaceSelection: (selection, text) => island.clipboardHistory.replaceSelection(selection.sourceSelection, text),
       pin: pinImage,
       toast: (text, badge) => island.toast(text, badge),
       appPrompts: () => state.settings.appPrompts,
