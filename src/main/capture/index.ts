@@ -669,6 +669,7 @@ export class CaptureManager {
   }
   private configureResult(){
     const win=this.win!,s=this.state!;win.hide();this.presented=false;
+    this.native.setInlinePresentation(win.getNativeWindowHandle(),s.presentation==='inline');
     if(s.presentation==='inline'){this.configureOverlay();return;}
     setWindowPresence(win,true);
     const display=screen.getAllDisplays().find(d=>d.id===this.displayId)??screen.getDisplayNearestPoint(screen.getCursorScreenPoint()),area=display.workArea;

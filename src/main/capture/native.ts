@@ -17,6 +17,7 @@ export interface NativeCapture {
   show(options: { frameId: string; session: string; mode: 'rect'|'area'|'window'|'scroll'; windows: CaptureWindow[]; candidates: RegionCandidate[]; fixedSize?:{width:number;height:number}; displayId?: number; allowDisplaySwitch?: boolean }): void;
   update(options: { session: string; candidates?: RegionCandidate[]; message?: string; resume?: boolean }): void;
   hide(): void; focus(): void; release(id: string): void; invalidate(): void;
+  setInlinePresentation(handle: Buffer, inline: boolean): void;
   windowID(handle: Buffer): number;
   snapshot(): { visible: number; focused: number; frameCount: number; windowId: number; session: string; mode: string; selection: CaptureRect; bounds: CaptureRect; color: string; position: string; loupe: CaptureRect; loupePicture: CaptureRect; loupeCenter: CaptureRect; colorBounds: CaptureRect; colorTextWidth: number; showCrosshair: number; crosshairVisible: number; showLoupeGrid: number; loupeGridVisible: number; loupeGrid: CaptureRect; loupeGridStep: number; loupeGridOffset: number; loupeGridLineWidth: number; loupeRasterScale: number; loupeMagnification: number; loupeColorFormat: string };
 }
