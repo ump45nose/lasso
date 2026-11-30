@@ -138,10 +138,26 @@ export class CaptureManager {
     ipcMain.handle('screenshot:start-scroll',(e,crop:CaptureRect)=>{assert(e);return result(async()=>{const c=this.state?.editableRegion;if(!c||!validPixelRegion(crop,c.sourceSize))throw Error('无效的滚动选区');await this.startScroll(regionPoints(crop,c.display.bounds,c.sourceSize));});});
     ipcMain.handle('screenshot:save-region-preset',(e,p:RegionPreset)=>{assert(e);this.saveRegionPreset(p);const c=this.state?.editableRegion;if(c)this.regionsStore.place(p.id,{display:c.display,rect:regionPoints(c.currentCrop,c.display.bounds,c.sourceSize),kind:'rect'});});
 
-    ipcMain.on('screenshot:ready',(e,id:string,editId:string)=>{
-      if(!owns(e)||!this.win||this.state?.id!==id||this.state.editId!==editId)return;
+    ipcMain.on('screenshot:ready',async(e,id:string,editId:string)=>{
+      const win=this.win;
+      if(!owns(e)||!win||this.state?.id!==id||this.state.editId!==editId||this.presented)return;
+      if(this.state.editableRegion&&this.native.snapshot().visible){
+        // Wait for Chromium to supply a frame from the hidden editor before swapping windows.
+        try{
+          const frame=await win.webContents.capturePage({x:0,y:0,width:1,height:1},{stayHidden:true});
+          if(frame.isEmpty())throw Error('编辑器首帧为空');
+        }catch{
+          if(this.state?.editId===editId)this.native.update({session:id,message:'编辑器未能显示，请重试或取消'});
+          return;
+        }
+        if(this.win!==win||this.state?.editId!==editId||this.presented)return;
+      }
+      this.presented=true;
+      win.show();app.focus({steal:true});win.focus();this.native.hide();this.handoff=null;
       if(this.pendingCopy){this.pendingCopy=false;this.state.copyIntent=(this.state.copyIntent??0)+1;this.publish();}
-      if(!this.presented){this.presented=true;this.win.show();app.focus({steal:true});this.win.focus();this.native.hide();this.handoff=null;this.timing.editorReady=performance.now()-this.startedAt;this.timing.handoff=this.selectedAt?performance.now()-this.selectedAt:0;console.info('[capture-timing]',JSON.stringify(this.timing));const automatic=this.automaticReady;this.automaticReady=null;if(automatic)setImmediate(automatic);}
+      this.timing.editorReady=performance.now()-this.startedAt;this.timing.handoff=this.selectedAt?performance.now()-this.selectedAt:0;
+      console.info('[capture-timing]',JSON.stringify(this.timing));
+      const automatic=this.automaticReady;this.automaticReady=null;if(automatic)setImmediate(automatic);
     });
     ipcMain.handle('screenshot:pixels',async(e,request:{sessionId:string;frameId:string})=>{
       assert(e);const state=this.state;

@@ -437,8 +437,17 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
   }, []);
 
   useEffect(() => {
-    if (ready) window.screenshot.ready(state.id, state.editId);
-  }, [ready, error, state.id, state.editId]);
+    if (!ready) return;
+    if (!region) {
+      window.screenshot.ready(state.id, state.editId);
+      return;
+    }
+    // Give the committed crop and backdrop a paint before main requests their composited frame.
+    let pending = requestAnimationFrame(() => {
+      pending = requestAnimationFrame(() => window.screenshot.ready(state.id, state.editId));
+    });
+    return () => cancelAnimationFrame(pending);
+  }, [ready, Boolean(region), state.id, state.editId]);
 
   useEffect(
     () =>
