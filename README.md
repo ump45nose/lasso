@@ -4,6 +4,11 @@
 
 <h1 align="center">Lasso</h1>
 
+Lasso 是 Mac 上围绕截图和选中文字工作的工具。参考图可以钉在窗口上方。截图里的字可以拖选；在可编辑的原文中，选中一段、翻译，再把译文放回原来的位置。
+
+Lasso works with screenshots and text selections on Mac. Pin a reference above your windows, select words inside a screenshot, or translate a passage in an editable document and replace it in place.
+
+
 <p align="center"><b>不用切走，就在原地。</b><br>选中文字或截一张图，答案就出现在旁边。Mac 上的 AI 小窗。</p>
 
 <p align="center">
