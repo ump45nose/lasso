@@ -501,7 +501,32 @@ static napi_value encodePng(napi_env env,napi_callback_info info) {
  return promise;
 }
 struct PixelJob{napi_async_work work;napi_deferred promise;std::shared_ptr<Frame> frame;CGRect crop;size_t width=0,height=0,maxWidth=0;bool rgba=false;std::vector<unsigned char> bytes;};
-static void pixelsRun(napi_env,void*data){@autoreleasepool{auto*j=(PixelJob*)data;CGImageRef image=CGImageCreateWithImageInRect(j->frame->image,j->crop);j->width=CGImageGetWidth(image);j->height=CGImageGetHeight(image);if(j->maxWidth&&j->width>j->maxWidth){j->height=MAX(1,llround(j->height*(double)j->maxWidth/j->width));j->width=j->maxWidth;}j->bytes.resize(j->width*j->height*4);CGColorSpaceRef space=srgbColorSpace();CGContextRef ctx=CGBitmapContextCreate(j->bytes.data(),j->width,j->height,8,j->width*4,space,kCGBitmapByteOrder32Little|kCGImageAlphaPremultipliedFirst);CGContextDrawImage(ctx,CGRectMake(0,0,j->width,j->height),image);CGContextRelease(ctx);CGImageRelease(image);if(j->rgba)for(size_t i=0;i<j->bytes.size();i+=4){unsigned a=j->bytes[i+3],b=j->bytes[i],r=j->bytes[i+2];j->bytes[i]=a?MIN(255,r*255/a):0;j->bytes[i+1]=a?MIN(255,j->bytes[i+1]*255/a):0;j->bytes[i+2]=a?MIN(255,b*255/a):0;}}}
+static void pixelsRun(napi_env,void*data){@autoreleasepool{
+ auto*j=(PixelJob*)data;
+ CGImageRef image=CGImageCreateWithImageInRect(j->frame->image,j->crop);
+ j->width=CGImageGetWidth(image);j->height=CGImageGetHeight(image);
+ if(j->maxWidth&&j->width>j->maxWidth){j->height=MAX(1,llround(j->height*(double)j->maxWidth/j->width));j->width=j->maxWidth;}
+ j->bytes.resize(j->width*j->height*4);
+ CGColorSpaceRef space=srgbColorSpace();
+ CGBitmapInfo info=j->rgba?(kCGBitmapByteOrder32Big|kCGImageAlphaPremultipliedLast):(kCGBitmapByteOrder32Little|kCGImageAlphaPremultipliedFirst);
+ CGContextRef ctx=CGBitmapContextCreate(j->bytes.data(),j->width,j->height,8,j->width*4,space,info);
+ CGContextDrawImage(ctx,CGRectMake(0,0,j->width,j->height),image);
+ CGImageAlphaInfo alphaInfo=CGImageGetAlphaInfo(image);
+ CGContextRelease(ctx);CGImageRelease(image);
+ bool mayHaveTransparency=alphaInfo!=kCGImageAlphaNone&&alphaInfo!=kCGImageAlphaNoneSkipFirst&&alphaInfo!=kCGImageAlphaNoneSkipLast;
+ if(j->rgba&&mayHaveTransparency){
+  unsigned char*p=j->bytes.data();
+  const size_t n=j->bytes.size();
+  for(size_t i=0;i<n;i+=4){
+   unsigned a=p[i+3];
+   if(a==255)continue;
+   if(a==0){p[i]=p[i+1]=p[i+2]=0;continue;}
+   p[i]=MIN(255u,p[i]*255u/a);
+   p[i+1]=MIN(255u,p[i+1]*255u/a);
+   p[i+2]=MIN(255u,p[i+2]*255u/a);
+  }
+ }
+}}
 static void pixelsDone(napi_env e,napi_status status,void*data){auto*j=(PixelJob*)data;napi_value out;napi_create_object(e,&out);set(e,out,"width",j->width);set(e,out,"height",j->height);napi_value buffer;napi_create_buffer_copy(e,j->bytes.size(),j->bytes.data(),nullptr,&buffer);napi_set_named_property(e,out,"data",buffer);napi_resolve_deferred(e,j->promise,out);napi_delete_async_work(e,j->work);delete j;}
 static napi_value pixels(napi_env e,napi_callback_info info){size_t n=3;napi_value a[3];napi_get_cb_info(e,info,&n,a,nullptr,nullptr);auto f=frames.find(text(e,a[0]).UTF8String);if(f==frames.end()){napi_throw_error(e,nullptr,"截图会话已结束");return nullptr;}auto*j=new PixelJob();j->frame=f->second;NSDictionary*options=json(e,a[1]);j->rgba=[options[@"format"] isEqual:@"rgba"];j->maxWidth=[options[@"maxWidth"] unsignedLongValue];j->crop=options[@"rect"]?rect(options[@"rect"]):CGRectMake(0,0,CGImageGetWidth(j->frame->image),CGImageGetHeight(j->frame->image));CGRect clipped=CGRectIntersection(j->crop,CGRectMake(0,0,CGImageGetWidth(j->frame->image),CGImageGetHeight(j->frame->image)));if(CGRectIsEmpty(clipped)){delete j;napi_throw_error(e,nullptr,"无效的图片范围");return nullptr;}j->crop=clipped;napi_value p,name=js(e,@"capture-pixels");napi_create_promise(e,&j->promise,&p);napi_create_async_work(e,nullptr,name,pixelsRun,pixelsDone,j,&j->work);napi_queue_async_work(e,j->work);return p;}
 static napi_value show(napi_env e,napi_callback_info info) {

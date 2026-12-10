@@ -25,7 +25,8 @@ const loaders = {
   main: () => import('./App')
 };
 const surface = new URLSearchParams(location.search).get('surface') || 'main';
-const Surface = lazy(loaders[surface as keyof typeof loaders] || loaders.main);
+const surfaceModule = (loaders[surface as keyof typeof loaders] || loaders.main)();
+const Surface = lazy(() => surfaceModule);
 createRoot(document.getElementById('root')!).render(
   <MotionConfig reducedMotion="user">
     <Suspense fallback={null}>

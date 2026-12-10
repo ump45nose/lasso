@@ -72,6 +72,7 @@ export class CaptureManager {
   private screenPermission=false;
   private preferences!: ScreenshotSettings;
   private automaticReady: (() => void) | null=null;
+  private automaticGeneration=0;
   private completedEdit: string | null=null;
   private automaticCompleted=false;
   private bounds: CaptureRect={x:0,y:0,width:1,height:1};
@@ -337,7 +338,9 @@ export class CaptureManager {
       const includeCursor=this.settings().includeCursor;
       const interactiveMulti=!custom&&!request?.area&&mode!=='screen';
       const otherDisplays=interactiveMulti?screen.getAllDisplays().filter(d=>d.id!==display.id):[];
-      const frame=await this.native.capture({displayId:display.id,bounds:display.bounds,includeCursor,exclude});
+      const captureTask=this.native.capture({displayId:display.id,bounds:display.bounds,includeCursor,exclude});
+      if(this.wantsEditorWindow())void this.prepareWindow().catch(error=>console.warn('[memory] editor preparation',error.message));
+      const frame=await captureTask;
       if(this.disposed||epoch!==this.epoch){this.native.release(frame.id);return false;}
       this.displayFrames.clear();
       this.pendingDisplayCaptures.clear();
@@ -408,7 +411,7 @@ export class CaptureManager {
   deleteRegionPreset(id:string){this.savePreferences({...this.settings(),regionPresets:this.settings().regionPresets.filter(p=>p.id!==id)});delete this.regionsStore.placements[id];this.regionsStore.save();}
   private clearRegion(){
     const s=this.state,frame=this.screenFrame;if(!s?.editableRegion||!frame)throw Error('当前图片不能重新选区');this.assertCaptureDisplay();
-    this.win?.hide();this.presented=false;this.ocr.reset();this.image=null;this.imageTask=null;this.imageLoader=null;this.initialRegionPng=null;this.automaticReady=null;this.handoff=null;
+    this.win?.hide();this.presented=false;this.ocr.reset();this.image=null;this.imageTask=null;this.imageLoader=null;this.initialRegionPng=null;this.automaticReady=null;this.automaticGeneration++;this.handoff=null;
     for(const id of new Set([s.imageFrame,s.backdropFrame]))if(id)this.dropSource(id);
     this.pendingCopy=false;
     Object.assign(s,{phase:'selecting',backdropFrame:undefined,checkpoint:undefined,copyIntent:undefined,outputError:undefined,outputStatus:undefined,editableRegion:undefined,annotations:undefined,width:this.bounds.width,height:this.bounds.height,pixelWidth:frame.width,pixelHeight:frame.height,selection:null,imageFrame:undefined,placement:undefined,mode:s.captureKind==='rect'?'rect':'area'});
@@ -441,8 +444,25 @@ export class CaptureManager {
       this.pendingDisplayCaptures.set(other.id,task);
     }
   }
+  private wantsEditorWindow(){return Object.values(this.preferences.actions).some(action=>action.show);}
+  private preloadBackdrop(s:ScreenshotState,frame:NativeFrame){
+    const actions=this.preferences.actions;
+    const showInline=s.mode==='rect'?actions.rect.show:(actions.area.show||actions.rect.show);
+    if(!showInline||this.state!==s||s.phase!=='selecting')return;
+    if(!s.backdropFrame)s.backdropFrame=this.keepFrame(frame);
+    const epoch=this.epoch,bounds={...this.bounds};
+    void this.prepareWindow().then(win=>{
+      if(this.disposed||this.epoch!==epoch||this.state!==s||s.phase!=='selecting'||win.isDestroyed())return;
+      if(!win.isVisible()){
+        const current=win.getBounds();
+        if(current.x!==bounds.x||current.y!==bounds.y||current.width!==bounds.width||current.height!==bounds.height)win.setBounds(bounds);
+      }
+      win.webContents.send('screenshot:changed',this.editorState());
+    }).catch(error=>console.warn('[memory] editor preparation',error.message));
+  }
   private applyDisplaySwitch(s:ScreenshotState,entry:{display:Electron.Display;frame:NativeFrame}){
     this.detection.stop();
+    if(s.backdropFrame){this.dropSource(s.backdropFrame);s.backdropFrame=undefined;}
     this.captureDisplay=bindDisplay(entry.display);
     this.displayId=entry.display.id;
     this.bounds=entry.display.bounds;
@@ -502,13 +522,17 @@ export class CaptureManager {
     if(event.type==='last'){const area=this.efficiency.rememberedArea;if(area&&this.captureDisplay&&sameCaptureDisplay(area.display,this.captureDisplay))void this.select(area.rect).catch(error=>this.native.update({session:s.id,message:error.message}));else this.native.update({session:s.id,message:'上次区域不在当前显示器，请重新选择'});return;}
     if(event.type==='shown'){
       if(!this.timing.nativeReady){this.timing.nativeReady=performance.now()-this.startedAt;console.info('[capture-timing]',JSON.stringify(this.timing));}
-      // Native selection is already interactive. Prepare the editor in a later main-loop turn.
-      setImmediate(()=>{if(this.state===s&&Object.values(this.preferences.actions).some(action=>action.show))void this.prepareWindow().catch(error=>console.warn('[memory] editor preparation',error.message));});
+      // Native selection is already interactive. Preload the editor backdrop in a later main-loop turn.
+      setImmediate(()=>{
+        if(this.state!==s||s.phase!=='selecting')return;
+        if(this.screenFrame&&s.mode!=='window')this.preloadBackdrop(s,this.screenFrame);
+        else if(this.wantsEditorWindow())void this.prepareWindow().catch(error=>console.warn('[memory] editor preparation',error.message));
+      });
       void this.detection.start(this.screenFrame).catch(error=>console.warn('[capture-detection]',error));return;
     }
     if(event.type==='hover'){this.detection.hover(event.x!,event.y!);return;}
     if(event.type==='display'&&typeof event.displayId==='number'){this.switchDisplay(event.displayId);return;}
-    if(event.type==='mode'){s.mode=event.mode;if(event.mode!=='window')void this.detection.start(this.screenFrame).catch(error=>console.warn('[capture-detection]',error));return;}
+    if(event.type==='mode'){s.mode=event.mode;if(event.mode!=='window'){if(this.screenFrame)this.preloadBackdrop(s,this.screenFrame);void this.detection.start(this.screenFrame).catch(error=>console.warn('[capture-detection]',error));}return;}
     if(event.type==='cancel'){this.cancel();return;}
     const operation=async()=>{
       if(event.type==='retry'){this.refreshPixelReferences();if(this.handoff){this.win?.hide();this.presented=false;await this.handoff();}else this.native.update({session:s.id,resume:true});return;}
@@ -563,7 +587,7 @@ export class CaptureManager {
       if(epoch!==this.epoch||this.state!==s||!unchanged())throw Error('截图会话或显示器已变化');
       await session.pause();
       if(epoch!==this.epoch||this.state!==s||!unchanged())throw Error('截图会话或显示器已变化');
-      this.native.hide();win.hide();this.detection.stop();this.ocr.reset();this.image=null;this.imageTask=null;this.imageLoader=null;this.initialRegionPng=null;
+      this.native.hide();win.hide();this.detection.stop();this.ocr.reset();this.image=null;this.imageTask=null;this.imageLoader=null;this.initialRegionPng=null;this.automaticReady=null;this.automaticGeneration++;
       this.scroll=session;committed=true;this.scrollRequested=false;
       const m=session.metadata;
       Object.assign(s,{captureKind:'scroll',editableRegion:undefined,annotations:undefined,pixelScale:{x:frame.width/this.bounds.width,y:frame.height/this.bounds.height},phase:'scrolling',placement:undefined,candidates:[],windows:[],selection:null,scroll:{status:'paused',width:m.width,height:m.height,segments:m.segments,seams:m.seams,direction:m.direction,segmentSizes:m.segmentSizes,reversedTrimmed:m.reversedTrimmed,message:session.message}});
@@ -632,7 +656,9 @@ export class CaptureManager {
     this.grabbing=true;this.selectedAt=performance.now();const epoch=this.epoch;
     let retained:NativeFrame|null=null;
     const handoff=async()=>{
-      const frame=retained??await this.native.capture({displayId:this.displayId!,bounds:this.bounds,windowId:id,shadow:shadow||this.preferences.shadow,includeCursor:this.settings().includeCursor,exclude:[]});
+      const captureTask=retained?Promise.resolve(retained):this.native.capture({displayId:this.displayId!,bounds:this.bounds,windowId:id,shadow:shadow||this.preferences.shadow,includeCursor:this.settings().includeCursor,exclude:[]});
+      if(this.wantsEditorWindow())void this.prepareWindow().catch(error=>console.warn('[memory] editor preparation',error.message));
+      const frame=await captureTask;
       if(epoch!==this.epoch||this.state!==s){if(!retained)this.native.release(frame.id);return;}
       retained=frame;this.ownedFrames.add(frame.id);this.timing.capture=frame.captureMs;this.timing.nativeQueue=frame.queueMs;this.timing.nativeCompletion=frame.completionMs;this.timing.nativeWork=frame.workMs;
       const win=await this.prepareWindow();if(!this.claimWindow(win,s,epoch))return;
@@ -655,20 +681,24 @@ export class CaptureManager {
     }:null;
     const size=image?image.getSize():{width:sourceRect?.width??source!.width,height:sourceRect?.height??source!.height};this.detection.stop();this.ocr.reset();this.editRevision=0;
     const inline=s.captureKind==='rect'||s.captureKind==='area';
-    Object.assign(s,{editId:randomUUID(),imageFrame:inline&&s.backdropFrame?s.backdropFrame:this.keepFrame(source??this.importFrame(image!),sourceRect),imageCrop:inline?sourceRect:undefined,width:size.width,height:size.height,pixelWidth:size.width,pixelHeight:size.height,pixelScale:{x:size.width/placement.width,y:size.height/placement.height},saveFormat:this.preferences.format,candidates:[],windows:[],selection:{x:0,y:0,...size},placement:inline?placement:undefined,backdropFrame:inline?s.backdropFrame:undefined,presentation:inline?'inline':'window',phase:'result'});
+    const fullSource=!!source&&(!sourceRect||(sourceRect.x===0&&sourceRect.y===0&&sourceRect.width===source.width&&sourceRect.height===source.height));
+    const reuseBackdrop=Boolean(s.backdropFrame&&source&&this.pixelSources.get(s.backdropFrame)?.frame===source&&(inline||fullSource));
+    if(s.backdropFrame&&!reuseBackdrop)this.dropSource(s.backdropFrame);
+    Object.assign(s,{editId:randomUUID(),imageFrame:reuseBackdrop?s.backdropFrame!:this.keepFrame(source??this.importFrame(image!),sourceRect),imageCrop:inline?sourceRect:undefined,width:size.width,height:size.height,pixelWidth:size.width,pixelHeight:size.height,pixelScale:{x:size.width/placement.width,y:size.height/placement.height},saveFormat:this.preferences.format,candidates:[],windows:[],selection:{x:0,y:0,...size},placement:inline?placement:undefined,backdropFrame:inline&&reuseBackdrop?s.backdropFrame:undefined,presentation:inline?'inline':'window',phase:'result'});
     this.completeResult();
   }
   private configureOverlay(){
-    const win=this.win!;win.hide();setWindowPresence(win,false);this.presented=false;
+    const win=this.win!;if(win.isVisible())win.hide();setWindowPresence(win,false);this.presented=false;
     win.setResizable(false);win.setMovable(false);win.setMinimumSize(0,0);win.setFocusable(true);win.setHasShadow(false);win.setBackgroundColor('#242320');
     // The picker stays one level above the editor until its first frame is ready.
     // Electron's default workspace change briefly hides application windows and the Dock.
     win.setAlwaysOnTop(true,'screen-saver',-1);
     win.setVisibleOnAllWorkspaces(true,{visibleOnFullScreen:true,skipTransformProcessType:true});
-    win.setBounds(this.bounds);
+    const current=win.getBounds();
+    if(current.x!==this.bounds.x||current.y!==this.bounds.y||current.width!==this.bounds.width||current.height!==this.bounds.height)win.setBounds(this.bounds);
   }
   private configureResult(){
-    const win=this.win!,s=this.state!;win.hide();this.presented=false;
+    const win=this.win!,s=this.state!;if(win.isVisible())win.hide();this.presented=false;
     this.native.setInlinePresentation(win.getNativeWindowHandle(),s.presentation==='inline');
     if(s.presentation==='inline'){this.configureOverlay();return;}
     setWindowPresence(win,true);
@@ -683,19 +713,19 @@ export class CaptureManager {
     const preferences=structuredClone(this.preferences),actions={...preferences.actions[s.captureKind]},pixelScale=s.pixelScale?{...s.pixelScale}:undefined,editId=s.editId;
     const shouldOutput=!this.automaticCompleted&&(actions.copy||actions.save);
     if(shouldOutput)this.automaticCompleted=true;
-    // Start reading the bound source now; later selection/scroll transitions may replace the loader.
-    const original=shouldOutput||preferences.history.enabled?this.originalImage():null;
-    original?.catch(()=>{});
-    const regionPng=s.editableRegion&&original&&preferences.history.enabled ? original.then(encodeHistoryPng) : null;
-    this.initialRegionPng=regionPng;
-    regionPng?.catch(()=>{if(this.initialRegionPng===regionPng)this.initialRegionPng=null;});
-    const recordHistory=()=>{
-      if(!original||!preferences.history.enabled)return;
-      const meta={id:s.id,captureKind:s.captureKind};
-      void this.history.add(original.then(image=>({...imageDocument(image),pixelScale})),meta,regionPng??undefined).catch(error=>this.notice('截图历史保存失败：'+(error as Error).message));
-    };
+    this.initialRegionPng=null;
+    const generation=++this.automaticGeneration;
     const execute=()=>{
-      recordHistory();
+      if(actions.show&&(this.state!==s||s.phase!=='result'||s.editId!==editId||this.automaticGeneration!==generation))return;
+      const original=shouldOutput||preferences.history.enabled?this.originalImage():null;
+      original?.catch(()=>{});
+      const regionPng=s.editableRegion&&original&&preferences.history.enabled ? original.then(encodeHistoryPng) : null;
+      this.initialRegionPng=regionPng;
+      regionPng?.catch(()=>{if(this.initialRegionPng===regionPng)this.initialRegionPng=null;});
+      if(original&&preferences.history.enabled){
+        const meta={id:s.id,captureKind:s.captureKind};
+        void this.history.add(original.then(image=>({...imageDocument(image),pixelScale})),meta,regionPng??undefined).catch(error=>this.notice('截图历史保存失败：'+(error as Error).message));
+      }
       if(!original||!shouldOutput)return;
       void original.then(image=>this.automaticResult(s,image,preferences,actions,pixelScale,editId)).catch(error=>{if(this.state===s&&s.editId===editId){s.outputError=(error as Error).message;this.publish();}else this.notice((error as Error).message);});
     };
@@ -839,7 +869,7 @@ export class CaptureManager {
     throw Error('不支持的截图操作');
   }
   private dropSource(id:string){const source=this.pixelSources.get(id);this.pixelSources.delete(id);if(source&&!Array.from(this.pixelSources.values()).some(value=>value.frame.id===source.frame.id)&&this.screenFrame?.id!==source.frame.id&&!Array.from(this.displayFrames.values()).some(entry=>entry.frame.id===source.frame.id)){this.native.release(source.frame.id);this.ownedFrames.delete(source.frame.id);}}
-  private release(restore=false){this.historyId=undefined;this.historyOCR=undefined;this.scrollRequested=false;this.sourceApp='';this.pendingCopy=false;this.customRequest=undefined;const restoreWindow=restore&&this.restoreWindow;this.restoreWindow=false;this.checkpointReply?.(null);this.checkpointReply=null;if(this.suspended){void rm(this.suspended.directory,{recursive:true,force:true});this.suspended=null;}this.native.hide();this.handoff=null;this.grabbing=false;this.imageTask=null;this.imageLoader=null;this.initialRegionPng=null;for(const id of this.ownedFrames)this.native.release(id);this.ownedFrames.clear();this.displayFrames.clear();this.pendingDisplayCaptures.clear();this.targetSwitchDisplayId=null;this.pixelSources.clear();this.screenFrame=null;this.automaticReady=null;this.completedEdit=null;this.scroll?.dispose();this.scroll=null;this.scrollFinishing=false;this.scrollEditing=false;this.epoch++;this.detection.release();this.ocr.reset();this.state=null;this.image=null;this.editorKey=null;this.localSource=null;this.captureDisplay=null;this.displayId=null;this.win=null;this.presented=false;if(this.cachedWindow&&!this.cachedWindow.isDestroyed()){setWindowPresence(this.cachedWindow,false);this.cachedWindow.hide();this.cachedWindow.webContents.send('screenshot:changed',null);}this.updateIdle();this.after(restoreWindow);}
+  private release(restore=false){this.historyId=undefined;this.historyOCR=undefined;this.scrollRequested=false;this.sourceApp='';this.pendingCopy=false;this.customRequest=undefined;const restoreWindow=restore&&this.restoreWindow;this.restoreWindow=false;this.checkpointReply?.(null);this.checkpointReply=null;if(this.suspended){void rm(this.suspended.directory,{recursive:true,force:true});this.suspended=null;}this.native.hide();this.handoff=null;this.grabbing=false;this.imageTask=null;this.imageLoader=null;this.initialRegionPng=null;for(const id of this.ownedFrames)this.native.release(id);this.ownedFrames.clear();this.displayFrames.clear();this.pendingDisplayCaptures.clear();this.targetSwitchDisplayId=null;this.pixelSources.clear();this.screenFrame=null;this.automaticReady=null;this.automaticGeneration++;this.completedEdit=null;this.scroll?.dispose();this.scroll=null;this.scrollFinishing=false;this.scrollEditing=false;this.epoch++;this.detection.release();this.ocr.reset();this.state=null;this.image=null;this.editorKey=null;this.localSource=null;this.captureDisplay=null;this.displayId=null;this.win=null;this.presented=false;if(this.cachedWindow&&!this.cachedWindow.isDestroyed()){setWindowPresence(this.cachedWindow,false);this.cachedWindow.hide();this.cachedWindow.webContents.send('screenshot:changed',null);}this.updateIdle();this.after(restoreWindow);}
   cancel(restore=false){this.release(restore);}
   dispose(){this.recording.dispose();this.disposed=true;this.idle.dispose();app.off('did-resign-active',this.appVisibility);app.off('did-become-active',this.appVisibility);powerMonitor.removeListener('resume',this.systemResume);powerMonitor.removeListener('unlock-screen',this.systemResume);this.efficiency.dispose();this.cancel();this.cachedWindow?.destroy();this.pins.dispose();screen.removeListener('display-added',this.displayAdded);screen.removeListener('display-removed',this.displayRemoved);screen.removeListener('display-metrics-changed',this.displayMetrics);for(const name of ['screenshot:region','screenshot:last-region','screenshot:clear-region','screenshot:start-scroll','screenshot:save-region-preset','screenshot:checkpoint','screenshot:save-annotation-memory','screenshot:pixels','screenshot:state','screenshot:action','screenshot:export','screenshot:scroll-action'])ipcMain.removeHandler(name);for(const name of ['screenshot:load-error','screenshot:ready'])ipcMain.removeAllListeners(name);this.stopEditorServices();}
 }
