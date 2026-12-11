@@ -2288,9 +2288,10 @@ static bool isPrimaryDisplayFullscreen() {
       pid_t pid = [w[(id)kCGWindowOwnerPID] intValue];
       if (pid <= 0 || pid == selfPid) continue;
       int layer = [w[(id)kCGWindowLayer] intValue];
-      if (layer < 0) continue;
-      // Ignore normal-layer background windows; only a frontmost window with hidden menu bar
-      // or a menu-bar-level+ fullscreen overlay (layer >= 24) truly covers the screen in fullscreen.
+      if (layer < 0 || layer > 1000) continue;
+      // Ignore background overlays (e.g. UURemoteServer screen-sharing curtains) while the menu bar
+      // is visible; only a frontmost window or a hidden-menubar fullscreen surface counts as fullscreen.
+      if (pid != frontPid && !menuBarHidden) continue;
       if (layer < 24 && (pid != frontPid || !menuBarHidden)) continue;
       NSString* owner = w[(id)kCGWindowOwnerName];
       if (!owner ||
