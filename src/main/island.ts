@@ -671,6 +671,7 @@ export class NotchIsland {
       ax: this.ax
     });
 
+    this.ax.startIslandAnchorWatch?.(() => this.placeIslandWindow());
     this.placeWindows();
     screen.on('display-metrics-changed', this.onDisplayMetricsChanged);
     screen.on('display-added', this.onDisplayMetricsChanged);
@@ -861,7 +862,6 @@ export class NotchIsland {
     this.ax.startBridge?.(({ name, payload }) => this.handleBridgeNotification(name, payload));
     this.ax.postBridge?.('com.nook.bridge.action', JSON.stringify({ action: 'get-reminder-prefs' }));
     this.ax.startFinderTrigger?.(() => void this.finder.summon());
-    this.ax.startIslandAnchorWatch?.(() => this.placeIslandWindow());
     this.ax.startFullscreenWatch?.(fullscreen => this.setFullscreenHidden(fullscreen));
     this.ax.startCopyWatch?.(event => {
       if (!event.doubleCopy || !this.callbacks.settings().translation.copyTranslateEnabled || this.callbacks.settings().translation.copyTranslateTrigger !== 'double-cmd-c') return;
