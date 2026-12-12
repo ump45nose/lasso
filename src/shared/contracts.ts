@@ -608,7 +608,14 @@ export interface EdgeNoteItem {
 }
 export type NotesResizeEdge = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
 
+export function appendExcerpt(content: string, excerpt: string): string {
+  const gap = content.endsWith('\n\n') ? '' : content.endsWith('\n') ? '\n' : '\n\n';
+  return content + gap + excerpt;
+}
+
 export type EdgeNotesState = {
+  scratchpadRevision: number;
+  appendedExcerpt?: string;
   activeSaveError?: string;
   open: boolean;
   focused: boolean;
@@ -700,7 +707,7 @@ export interface IslandAPI {
   getNotesState(): Promise<EdgeNotesState>;
   setNotesOpen(open: boolean): void;
   selectNote(id: string): Promise<EdgeNotesState | undefined>;
-  saveNote(id: string, content: string): Promise<void>;
+  saveNote(id: string, content: string, scratchpadRevision?: number): Promise<void | 'stale'>;
   createNote(title?: string): Promise<void>;
   renameNote(name: string, nextTitle: string): Promise<{ state?: EdgeNotesState; error: string | null }>;
   deleteNote(name: string): Promise<EdgeNotesState>;

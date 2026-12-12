@@ -74,7 +74,7 @@ export class CaptureManager {
   private automaticReady: (() => void) | null=null;
   private automaticGeneration=0;
   private completedEdit: string | null=null;
-  private automaticCompleted=false;
+  private automaticStarted=false;
   private bounds: CaptureRect={x:0,y:0,width:1,height:1};
   private displayId: number | null=null;
   private captureDisplay: CaptureDisplayBinding | null=null;
@@ -296,7 +296,7 @@ export class CaptureManager {
     if(this.disposed||request?.signal.aborted)return false;
     if(this.state){this.focus();return true;}
     if(this.busy)return false;
-    this.automaticCompleted=false;
+    this.automaticStarted=false;
     this.customRequest=request?.custom;
     this.busy=true;this.startedAt=performance.now();this.selectedAt=0;this.timing={};
     const epoch=++this.epoch;
@@ -711,12 +711,12 @@ export class CaptureManager {
     const s=this.state;if(!s||!s.captureKind||this.completedEdit===s.editId)return;
     this.completedEdit=s.editId;
     const preferences=structuredClone(this.preferences),actions={...preferences.actions[s.captureKind]},pixelScale=s.pixelScale?{...s.pixelScale}:undefined,editId=s.editId;
-    const shouldOutput=!this.automaticCompleted&&(actions.copy||actions.save);
-    if(shouldOutput)this.automaticCompleted=true;
+    const shouldOutput=!this.automaticStarted&&(actions.copy||actions.save);
     this.initialRegionPng=null;
     const generation=++this.automaticGeneration;
+    const current=()=>this.state===s&&s.phase==='result'&&s.editId===editId&&this.automaticGeneration===generation;
     const execute=()=>{
-      if(actions.show&&(this.state!==s||s.phase!=='result'||s.editId!==editId||this.automaticGeneration!==generation))return;
+      if(!current())return;
       const original=shouldOutput||preferences.history.enabled?this.originalImage():null;
       original?.catch(()=>{});
       const regionPng=s.editableRegion&&original&&preferences.history.enabled ? original.then(encodeHistoryPng) : null;
@@ -727,7 +727,12 @@ export class CaptureManager {
         void this.history.add(original.then(image=>({...imageDocument(image),pixelScale})),meta,regionPng??undefined).catch(error=>this.notice('截图历史保存失败：'+(error as Error).message));
       }
       if(!original||!shouldOutput)return;
-      void original.then(image=>this.automaticResult(s,image,preferences,actions,pixelScale,editId)).catch(error=>{if(this.state===s&&s.editId===editId){s.outputError=(error as Error).message;this.publish();}else this.notice((error as Error).message);});
+      void original.then(image=>{
+        // Preparing or retrying the editor must not consume the one automatic output.
+        if(!current()||this.automaticStarted)return;
+        this.automaticStarted=true;
+        return this.automaticResult(s,image,preferences,actions,pixelScale,editId);
+      }).catch(error=>{if(current()){s.outputError=(error as Error).message;this.publish();}else this.notice((error as Error).message);});
     };
     if(actions.show){this.configureResult();this.automaticReady=execute;this.publish();}
     else{this.win?.hide();this.presented=false;execute();}
@@ -860,7 +865,7 @@ export class CaptureManager {
     }finally{this.exporting=false;}
   }
   private async action(a:string){
-    if(a==='retry'){this.refreshPixelReferences();if(this.handoff){this.win?.hide();this.presented=false;await this.handoff();}else if(this.state){this.state.editId=randomUUID();this.publish();}return;}
+    if(a==='retry'){this.refreshPixelReferences();if(this.handoff){this.win?.hide();this.presented=false;await this.handoff();}else if(this.state){this.state.editId=randomUUID();if(this.automaticReady)this.completeResult();else this.publish();}return;}
     if(a==='cancel'){this.cancel(this.state?.origin==='clipboard');return;}
     if(!this.state)throw Error('截图已结束');
     if(a==='screen'){if(this.state.phase==='selecting'){this.state.captureKind='screen';await this.select({x:0,y:0,width:this.state.width,height:this.state.height},false);}return;}

@@ -359,7 +359,7 @@ export class VoiceAssistant {
   }
 
   private waitForPlaybackDrain(signal: AbortSignal): Promise<void> {
-    if (!this.isPlayingAudio) return Promise.resolve();
+    if (signal.aborted || !this.isPlayingAudio) return Promise.resolve();
     return new Promise(resolve => {
       const done = () => {
         signal.removeEventListener('abort', done);
@@ -436,6 +436,7 @@ export class VoiceAssistant {
       this.enqueueAudio(audio, display);
       await this.waitForPlaybackDrain(ctrl.signal);
     } catch (err) {
+      if (ctrl.signal.aborted) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.updateShell({ lastError: msg });
       throw err;
@@ -488,8 +489,9 @@ export class VoiceAssistant {
       this.updateShell({ phase: 'thinking', level: 0.22, statusText: '正在听写…', subtitle: '' });
       let transcript: { cleanText: string; rawText: string };
       try {
-        transcript = await transcribeVoiceWav(wav, cfg.asr, this.storage.getSecret('asrApiKey'));
+        transcript = await transcribeVoiceWav(wav, cfg.asr, this.storage.getSecret('asrApiKey'), opts.signal);
       } catch (err) {
+        if (opts.signal.aborted) break;
         const msg = err instanceof Error ? err.message : String(err);
         if (turn === 0) {
           this.updateShell({ lastError: msg, statusText: msg });
@@ -497,10 +499,11 @@ export class VoiceAssistant {
         }
         break;
       }
+      if (opts.signal.aborted) break;
 
       heardAny = true;
-      const attachedImagePath = this.attachment?.path;
-      this.storage.appendTurn('user', attachedImagePath ? `[附截图] ${transcript.cleanText}` : transcript.cleanText);
+      const attachment = this.attachment;
+      const attachedImagePath = attachment?.path;
       this.updateShell({
         phase: 'thinking',
         level: 0.25,
@@ -516,9 +519,12 @@ export class VoiceAssistant {
           freshWebSession: !cfg.brains.geminiWeb.reuseConversationForInteractive,
           imagePath: attachedImagePath,
           signal: opts.signal
+        }).finally(() => {
+          // Keep failed attempts as before, but never feed a cancelled turn to the next request.
+          if (!opts.signal.aborted) this.storage.appendTurn('user', attachedImagePath ? `[附截图] ${transcript.cleanText}` : transcript.cleanText);
         });
-        if (attachedImagePath) this.clearAttachment();
         if (opts.signal.aborted) break;
+        if (attachment && this.attachment === attachment) this.clearAttachment();
         if (reply.remember?.length) this.storage.addFacts(reply.remember);
         this.storage.appendTurn('assistant', reply.displayText);
         this.notifyAll();
@@ -529,6 +535,7 @@ export class VoiceAssistant {
         }
         if (reply.intent === 'end') break;
       } catch (err) {
+        if (opts.signal.aborted) break;
         const msg = err instanceof Error ? err.message : String(err);
         this.updateShell({ lastError: msg, statusText: msg });
         this.storage.log(`Voice turn error: ${msg}`);
@@ -546,6 +553,7 @@ export class VoiceAssistant {
     imagePath?: string;
     signal: AbortSignal;
   }): Promise<VoiceBrainReply> {
+    opts.signal.throwIfAborted();
     const cfg = this.storage.getConfig();
     const ttsSecrets = this.getTTSSecrets();
     const rules = cfg.pronunciationRules;
@@ -584,6 +592,7 @@ export class VoiceAssistant {
         const splitter = cfg.brains.geminiWeb.streamSpeakBySentence ? new StreamingSentenceSplitter() : null;
 
         const enqueuePiece = (piece: string) => {
+          if (opts.signal.aborted) return;
           const spoken = applyPronunciationForSpeech(piece, rules);
           const display = applyPronunciationForDisplay(piece, rules);
           if (!spoken) return;
@@ -609,6 +618,7 @@ export class VoiceAssistant {
               }
             : undefined
         });
+        opts.signal.throwIfAborted();
         if (splitter) {
           for (const tail of splitter.flush()) enqueuePiece(tail);
         }
@@ -640,6 +650,7 @@ export class VoiceAssistant {
         }
         return reply;
       } catch (err) {
+        opts.signal.throwIfAborted();
         const msg = err instanceof Error ? err.message : String(err);
         this.storage.log(`Gemini web failed (${msg})`);
         const canFallback =
@@ -745,6 +756,7 @@ export class VoiceAssistant {
     isSnoozeRetry: boolean,
     signal?: AbortSignal
   ): Promise<VoiceBrainReply> {
+    signal?.throwIfAborted();
     const cfg = this.storage.getConfig();
     if (!isSnoozeRetry && rule.externalGreetingSlot.trim()) {
       const prewritten = await this.sources.fetchPrewrittenGreeting(
@@ -753,6 +765,7 @@ export class VoiceAssistant {
         dayKey,
         rule.externalGreetingSlot.trim()
       );
+      signal?.throwIfAborted();
       if (prewritten) {
         this.storage.log(`Schedule "${rule.name}" using prewritten external greeting`);
         return {
@@ -783,6 +796,7 @@ export class VoiceAssistant {
         if (this.lastExternal?.latestSummary?.trim()) extra.push(`近期复盘与待办参考：\n${this.lastExternal.latestSummary.slice(0, 1800)}`);
         if (rule.includeNews && this.lastNews?.headlines?.length) extra.push(`今日要闻参考：\n${this.lastNews.headlines.slice(0, 6).join('\n')}`);
         const raw = await this.geminiWeb.ask(extra.join('\n\n'), cfg.brains.geminiWeb, { freshSession: true, signal });
+        signal?.throwIfAborted();
         const cleaned = stripSpeechArtifacts(raw);
         return {
           spokenText: applyPronunciationForSpeech(cleaned, cfg.pronunciationRules),
@@ -790,6 +804,7 @@ export class VoiceAssistant {
           intent: 'continue'
         };
       } catch (err) {
+        signal?.throwIfAborted();
         const canFallback = rule.brainChannel === 'auto' && cfg.brains.api.enabled && Boolean(this.storage.getSecret('llmApiKey').trim());
         if (!canFallback) throw err;
       }
@@ -838,6 +853,7 @@ export class VoiceAssistant {
 
     try {
       const output = await this.hardware.prepareScheduledAudioSession(rule);
+      if (ctrl.signal.aborted) return;
       this.storage.log(`Schedule triggered: ${rule.name} output=${output} retry=${isSnoozeRetry}`);
 
       let openingAudio: SynthesizedVoiceAudio | null = null;
@@ -851,13 +867,16 @@ export class VoiceAssistant {
       }
       if (!openingAudio) {
         if (!this.lastExternal || (rule.includeNews && !this.lastNews)) await this.refreshSources();
+        if (ctrl.signal.aborted) return;
         try {
           openingReply = await this.generateScheduleReply(rule, dayKey, now, isSnoozeRetry, ctrl.signal);
+          if (ctrl.signal.aborted) return;
           openingAudio = await synthesizeVoiceAudio(openingReply.spokenText, cfg.tts, this.getTTSSecrets(), {
             proxyUrl: cfg.proxyUrl,
             legacySupportDir: this.storage.legacySupportDir
           });
         } catch (err) {
+          if (ctrl.signal.aborted) return;
           const msg = err instanceof Error ? err.message : String(err);
           this.storage.log(`Schedule synth error: ${msg}`);
           this.updateShell({ lastError: msg });
@@ -892,15 +911,17 @@ export class VoiceAssistant {
       }
     } finally {
       if (this.activeAbort === ctrl) {
-        this.activeAbort = null;
         if (this.scheduledSessionActive) {
-          await this.hardware.restoreAudioSession();
           this.scheduledSessionActive = false;
+          await this.hardware.restoreAudioSession();
         }
-        if (this.shellState.phase !== 'snoozed') {
-          this.updateShell({ phase: 'idle', isScheduledSession: false, sessionTitle: '', subtitle: '' });
+        if (this.activeAbort === ctrl) {
+          this.activeAbort = null;
+          if (this.shellState.phase !== 'snoozed') {
+            this.updateShell({ phase: 'idle', isScheduledSession: false, sessionTitle: '', subtitle: '' });
+          }
+          this.notifyAll();
         }
-        this.notifyAll();
       }
     }
   }

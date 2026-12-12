@@ -87,6 +87,7 @@ export async function callVoiceApiBrain(
   apiKey: string,
   opts: { isSystemTrigger: boolean; imagePath?: string; signal?: AbortSignal }
 ): Promise<VoiceBrainReply> {
+  opts.signal?.throwIfAborted();
   const api = ctx.config.brains.api;
   if (!api.baseUrl.trim()) throw new Error('尚未配置模型接口地址。');
   if (!apiKey.trim()) throw new Error('缺少模型接口密钥，请在设置 → 语音助手中填写。');
@@ -114,6 +115,7 @@ export async function callVoiceApiBrain(
   let lastErr: unknown;
 
   for (const model of models) {
+    opts.signal?.throwIfAborted();
     const timeoutCtrl = new AbortController();
     const timer = setTimeout(() => timeoutCtrl.abort(), 45_000);
     const sig = opts.signal ? AbortSignal.any([opts.signal, timeoutCtrl.signal]) : timeoutCtrl.signal;
@@ -126,10 +128,12 @@ export async function callVoiceApiBrain(
       });
       if (!res.ok) throw new Error(`模型接口请求失败 (HTTP ${res.status}): ${(await res.text().catch(() => '')).slice(0, 140)}`);
       const data = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
+      opts.signal?.throwIfAborted();
       const content = data.choices?.[0]?.message?.content;
       if (!content) throw new Error('模型接口返回内容为空');
       return parseVoiceBrainReply(content, ctx.config.pronunciationRules);
     } catch (err) {
+      opts.signal?.throwIfAborted();
       lastErr = err;
     } finally {
       clearTimeout(timer);
@@ -141,8 +145,10 @@ export async function callVoiceApiBrain(
 export async function transcribeVoiceWav(
   wavBuffer: Buffer,
   asrConfig: VoiceConfig['asr'],
-  apiKey: string
+  apiKey: string,
+  signal?: AbortSignal
 ): Promise<{ cleanText: string; rawText: string }> {
+  signal?.throwIfAborted();
   if (!apiKey.trim()) throw new Error('缺少语音听写密钥，请在设置 → 语音助手中填写。');
   if (wavBuffer.byteLength < 1024) throw new Error('未采集到有效语音。');
   const form = new FormData();
@@ -156,10 +162,11 @@ export async function transcribeVoiceWav(
       method: 'POST',
       headers: { Authorization: `Bearer ${apiKey.trim()}` },
       body: form,
-      signal: ctrl.signal
+      signal: signal ? AbortSignal.any([signal, ctrl.signal]) : ctrl.signal
     });
     if (!res.ok) throw new Error(`语音听写失败 (HTTP ${res.status}): ${(await res.text().catch(() => '')).slice(0, 140)}`);
     const data = (await res.json()) as { text?: string };
+    signal?.throwIfAborted();
     const rawText = (data.text || '').trim();
     const cleanText = stripAcousticEmoji(rawText);
     if (!cleanText) throw new Error('没有听清你说的内容。');

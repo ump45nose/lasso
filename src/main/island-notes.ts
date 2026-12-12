@@ -7,7 +7,7 @@ import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { appearanceOf, type EdgeNotesState, type IslandState, type NotesResizeEdge, type Settings } from '../shared/contracts';
+import { appendExcerpt, appearanceOf, type EdgeNotesState, type IslandState, type NotesResizeEdge, type Settings } from '../shared/contracts';
 import { writeFileAtomic } from './files';
 import { createIslandWindow } from './island-window';
 import { fitToWorkArea } from './position';
@@ -236,6 +236,7 @@ export class EdgeNotes {
       focused: false,
       pinnedOnTop: true,
       activeFile: SCRATCHPAD,
+      scratchpadRevision: 0,
       content: '',
       files: [],
       notesDir,
@@ -309,11 +310,13 @@ export class EdgeNotes {
       if (typeof text !== 'string') throw Error('便签内容无效');
       await deps.writeDraftClipboard(text);
     });
-    ipcMain.handle('notes:save', (event, name: string, content: string) => {
+    ipcMain.handle('notes:save', (event, name: string, content: string, revision?: number) => {
       check(event);
       if (typeof content !== 'string') throw new Error('便签内容无效');
       const file = this.noteFile(name);
       if (!file) return;
+      // An excerpt may have arrived while the editor's save was in flight.
+      if (file === SCRATCHPAD && revision !== undefined && revision !== this.state.scratchpadRevision) return 'stale';
       this.saveContent(file, content);
     });
     ipcMain.handle('notes:create', (event, title?: string) => {
@@ -581,9 +584,9 @@ export class EdgeNotes {
     const now = new Date(), pad = (value: number) => String(value).padStart(2, '0');
     const timeStr = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
     const header = `## 摘录 ${timeStr}${sourceApp ? ` · ${sourceApp}` : ''}`;
-    const trimmedLatest = latest.replace(/\s+$/, '');
-    const content = `${trimmedLatest}\n\n${header}\n${text.trim()}\n`;
-    this.saveContent(SCRATCHPAD, content);
+    const excerpt = `${header}\n${text.trim()}\n`;
+    this.state.scratchpadRevision++;
+    this.saveContent(SCRATCHPAD, appendExcerpt(latest, excerpt), excerpt);
     this.deps.toast('已追加到 Scratchpad', 'Note');
   }
 
@@ -609,7 +612,7 @@ export class EdgeNotes {
     return this.state.files.find(file => file === name || file.replace(/\.md$/i, '') === name);
   }
 
-  private saveContent(file: string, content: string) {
+  private saveContent(file: string, content: string, appendedExcerpt?: string) {
     this.drafts.set(file, content);
     if (this.state.activeFile === file) this.state.content = content;
     try {
@@ -621,12 +624,12 @@ export class EdgeNotes {
       this.saveErrors.delete(file);
       this.saveErrors.set(file, reason);
       this.deps.onDraftStatus(first ? '便签保存失败' : undefined);
-      this.publish();
+      this.publish(appendedExcerpt);
       throw Error(reason + '，草稿已保留');
     }
     this.drafts.delete(file);
     if (this.saveErrors.delete(file)) this.deps.onDraftStatus();
-    this.publish();
+    this.publish(appendedExcerpt);
   }
 
   private reload() {
@@ -659,7 +662,7 @@ export class EdgeNotes {
     return { ...this.state, activeSaveError: this.saveErrors.get(this.state.activeFile), files: [...this.state.files], notes, unsavedFiles: [...this.drafts.keys()] };
   }
 
-  private publish() {
-    if (!this.window.isDestroyed()) this.window.webContents.send('notes:changed', this.snapshot());
+  private publish(appendedExcerpt?: string) {
+    if (!this.window.isDestroyed()) this.window.webContents.send('notes:changed', { ...this.snapshot(), appendedExcerpt });
   }
 }

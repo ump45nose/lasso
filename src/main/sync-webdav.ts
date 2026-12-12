@@ -12,6 +12,7 @@ import { migrateSettings, validateGeneralSettings } from './settings';
 import { validateFonts } from './fonts';
 import { writeFileAtomic } from './files';
 import { result } from './ipc';
+import { readRecoverableConfig } from './config-recovery';
 
 interface ConfigAccess { readSettings(): Settings; writeSettings(settings: Settings): void; readPresets(): Preset[]; writePresets(presets: Preset[]): void }
 const configDefaults = (): WebDavConfig => ({ enabled: false, url: '', remotePath: 'Lasso/config.json', username: '', autoSync: false });
@@ -69,19 +70,33 @@ const contentHash = (bundle: PortableConfigBundle) => createHash('sha256').updat
 /** WebDAV account state stays beside, and never inside, portable preferences. */
 export class WebDavSyncService {
   private saved: WebDavConfig = configDefaults();
-  private active: Promise<{ state: WebDavConfig; error: string | null }> | null = null;
+  private active: { direction: WebDavSyncDirection; promise: Promise<{ state: WebDavConfig; error: string | null }> } | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private pendingAutoSync = false;
   constructor(private directory: string, private access: ConfigAccess) {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
-    if (existsSync(this.path('webdav-config.json'))) {
-      const saved = JSON.parse(readFileSync(this.path('webdav-config.json'), 'utf8'));
-      this.validateConfig(saved);
-      this.saved = { ...configDefaults(), ...pick(saved, ['enabled', 'url', 'remotePath', 'username', 'autoSync', 'lastSyncedAt', 'lastEtag', 'lastContentHash']), status: 'idle' };
+    const configPath = this.path('webdav-config.json');
+    let recovery = '';
+    this.saved = readRecoverableConfig(configPath, raw => {
+      this.validateConfig(raw as WebDavConfigInput);
+      return { ...configDefaults(), ...pick(raw as Record<string, unknown>, ['enabled', 'url', 'remotePath', 'username', 'autoSync', 'lastSyncedAt', 'lastEtag', 'lastContentHash']), status: 'idle' as const };
+    }, configDefaults, message => { recovery = message; });
+    if (recovery) { this.saved.status = 'error'; this.saved.message = recovery; }
+    else if (this.saved.url && existsSync(this.path('webdav-secret.json'))) {
+      // Bind legacy secrets only to an existing, valid configuration, before any edits.
+      try {
+        const secret = JSON.parse(readFileSync(this.path('webdav-secret.json'), 'utf8'));
+        if (record(secret) && secret.account === undefined && ['local', 'system'].includes(secret.mode as string)) writeFileAtomic(this.path('webdav-secret.json'), JSON.stringify({ ...secret, account: this.passwordAccount() }));
+      } catch { this.saved.status = 'error'; this.saved.message = '无法读取 WebDAV 密码，请重新保存密码'; }
     }
   }
   private path(name: string) { return join(this.directory, name); }
-  config(): WebDavConfig { return { ...this.saved, hasPassword: existsSync(this.path('webdav-secret.json')) }; }
+  private passwordAccount(config = this.saved) { return createHash('sha256').update(JSON.stringify([config.url.trim().replace(/\/+$/, ''), config.username])).digest('hex'); }
+  config(): WebDavConfig {
+    let hasPassword = false;
+    try { const secret = JSON.parse(readFileSync(this.path('webdav-secret.json'), 'utf8')); hasPassword = secret.account === this.passwordAccount() && ['local', 'system'].includes(secret.mode); } catch { /* Missing or unreadable secrets are never advertised as usable. */ }
+    return { ...this.saved, hasPassword };
+  }
   private persist() {
     const { hasPassword, status, message, ...saved } = this.saved;
     writeFileAtomic(this.path('webdav-config.json'), JSON.stringify(saved) + '\n');
@@ -100,20 +115,24 @@ export class WebDavSyncService {
     this.validateConfig(input);
     const next: WebDavConfig = { enabled: input.enabled, url: input.url.trim().replace(/\/+$/, ''), remotePath: input.remotePath.replace(/^\/+/, ''), username: input.username, autoSync: input.autoSync, status: 'idle' };
     if (next.url === this.saved.url && next.remotePath === this.saved.remotePath && next.username === this.saved.username) Object.assign(next, pick(this.saved as unknown as Record<string, unknown>, ['lastSyncedAt', 'lastEtag', 'lastContentHash']));
-    if (input.clearPassword || input.password === '') { rmSync(this.path('webdav-secret.json'), { force: true }); rmSync(this.path('webdav-secret.key'), { force: true }); }
-    else if (input.password !== undefined) this.savePassword(input.password);
+    const accountChanged = this.passwordAccount(next) !== this.passwordAccount();
+    if (input.clearPassword || input.password === '' || (accountChanged && input.password === undefined)) {
+      rmSync(this.path('webdav-secret.json'), { force: true });
+      rmSync(this.path('webdav-secret.key'), { force: true });
+    } else if (input.password !== undefined) this.savePassword(input.password, next);
     this.saved = next; this.persist(); this.scheduleAutoSync(); return this.config();
   }
-  private savePassword(password: string) {
-    const keyPath = this.path('webdav-secret.key'), key = existsSync(keyPath) ? readFileSync(keyPath) : randomBytes(32);
-    writeFileAtomic(keyPath, key);
+  private savePassword(password: string, config = this.saved) {
+    const keyPath = this.path('webdav-secret.key'), previousKey = existsSync(keyPath) ? readFileSync(keyPath) : null, key = previousKey?.length === 32 ? previousKey : randomBytes(32);
+    if (key !== previousKey) writeFileAtomic(keyPath, key);
     const iv = randomBytes(12), cipher = createCipheriv('aes-256-gcm', key, iv), encrypted = Buffer.concat([cipher.update(password, 'utf8'), cipher.final()]);
-    writeFileAtomic(this.path('webdav-secret.json'), JSON.stringify({ mode: 'local', iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64'), value: encrypted.toString('base64') }));
+    writeFileAtomic(this.path('webdav-secret.json'), JSON.stringify({ mode: 'local', account: this.passwordAccount(config), iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64'), value: encrypted.toString('base64') }));
   }
   private password(): string {
     if (!existsSync(this.path('webdav-secret.json'))) return '';
     try {
       const secret = JSON.parse(readFileSync(this.path('webdav-secret.json'), 'utf8'));
+      if (secret.account !== this.passwordAccount()) throw Error();
       if (secret.mode === 'system') {
         const plain = safeStorage.decryptString(Buffer.from(secret.value, 'base64'));
         this.savePassword(plain);
@@ -185,9 +204,16 @@ export class WebDavSyncService {
   }
   dispose() { if (this.timer) clearTimeout(this.timer); this.timer = null; this.pendingAutoSync = false; }
   sync(direction: WebDavSyncDirection): Promise<{ state: WebDavConfig; error: string | null }> {
-    if (this.active) return this.active;
-    this.active = this.performSync(direction).finally(() => { this.active = null; if (this.pendingAutoSync) { this.pendingAutoSync = false; this.scheduleAutoSync(); } }); return this.active;
+    if (this.active) {
+      if (this.active.direction === direction) return this.active.promise;
+      if (direction === 'auto') this.pendingAutoSync = true;
+      // Return a terminal state so the settings controls do not remain stuck on "syncing".
+      return this.active.promise.then(() => ({ state: this.config(), error: '同步方向与正在执行的任务不同，本次请求未执行，请重试' }));
+    }
+    const promise = this.performSync(direction).finally(() => { this.active = null; if (this.pendingAutoSync) { this.pendingAutoSync = false; this.scheduleAutoSync(); } });
+    this.active = { direction, promise }; return promise;
   }
+  private conflict(message: string) { this.saved.status = 'conflict'; this.saved.message = message; return { state: this.config(), error: null }; }
   private async request(url: URL, method: string, headers: Record<string, string> = {}, body?: string): Promise<Response> {
     const response = await fetch(url, { method, headers: { Authorization: 'Basic ' + Buffer.from(this.saved.username + ':' + this.password()).toString('base64'), ...headers }, body, redirect: 'error', signal: AbortSignal.timeout(15000) });
     if (response.status === 401 || response.status === 403) throw Error('WebDAV 身份验证或访问权限失败（HTTP ' + response.status + '）');
@@ -207,20 +233,22 @@ export class WebDavSyncService {
     try {
       if (!['push', 'pull', 'auto'].includes(direction)) throw Error('同步方向无效');
       if (!this.saved.enabled || !this.saved.url) throw Error('请先启用并保存 WebDAV 配置');
+      const local = this.bundle(), hash = contentHash(local), baseline = this.saved.lastContentHash;
+      const localChangedDuringSync = () => direction !== 'push' && contentHash(this.bundle()) !== hash;
+      const localConflict = () => this.conflict('同步期间本机配置已变化，请重新选择同步方向');
       const base = new URL(this.saved.url.replace(/\/+$/, '') + '/');
       const probe = await this.request(base, 'PROPFIND', { Depth: '0', 'Content-Type': 'application/xml; charset=utf-8' }, '<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:getetag/></d:prop></d:propfind>');
       if (!probe.ok) throw Error('连接 WebDAV 失败（HTTP ' + probe.status + '）');
       await probe.body?.cancel();
       const parts = this.saved.remotePath.split('/').filter(Boolean), url = new URL(parts.map(encodeURIComponent).join('/'), base);
-      const remote = await this.readRemote(url), local = this.bundle(), hash = contentHash(local), baseline = this.saved.lastContentHash;
+      const remote = await this.readRemote(url);
+      if (localChangedDuringSync()) return localConflict();
       const localChanged = hash !== baseline, remoteChanged = !!remote && (remote.etag !== this.saved.lastEtag || remote.hash !== baseline) && remote.hash !== baseline;
-      if (direction === 'auto' && remote && hash !== remote.hash && localChanged && remoteChanged) { this.saved.status = 'conflict'; this.saved.message = '本机与远端配置均有变化，请选择推送或拉取'; return { state: this.config(), error: null }; }
+      if (direction === 'auto' && remote && hash !== remote.hash && localChanged && remoteChanged) return this.conflict('本机与远端配置均有变化，请选择推送或拉取');
       const pull = direction === 'pull' || direction === 'auto' && !!remote && remoteChanged && !localChanged;
       let etag = remote?.etag ?? '', syncedHash = hash;
       if (pull) {
         if (!remote) throw Error('远端尚无可拉取的配置');
-        // Do not discard edits made while the network request was in progress.
-        if (contentHash(this.bundle()) !== hash) { this.saved.status = 'conflict'; this.saved.message = '同步期间本机配置已变化，请重新选择同步方向'; return { state: this.config(), error: null }; }
         this.applyBundle(remote.bundle); syncedHash = remote.hash;
       } else if (!remote || hash !== remote.hash) {
         for (let index = 1; index < parts.length; index++) {
@@ -229,11 +257,13 @@ export class WebDavSyncService {
           await created.body?.cancel();
         }
         // RFC 4918 collections; RFC 9110 conditional PUT prevents a racing overwrite.
+        if (localChangedDuringSync()) return localConflict();
         const condition: Record<string, string> = !remote ? { 'If-None-Match': '*' } : etag && !etag.startsWith('W/') ? { 'If-Match': etag } : {};
         const sent = await this.request(url, 'PUT', { 'Content-Type': 'application/json; charset=utf-8', ...condition }, JSON.stringify(local) + '\n');
-        if (sent.status === 412) { this.saved.status = 'conflict'; this.saved.message = '远端配置在同步期间变化，请重试推送或拉取'; return { state: this.config(), error: null }; }
+        if (sent.status === 412) return this.conflict('远端配置在同步期间变化，请重试推送或拉取');
         if (!sent.ok) throw Error('推送 WebDAV 配置失败（HTTP ' + sent.status + '）');
         etag = sent.headers.get('etag') ?? ''; await sent.body?.cancel();
+        if (localChangedDuringSync()) return localConflict();
       }
       this.saved = { ...this.saved, lastSyncedAt: Date.now(), lastEtag: etag, lastContentHash: syncedHash, status: 'synced', message: '配置已同步' }; this.persist();
       return { state: this.config(), error: null };

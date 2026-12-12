@@ -341,9 +341,11 @@ export class VoiceGeminiWebChannel {
       signal.throwIfAborted();
       try {
         const snap = await this.exec(contents, 'read');
+        signal.throwIfAborted();
         if (snap.ready) return snap;
         if (snap.login) throw new Error('Gemini 网页尚未登录，请先点击「打开 Gemini 登录窗」或切到 Lasso 主窗完成登录。');
       } catch (err) {
+        signal.throwIfAborted();
         if (err instanceof Error && err.message.includes('尚未登录')) throw err;
       }
       await delay(350, undefined, { signal });
@@ -362,51 +364,55 @@ export class VoiceGeminiWebChannel {
     }
   ): Promise<string> {
     return this.enqueue(async () => {
-      const targetUrl = webConfig.targetUrl.trim() || DEFAULT_GEMINI_URL;
-      const win = this.ensureWorker();
-      const needNav =
-        opts.freshSession ||
-        !this.activeConversationLoaded ||
-        !win.webContents.getURL().startsWith('https://gemini.google.com/');
-      if (needNav) {
-        this.onLog(`Gemini web navigating to ${targetUrl} (fresh=${opts.freshSession})`);
-        await win.loadURL(targetUrl);
-      }
-
-      const localCtrl = new AbortController();
-      const onOuterAbort = () => localCtrl.abort();
-      opts.signal?.addEventListener('abort', onOuterAbort, { once: true });
-
+      const signal = opts.signal ?? new AbortController().signal;
+      signal.throwIfAborted();
       try {
+        const targetUrl = webConfig.targetUrl.trim() || DEFAULT_GEMINI_URL;
+        const win = this.ensureWorker();
+        const needNav =
+          opts.freshSession ||
+          !this.activeConversationLoaded ||
+          !win.webContents.getURL().startsWith('https://gemini.google.com/');
+        if (needNav) {
+          this.activeConversationLoaded = false;
+          this.onLog(`Gemini web navigating to ${targetUrl} (fresh=${opts.freshSession})`);
+          await win.loadURL(targetUrl);
+          signal.throwIfAborted();
+        }
+
         const cleanPrompt = prompt.replace(/\r\n?/g, '\n').trim();
-        const before = await this.waitReady(win.webContents, localCtrl.signal, 25_000);
+        const before = await this.waitReady(win.webContents, signal, 25_000);
+        signal.throwIfAborted();
 
         if (opts.freshSession && webConfig.temporaryChat && before.userMessages === 0 && !before.temporary) {
           await this.exec(win.webContents, 'temporary');
-          await delay(300, undefined, { signal: localCtrl.signal });
+          await delay(300, undefined, { signal });
         }
 
         if (webConfig.model || webConfig.effort) {
           await new WebProfile(win.webContents, 'gemini')
-            .apply({ model: webConfig.model || undefined, effort: webConfig.effort || undefined }, localCtrl.signal)
+            .apply({ model: webConfig.model || undefined, effort: webConfig.effort || undefined }, signal)
             .catch(() => {});
         }
+        signal.throwIfAborted();
 
         // Reuse Lasso's proven GeminiAdapter.upload when an image screenshot is attached!
         if (opts.imagePath) {
           this.onLog(`Uploading screenshot attachment to Gemini web: ${opts.imagePath}`);
-          await new GeminiAdapter(win.webContents).upload(opts.imagePath, localCtrl.signal);
+          await new GeminiAdapter(win.webContents).upload(opts.imagePath, signal);
+          signal.throwIfAborted();
         }
 
         const cleared = await this.exec(win.webContents, 'clear');
         if (cleared.refusal) throw new Error(cleared.refusal);
-        await delay(80, undefined, { signal: localCtrl.signal });
+        await delay(80, undefined, { signal });
 
         const focused = await this.exec(win.webContents, 'focus');
+        signal.throwIfAborted();
         if (focused.refusal) throw new Error(focused.refusal);
 
         await win.webContents.insertText(cleanPrompt);
-        await delay(140, undefined, { signal: localCtrl.signal });
+        await delay(140, undefined, { signal });
 
         const preSubmit = await this.exec(win.webContents, 'read');
         const prevCount = preSubmit.responsesCount;
@@ -416,10 +422,11 @@ export class VoiceGeminiWebChannel {
         const waitSendUntil = Date.now() + 6000;
         let canSend = preSubmit.canSend;
         while (!canSend && Date.now() < waitSendUntil) {
-          await delay(150, undefined, { signal: localCtrl.signal });
+          await delay(150, undefined, { signal });
           canSend = (await this.exec(win.webContents, 'read')).canSend;
         }
 
+        signal.throwIfAborted();
         const submitted = await this.exec(win.webContents, 'submit', cleanPrompt);
         if (submitted.refusal) throw new Error(submitted.refusal);
 
@@ -430,9 +437,10 @@ export class VoiceGeminiWebChannel {
         let lastObserved = '';
 
         while (Date.now() < deadline) {
-          localCtrl.signal.throwIfAborted();
-          await delay(180, undefined, { signal: localCtrl.signal });
+          signal.throwIfAborted();
+          await delay(180, undefined, { signal });
           const snap = await this.exec(win.webContents, 'read');
+          signal.throwIfAborted();
 
           if (
             snap.responsesCount > prevCount ||
@@ -455,6 +463,7 @@ export class VoiceGeminiWebChannel {
             emitted = current;
             opts.onDelta?.(current, emitted);
           }
+          signal.throwIfAborted();
 
           if (current === lastObserved && current.length > 0) stableTicks += 1;
           else {
@@ -478,10 +487,12 @@ export class VoiceGeminiWebChannel {
             return current;
           }
         }
+        signal.throwIfAborted();
         if (emitted.trim()) return emitted.trim();
         throw new Error('等待 Gemini 网页回复超时。');
       } finally {
-        opts.signal?.removeEventListener('abort', onOuterAbort);
+        // A cancelled upload or submission can leave a draft or a late reply on the page.
+        if (signal.aborted) this.activeConversationLoaded = false;
       }
     });
   }

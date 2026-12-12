@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { Check, ChevronDown, CircleAlert, Copy, ExternalLink, FileText, Image as ImageIcon, Lock, LockOpen, Pencil, Pin, Plus, RotateCcw, Search, Trash2, X } from '../icons';
-import type { EdgeNotesState, IslandAPI, NotesResizeEdge } from '../../shared/contracts';
+import { appendExcerpt, type EdgeNotesState, type IslandAPI, type NotesResizeEdge } from '../../shared/contracts';
 import { useAppearance } from '../fonts';
 import { dropdown, ease, fade, pop, spring, useSurfaceReveal } from '../motion';
 import { countNoteImages, insertNoteImages, isImageFile, NoteEditor, type NoteImageAction, type NoteImageRef } from './NoteEditor';
@@ -43,9 +43,9 @@ export function EdgeNotes() {
   const activeFileRef = useRef(SCRATCHPAD);
   const switchingToRef = useRef<string | null>(null);
   const fileRequestRef = useRef(0);
-  const savedContentRef = useRef({ file: SCRATCHPAD, content: '' });
+  const scratchpadRevision = useRef(0);
   const pendingRef = useRef<{ file: string; content: string } | null>(null);
-  const savesRef = useRef<{ file: string; content: string; done: Promise<void> }[]>([]);
+  const savesRef = useRef<{ file: string; content: string; done: ReturnType<IslandAPI['saveNote']> }[]>([]);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -73,12 +73,15 @@ export function EdgeNotes() {
     if (pendingRef.current) {
       const { file, content } = pendingRef.current;
       const existing = savesRef.current.find(save => save.file === file && save.content === content);
-      const done = existing?.done ?? window.island.saveNote(file, content);
+      const revision = file === SCRATCHPAD ? scratchpadRevision.current : undefined;
+      const done = existing?.done ?? window.island.saveNote(file, content, revision);
       if (!existing) savesRef.current.push({ file, content, done });
       setSaving(true);
       setSaveError(null);
       try {
-        await done;
+        if (await done === 'stale' && revision === scratchpadRevision.current) {
+          throw Error('便签有新摘录，草稿已保留，请重试保存');
+        }
       } catch (error) {
         setSaving(false);
         // Electron prefixes rejected invokes with the channel name; keep only the reason main reported.
@@ -102,20 +105,17 @@ export function EdgeNotes() {
       const nextFile = next.activeFile;
       const nextContent = next.content;
       const currentFile = nextFile === activeFileRef.current;
-      const previous = savedContentRef.current;
+      const previousRevision = scratchpadRevision.current;
+      scratchpadRevision.current = next.scratchpadRevision;
       const pending = pendingRef.current;
       const unsaved = next.unsavedFiles?.includes(nextFile) ?? false;
       const savedIndex = savesRef.current.findIndex(save => save.file === nextFile && save.content === nextContent);
       const ownSave = savedIndex >= 0 && !unsaved;
       if (ownSave) savesRef.current.splice(savedIndex, 1);
-      if (currentFile && pending?.file === nextFile && !ownSave && !unsaved && previous.file === nextFile && nextContent.startsWith(previous.content)) {
-        const appended = nextContent.slice(previous.content.length);
-        if (appended) {
-          pending.content += appended;
-          setDraft(pending.content);
-        }
+      if (pending?.file === SCRATCHPAD && next.appendedExcerpt && next.scratchpadRevision > previousRevision) {
+        pending.content = appendExcerpt(pending.content, next.appendedExcerpt);
+        if (currentFile && nextFile === SCRATCHPAD) setDraft(pending.content);
       }
-      if (currentFile) savedContentRef.current = { file: nextFile, content: nextContent };
       if (ownSave && pending?.file === nextFile && pending.content === nextContent) {
         pendingRef.current = null;
         setSaving(false);
@@ -140,7 +140,7 @@ export function EdgeNotes() {
     const stop = window.island.onNotesState(sync);
     void window.island.getNotesState().then(initial => {
       activeFileRef.current = initial.activeFile;
-      savedContentRef.current = { file: initial.activeFile, content: initial.content };
+      scratchpadRevision.current = initial.scratchpadRevision;
       setState(initial);
       setDraft(initial.content);
       if (initial.unsavedFiles?.includes(initial.activeFile)) {
@@ -276,7 +276,7 @@ export function EdgeNotes() {
 
   function applyNote(next: EdgeNotesState) {
     activeFileRef.current = next.activeFile;
-    savedContentRef.current = { file: activeFileRef.current, content: next.content };
+    scratchpadRevision.current = next.scratchpadRevision;
     setState(next);
     setDraft(next.content);
     if (next.unsavedFiles?.includes(next.activeFile)) {
