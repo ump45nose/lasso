@@ -57,7 +57,7 @@ class ApiChatSession {
   model: string;
   messages: ApiChatMessage[] = [];
   draft = '';
-  pendingImage: ImageInput | null = null;
+  private pendingImage: ImageInput | null = null;
   running = false;
   error: string | null = null;
   private controller: AbortController | null = null;
@@ -267,14 +267,6 @@ class ApiChatSession {
     }
   }
 
-  latestAnswerText(): string {
-    for (let i = this.messages.length - 1; i >= 0; i--) {
-      const m = this.messages[i];
-      if (m.role === 'assistant' && m.text.trim()) return m.text.trim();
-    }
-    return '';
-  }
-
   dispose() {
     this.stop();
     if (this.pendingImage) {
@@ -464,7 +456,7 @@ export class TaskManager {
       return existing;
     }
     this.discardStandby(target);
-    const task = this.makeTask('待命', true, { target });
+    const task = this.makeTask('待命', target);
     this.attach(task);
     task.view!.setBounds(this.lastBounds);
     task.view!.webContents.setBackgroundThrottling(true);
@@ -609,8 +601,7 @@ export class TaskManager {
     return image && !image.isEmpty() ? 'data:image/jpeg;base64,' + image.toJPEG(82).toString('base64') : null;
   }
 
-  private makeTask(title: string, preparing: boolean, options: LaunchOptions): Task {
-    const target = options.target || this.settings().lastTarget;
+  private makeTask(title: string, target: Target): Task {
     return {
       target,
       apiChat: null,
@@ -625,7 +616,7 @@ export class TaskManager {
       emulated: false,
       adapter: null,
       loading: target !== 'api',
-      preparing: target !== 'api' && preparing,
+      preparing: target !== 'api',
       error: null,
       activity: target === 'api' ? 'idle' : 'unknown',
       hasDraft: false,
@@ -645,7 +636,7 @@ export class TaskManager {
     };
   }
 
-  private create(title = '新对话', preparing = false, options: LaunchOptions = {}) {
+  private create(title: string, options: LaunchOptions) {
     const target = options.target || this.settings().lastTarget;
     let task: Task;
     const standby = target === 'chatgpt' || target === 'gemini' ? this.standbys.get(target) : undefined;
@@ -656,16 +647,14 @@ export class TaskManager {
       task.view!.setVisible(false);
       task.view!.webContents.setBackgroundThrottling(false);
       task.title = title;
-      task.preparing = preparing;
+      task.preparing = true;
     } else {
-      task = this.makeTask(title, preparing, options);
+      task = this.makeTask(title, target);
     }
     if (this.active) this.active.lastActivityAt = Date.now();
     this.tasks.set(task.id, task);
     this.activeId = task.id;
     if (target === 'api') {
-      task.loading = false;
-      task.preparing = false;
       const binding = this.resolveDefaultApiBinding(options.connectionId, options.model);
       task.apiChat = new ApiChatSession(task.id, binding.connectionId, binding.model, this.images, this.mediaService, titleCandidate => {
         task.lastActivityAt = Date.now();
@@ -691,7 +680,7 @@ export class TaskManager {
   }
 
   seedApiExchange(input: { title: string; connectionId: string; model: string; userText: string; assistantText: string }): string {
-    const task = this.create(input.title || 'API 追问', false, {
+    const task = this.create(input.title || 'API 追问', {
       target: 'api',
       connectionId: input.connectionId,
       model: input.model
@@ -813,16 +802,10 @@ export class TaskManager {
     });
   }
 
-  newChat(fresh = true, options: LaunchOptions = {}) {
-    const task = this.create('新对话', fresh, options);
+  newChat(options: LaunchOptions) {
+    const task = this.create('新对话', options);
     if (task.apiChat) {
       this.emitApiChat(task, true);
-      return task.id;
-    }
-    if (!fresh) {
-      const navigation = task.warmNavigation ?? this.navigate(task, task.target === 'gemini' ? homes.gemini : homes.chatgpt);
-      task.warmNavigation = undefined;
-      void navigation.then(() => { if (this.tasks.has(task.id)) this.scheduleWarm(); }).catch(() => {});
       return task.id;
     }
     const controller = (task.controller = new AbortController());
@@ -840,10 +823,6 @@ export class TaskManager {
         }
       });
     return task.id;
-  }
-
-  openChat() {
-    if (!this.active) this.newChat(false);
   }
 
   private async prepareNew(task: Task, signal: AbortSignal) {
@@ -932,7 +911,7 @@ export class TaskManager {
   async runPreset(preset: Preset, text: string, options: LaunchOptions = {}): Promise<{ error: string | null }> {
     const target = options.target || preset.target;
     if (target === 'api') {
-      const task = this.create(preset.name, false, {
+      const task = this.create(preset.name, {
         ...options,
         target: 'api',
         connectionId: options.connectionId || preset.connectionId,
@@ -950,7 +929,7 @@ export class TaskManager {
       }
       return { error: null };
     }
-    const task = this.create(preset.name, true, { ...options, target });
+    const task = this.create(preset.name, { ...options, target });
     task.preset = task.target === preset.target ? preset : { ...preset, target: task.target, model: '', effort: '' };
     task.pendingText = text;
     task.image = options.imageId ? this.images.get(options.imageId) || null : null;
@@ -1079,18 +1058,10 @@ export class TaskManager {
     this.apiSession(id).setImage(image);
   }
 
-  apiChatPendingImage(id: string): ImageInput | null {
-    return this.apiSession(id).pendingImage;
-  }
-
-  apiChatLatestAnswer(id: string): string {
-    return this.apiSession(id).latestAnswerText();
-  }
-
   ensureActiveApiTask(): string {
     const active = this.active;
     if (active?.apiChat) return active.id;
-    return this.newChat(true, { target: 'api' });
+    return this.newChat({ target: 'api' });
   }
 
   cancelDelivery() {

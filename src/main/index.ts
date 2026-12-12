@@ -1015,7 +1015,7 @@ function launchTask(options: LaunchOptions) {
   closePalette(false);
   clearSelection();
   if (options.target) rememberTarget(options.target);
-  tasks.newChat(true, options);
+  tasks.newChat(options);
   layout();
   showWindow();
   publish();

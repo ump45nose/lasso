@@ -134,10 +134,6 @@ export class VoiceAssistant {
     this.capsuleWindow = null;
   }
 
-  syncAppearance(): void {
-    this.updateShell({ fonts: this.deps.appearance() }, false);
-  }
-
   /** Called by Lasso screenshot manager when a screenshot finishes while voice capsule is open or awaiting image. */
   attachImage(image: { path: string; thumbnail: string }, label = '已附截图'): void {
     this.attachment = { path: image.path, thumbnail: image.thumbnail, label };

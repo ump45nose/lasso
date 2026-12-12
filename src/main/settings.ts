@@ -10,8 +10,7 @@ import {
   type NookReminderPrefs,
   type PomodoroSettings,
   type Preset,
-  type Settings,
-  type SuiteSettings
+  type Settings
 } from '../shared/contracts';
 import { memoryDefaults, validMemorySettings } from '../shared/memory';
 import { captureModes } from '../shared/capture';
@@ -285,58 +284,4 @@ export function validateGeneralSettings(value: GeneralSettings): void {
   ) {
     throw Error('常规设置无效');
   }
-}
-
-export function validateActionBarConfig(value: ActionBarConfig): ActionBarConfig {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error('动作条设置无效');
-  return normalizeActionBarConfig(value, false);
-}
-
-export function validateSuitePatch(current: Settings, patch: Partial<SuiteSettings>): Settings {
-  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw Error('桌面套件设置无效');
-  const next = { ...current };
-  if (patch.windowDragSnap !== undefined) {
-    if (typeof patch.windowDragSnap !== 'boolean') throw Error('拖拽分屏开关无效');
-    next.windowDragSnap = patch.windowDragSnap;
-  }
-  if (patch.snapDwellMs !== undefined) {
-    if (typeof patch.snapDwellMs !== 'number' || !Number.isFinite(patch.snapDwellMs)) throw Error('边缘停顿时间无效');
-    next.snapDwellMs = Math.max(80, Math.min(1200, Math.round(patch.snapDwellMs)));
-  }
-  if (patch.finderTriggers !== undefined) {
-    if (!patch.finderTriggers || typeof patch.finderTriggers.middleClick !== 'boolean' || typeof patch.finderTriggers.rightHold !== 'boolean') {
-      throw Error('访达鼠标触发设置无效');
-    }
-    next.finderTriggers = { middleClick: patch.finderTriggers.middleClick, rightHold: patch.finderTriggers.rightHold };
-  }
-  if (patch.finderTerminal !== undefined) {
-    if (!['Terminal', 'Ghostty', 'Warp', 'iTerm'].includes(patch.finderTerminal)) throw Error('终端应用选项无效');
-    next.finderTerminal = patch.finderTerminal;
-  }
-  if (patch.finderEditor !== undefined) {
-    if (!['Cursor', 'VSCode', 'Zed'].includes(patch.finderEditor)) throw Error('编辑器选项无效');
-    next.finderEditor = patch.finderEditor;
-  }
-  if (patch.clipboardMaxItems !== undefined) {
-    if (typeof patch.clipboardMaxItems !== 'number' || !Number.isInteger(patch.clipboardMaxItems) || patch.clipboardMaxItems < 20 || patch.clipboardMaxItems > 1000) {
-      throw Error('剪贴板保留条数需在 20–1000 之间');
-    }
-    next.clipboardMaxItems = patch.clipboardMaxItems;
-  }
-  if (patch.nookPrefs !== undefined) {
-    const p = patch.nookPrefs;
-    if (!p || [p.enabled, p.tasks, p.hubAttention, p.aiResets, p.localAndCustom].some(v => typeof v !== 'boolean')) {
-      throw Error('Nook 提醒设置无效');
-    }
-    next.nookPrefs = { ...p };
-  }
-  if (patch.pomodoro !== undefined) {
-    const p = patch.pomodoro;
-    const validMinutes = (v: unknown) => typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= 180;
-    if (!p || !validMinutes(p.focusMinutes) || !validMinutes(p.breakMinutes) || typeof p.soundEnabled !== 'boolean') {
-      throw Error('番茄钟时长需在 1–180 分钟之间');
-    }
-    next.pomodoro = { ...p };
-  }
-  return next;
 }

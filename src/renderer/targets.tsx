@@ -18,7 +18,6 @@ export const shortcutLabel = (value: string) =>
     .replace(/Shift/gi, '⇧')
     .replaceAll('+', '')
     .replace('Space', '空格');
-export const folderName = (path: string) => path.split('/').filter(Boolean).at(-1) || path;
 
 export function Badge({ target, kind = 'chat', dark = false }: { target: PresetTarget; kind?: 'chat' | 'image'; dark?: boolean }) {
   if (kind === 'image') return <Image size={15} className="l-badge l-badge-icon" aria-label="生图" />;
