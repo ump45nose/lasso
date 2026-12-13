@@ -1678,6 +1678,20 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
           })()`);
           await wait(250);
         }
+
+        if (shotName === 'v4-b9-8-shortcuts') {
+          await page(sw, `[...document.querySelectorAll('.l-set-lbl')].find(el => el.textContent.includes('触控板手势'))?.scrollIntoView({ block: 'center' })`);
+          await wait(250);
+          const gesturesOK = await page(
+            sw,
+            `(() => {
+              const txt = document.body.textContent || '';
+              return txt.includes('触控板手势') && txt.includes('双指捏合放大') && txt.includes('⌘⌥=') && txt.includes('⌘⌥-') && txt.includes('⌘⌥0');
+            })()`
+          );
+          if (!gesturesOK) throw Error('B9 shortcuts pane missing trackpad gesture group or formatted labels');
+          names.push(await save(sw, 'v4-b9-8b-shortcuts-gestures'));
+        }
       }
 
       // Verify true shortcut unbinding persistence (`""` stays unbound)

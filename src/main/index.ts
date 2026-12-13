@@ -663,6 +663,14 @@ async function runGlobalAction(action: GlobalActionId) {
     island.notes.toggleDrawer();
   } else if (action === 'open-finder-panel') {
     await island.finder.summon();
+  } else if (action === 'pinch-zoom-in') {
+    nativeAx().pinchZoomPressed(1, 0, 0);
+    nativeAx().pinchZoomReleased(0);
+  } else if (action === 'pinch-zoom-out') {
+    nativeAx().pinchZoomPressed(-1, 0, 0);
+    nativeAx().pinchZoomReleased(0);
+  } else if (action === 'smart-zoom') {
+    nativeAx().smartZoom();
   }
 }
 
@@ -2126,6 +2134,7 @@ else {
     });
   });
   app.on('will-quit', () => {
+    actionShortcuts?.dispose();
     voiceAssistant?.dispose();
     webdav?.dispose();
     fileServices?.stop();

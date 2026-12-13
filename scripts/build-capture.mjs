@@ -36,7 +36,7 @@ const common = ['clang++', '-std=c++17', '-fobjc-arc', '-O2', '-arch', arch, '-i
 const modules = {
   'app-icons': ['Cocoa'],
   'file-services': ['Cocoa'],
-  'capture-ax': ['Cocoa', 'ApplicationServices', 'QuartzCore'],
+  'capture-ax': ['Cocoa', 'ApplicationServices', 'QuartzCore', 'Carbon'],
   'capture-vision': ['Cocoa', 'Vision', 'ImageIO', 'CoreImage'],
   'capture-native': ['Cocoa', 'ScreenCaptureKit', 'QuartzCore', 'CoreText', 'CoreImage', 'CoreMedia', 'CoreVideo'],
   'recording-media': ['Cocoa', 'ScreenCaptureKit', 'AVFoundation', 'CoreMedia', 'CoreVideo', 'AudioToolbox'],

@@ -5,6 +5,8 @@
 #import <Carbon/Carbon.h>
 #include <cmath>
 #include <algorithm>
+#include <time.h>
+#include <unordered_map>
 #include <vector>
 #include <string>
 
@@ -2542,6 +2544,516 @@ static napi_value setStationaryWindow(napi_env e, napi_callback_info info) {
   return undefined;
 }
 
+// ───────────────────────── Native Hold-HotKey & Trackpad Pinch Engine ─────────────────────────
+
+static constexpr OSType kLassoNativeHotKeySig = 0x4C53484B; // 'LSHK'
+static constexpr CGEventType kGestureEventType = static_cast<CGEventType>(29); // NSEventTypeGesture
+static constexpr CGEventField kFieldGestureHIDType = static_cast<CGEventField>(110);
+static constexpr CGEventField kFieldGestureZoomValue = static_cast<CGEventField>(113);
+static constexpr CGEventField kFieldGesturePhase = static_cast<CGEventField>(132);
+static constexpr int64_t kHIDTypeZoom = 8;        // kIOHIDEventTypeZoom
+static constexpr int64_t kHIDTypeSmartZoom = 22;  // kIOHIDEventTypeZoomToggle
+static constexpr int64_t kPinchPhaseBegan = 1;
+static constexpr int64_t kPinchPhaseChanged = 2;
+static constexpr int64_t kPinchPhaseEnded = 4;
+
+struct NativeHotKeyEvent {
+  uint32_t id;
+  bool pressed;
+};
+
+static napi_threadsafe_function g_hotkey_tsfn = nullptr;
+static EventHandlerRef g_hotkey_handler = nullptr;
+static std::unordered_map<uint32_t, EventHotKeyRef> g_hotkey_refs;
+static id g_pinch_sleep_obs = nil;
+static id g_pinch_resign_obs = nil;
+
+static bool g_pinch_active = false;
+static uint32_t g_pinch_active_hotkey_id = 0;
+static uint32_t g_pinch_owner_hotkey_id = 0;
+static double g_pinch_active_direction = 0.0;
+static uint64_t g_pinch_required_cg_flags = 0;
+static uint64_t g_pinch_burst_gen = 0;
+static uint64_t g_pinch_repeat_gen = 0;
+static CFAbsoluteTime g_pinch_burst_end_time = 0;
+static CFAbsoluteTime g_pinch_idle_deadline = 0;
+static dispatch_source_t g_pinch_repeat_timer = nil;
+static dispatch_source_t g_pinch_idle_timer = nil;
+
+static bool isScreenLockedNow() {
+  CFDictionaryRef dict = CGSessionCopyCurrentDictionary();
+  if (!dict) return false;
+  bool locked = false;
+  CFTypeRef val = CFDictionaryGetValue(dict, CFSTR("CGSSessionScreenIsLocked"));
+  if (val) {
+    if (CFGetTypeID(val) == CFBooleanGetTypeID()) {
+      locked = CFBooleanGetValue(static_cast<CFBooleanRef>(val));
+    } else if (CFGetTypeID(val) == CFNumberGetTypeID()) {
+      int n = 0;
+      if (CFNumberGetValue(static_cast<CFNumberRef>(val), kCFNumberIntType, &n)) locked = (n != 0);
+    }
+  }
+  CFRelease(dict);
+  return locked;
+}
+
+static NSString* bundleIdUnderCursor() {
+  CGEventRef probe = CGEventCreate(nullptr);
+  if (probe) {
+    CGPoint cursor = CGEventGetLocation(probe);
+    CFRelease(probe);
+    CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+    if (list) {
+      NSArray* wins = (__bridge_transfer NSArray*)list;
+      for (NSDictionary* win in wins) {
+        NSNumber* layerNum = win[(__bridge NSString*)kCGWindowLayer];
+        if (layerNum && layerNum.intValue != 0) continue;
+        NSDictionary* boundsDict = win[(__bridge NSString*)kCGWindowBounds];
+        CGRect rect = CGRectZero;
+        if (!boundsDict || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &rect)) continue;
+        if (!CGRectContainsPoint(rect, cursor)) continue;
+        NSNumber* pidNum = win[(__bridge NSString*)kCGWindowOwnerPID];
+        if (!pidNum) continue;
+        NSRunningApplication* app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pidNum.intValue];
+        if (app.bundleIdentifier.length > 0) return app.bundleIdentifier;
+      }
+    }
+  }
+  return NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier;
+}
+
+static bool isChromiumBundle(NSString* bundleId) {
+  if (!bundleId || bundleId.length == 0) return false;
+  static NSArray<NSString*>* const prefixes = @[
+    @"com.google.Chrome",
+    @"org.chromium.Chromium",
+    @"company.thebrowser.Browser",
+    @"com.operasoftware.Opera",
+    @"com.microsoft.edgemac",
+    @"com.vivaldi.Vivaldi",
+    @"com.brave.Browser",
+    @"com.valvesoftware.steam"
+  ];
+  for (NSString* item in prefixes) {
+    if ([bundleId containsString:item]) return true;
+  }
+  return false;
+}
+
+static void stopPinchRepeatTimerOnMain() {
+  g_pinch_repeat_gen++;
+  if (g_pinch_repeat_timer) {
+    dispatch_source_cancel(g_pinch_repeat_timer);
+    g_pinch_repeat_timer = nil;
+  }
+}
+
+static void stopPinchIdleTimerOnMain() {
+  if (g_pinch_idle_timer) {
+    dispatch_source_cancel(g_pinch_idle_timer);
+    g_pinch_idle_timer = nil;
+  }
+  g_pinch_idle_deadline = 0;
+}
+
+static void resetPinchStateWithoutPostingOnMain() {
+  g_pinch_burst_gen++;
+  stopPinchRepeatTimerOnMain();
+  stopPinchIdleTimerOnMain();
+  g_pinch_active = false;
+  g_pinch_active_hotkey_id = 0;
+  g_pinch_owner_hotkey_id = 0;
+  g_pinch_active_direction = 0.0;
+  g_pinch_required_cg_flags = 0;
+  g_pinch_burst_end_time = 0;
+}
+
+static void postMagnifyGestureOnMain(int64_t phase, double magnification) {
+  if (isScreenLockedNow() || !AXIsProcessTrusted()) {
+    resetPinchStateWithoutPostingOnMain();
+    return;
+  }
+  // Never emit hidType 61/62 (beginGesture/endGesture), which triggers SkyLight WSGestureEventProcessor assert on macOS 27.
+  CGEventRef ev = CGEventCreate(nullptr);
+  if (!ev) return;
+  CGEventSetTimestamp(ev, static_cast<CGEventTimestamp>(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)));
+  CGEventSetType(ev, kGestureEventType);
+  CGEventSetFlags(ev, static_cast<CGEventFlags>(0));
+  CGEventSetIntegerValueField(ev, kFieldGestureHIDType, kHIDTypeZoom);
+  CGEventSetIntegerValueField(ev, kFieldGesturePhase, phase);
+  CGEventSetDoubleValueField(ev, kFieldGestureZoomValue, magnification);
+  CGEventPost(kCGSessionEventTap, ev);
+  CFRelease(ev);
+}
+
+static void endPinchGestureIfNeededOnMain() {
+  g_pinch_burst_gen++;
+  stopPinchRepeatTimerOnMain();
+  stopPinchIdleTimerOnMain();
+  g_pinch_active_hotkey_id = 0;
+  g_pinch_owner_hotkey_id = 0;
+  g_pinch_active_direction = 0.0;
+  g_pinch_required_cg_flags = 0;
+  g_pinch_burst_end_time = 0;
+  if (g_pinch_active) {
+    g_pinch_active = false;
+    postMagnifyGestureOnMain(kPinchPhaseEnded, 0.0);
+  }
+}
+
+static void schedulePinchIdleEndOnMain() {
+  stopPinchIdleTimerOnMain();
+  CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+  CFAbsoluteTime baseEnd = std::max(now, g_pinch_burst_end_time);
+  g_pinch_idle_deadline = baseEnd + 0.45;
+
+  dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+  dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_MSEC), 30 * NSEC_PER_MSEC, 5 * NSEC_PER_MSEC);
+  dispatch_source_set_event_handler(timer, ^{
+    if (!g_pinch_active || g_pinch_active_hotkey_id != 0) {
+      stopPinchIdleTimerOnMain();
+      return;
+    }
+    CFAbsoluteTime cur = CFAbsoluteTimeGetCurrent();
+    if (cur < g_pinch_burst_end_time) return;
+    CGEventFlags liveFlags = CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState);
+    bool modifiersReleased = (g_pinch_required_cg_flags == 0) ||
+                             ((static_cast<uint64_t>(liveFlags) & g_pinch_required_cg_flags) != g_pinch_required_cg_flags);
+    bool expired = (cur >= g_pinch_idle_deadline);
+    if (modifiersReleased || expired) {
+      endPinchGestureIfNeededOnMain();
+    }
+  });
+  g_pinch_idle_timer = timer;
+  dispatch_resume(timer);
+}
+
+static void callNativeHotKeyJS(napi_env env, napi_value js_cb, void*, void* data) {
+  auto* ev = static_cast<NativeHotKeyEvent*>(data);
+  if (env && js_cb && ev) {
+    napi_value obj, idVal, kindVal, recv;
+    napi_create_object(env, &obj);
+    napi_create_uint32(env, ev->id, &idVal);
+    napi_create_string_utf8(env, ev->pressed ? "pressed" : "released", NAPI_AUTO_LENGTH, &kindVal);
+    napi_set_named_property(env, obj, "id", idVal);
+    napi_set_named_property(env, obj, "kind", kindVal);
+    napi_get_undefined(env, &recv);
+    napi_call_function(env, recv, js_cb, 1, &obj, nullptr);
+  }
+  delete ev;
+}
+
+static OSStatus nativeHotKeyCarbonHandler(EventHandlerCallRef, EventRef event, void*) {
+  EventHotKeyID hotKeyID = {0, 0};
+  OSStatus status = GetEventParameter(
+      event,
+      kEventParamDirectObject,
+      typeEventHotKeyID,
+      nullptr,
+      sizeof(EventHotKeyID),
+      nullptr,
+      &hotKeyID);
+  if (status != noErr || hotKeyID.signature != kLassoNativeHotKeySig) {
+    return eventNotHandledErr;
+  }
+  if (!g_hotkey_tsfn) return noErr;
+  bool pressed = (GetEventKind(event) == kEventHotKeyPressed);
+  auto* ev = new NativeHotKeyEvent{hotKeyID.id, pressed};
+  if (napi_call_threadsafe_function(g_hotkey_tsfn, ev, napi_tsfn_nonblocking) != napi_ok) delete ev;
+  return noErr;
+}
+
+static void stopNativeHotKeyMonitoring() {
+  onMain(^{
+    endPinchGestureIfNeededOnMain();
+    for (auto& kv : g_hotkey_refs) {
+      if (kv.second) UnregisterEventHotKey(kv.second);
+    }
+    g_hotkey_refs.clear();
+    if (g_hotkey_handler) {
+      RemoveEventHandler(g_hotkey_handler);
+      g_hotkey_handler = nullptr;
+    }
+    NSNotificationCenter* wsCenter = NSWorkspace.sharedWorkspace.notificationCenter;
+    if (g_pinch_sleep_obs) {
+      [wsCenter removeObserver:g_pinch_sleep_obs];
+      g_pinch_sleep_obs = nil;
+    }
+    if (g_pinch_resign_obs) {
+      [wsCenter removeObserver:g_pinch_resign_obs];
+      g_pinch_resign_obs = nil;
+    }
+    if (g_hotkey_tsfn) {
+      napi_release_threadsafe_function(g_hotkey_tsfn, napi_tsfn_abort);
+      g_hotkey_tsfn = nullptr;
+    }
+  });
+}
+
+static napi_value startNativeHotKeyWatch(napi_env e, napi_callback_info info) {
+  size_t n = 1;
+  napi_value args[1];
+  napi_get_cb_info(e, info, &n, args, nullptr, nullptr);
+  napi_valuetype type;
+  if (n != 1 || napi_typeof(e, args[0], &type) != napi_ok || type != napi_function) {
+    napi_throw_type_error(e, nullptr, "native hotkey callback required");
+    return nullptr;
+  }
+  stopNativeHotKeyMonitoring();
+  napi_value name;
+  napi_create_string_utf8(e, "lasso-native-hotkey", NAPI_AUTO_LENGTH, &name);
+  if (napi_create_threadsafe_function(e, args[0], nullptr, name, 0, 1, nullptr, nullptr, nullptr,
+                                    callNativeHotKeyJS, &g_hotkey_tsfn) != napi_ok) {
+    napi_throw_error(e, nullptr, "Could not create native hotkey callback");
+    return nullptr;
+  }
+  napi_unref_threadsafe_function(e, g_hotkey_tsfn);
+  onMain(^{
+    EventTypeSpec specs[2] = {
+      {kEventClassKeyboard, kEventHotKeyPressed},
+      {kEventClassKeyboard, kEventHotKeyReleased}
+    };
+    InstallEventHandler(GetApplicationEventTarget(), nativeHotKeyCarbonHandler, 2, specs, nullptr, &g_hotkey_handler);
+    NSNotificationCenter* wsCenter = NSWorkspace.sharedWorkspace.notificationCenter;
+    g_pinch_sleep_obs = [wsCenter addObserverForName:NSWorkspaceScreensDidSleepNotification
+                                              object:nil
+                                               queue:NSOperationQueue.mainQueue
+                                          usingBlock:^(NSNotification*) { resetPinchStateWithoutPostingOnMain(); }];
+    g_pinch_resign_obs = [wsCenter addObserverForName:NSWorkspaceSessionDidResignActiveNotification
+                                               object:nil
+                                                queue:NSOperationQueue.mainQueue
+                                           usingBlock:^(NSNotification*) { resetPinchStateWithoutPostingOnMain(); }];
+  });
+  napi_value result;
+  napi_get_undefined(e, &result);
+  return result;
+}
+
+static napi_value stopNativeHotKeyWatch(napi_env e, napi_callback_info) {
+  stopNativeHotKeyMonitoring();
+  napi_value result;
+  napi_get_undefined(e, &result);
+  return result;
+}
+
+static napi_value registerNativeHotKey(napi_env e, napi_callback_info info) {
+  size_t n = 3;
+  napi_value args[3];
+  napi_get_cb_info(e, info, &n, args, nullptr, nullptr);
+  uint32_t id = 0, keyCode = 0, carbonModifiers = 0;
+  if (n < 3 ||
+      napi_get_value_uint32(e, args[0], &id) != napi_ok ||
+      napi_get_value_uint32(e, args[1], &keyCode) != napi_ok ||
+      napi_get_value_uint32(e, args[2], &carbonModifiers) != napi_ok) {
+    napi_value f;
+    napi_get_boolean(e, false, &f);
+    return f;
+  }
+  __block bool ok = false;
+  onMain(^{
+    auto it = g_hotkey_refs.find(id);
+    if (it != g_hotkey_refs.end()) {
+      if (it->second) UnregisterEventHotKey(it->second);
+      g_hotkey_refs.erase(it);
+    }
+    EventHotKeyRef ref = nullptr;
+    EventHotKeyID hotKeyID = {kLassoNativeHotKeySig, id};
+    OSStatus status = RegisterEventHotKey(keyCode, carbonModifiers, hotKeyID, GetApplicationEventTarget(), kEventHotKeyExclusive, &ref);
+    if (status == noErr && ref) {
+      g_hotkey_refs[id] = ref;
+      ok = true;
+    }
+  });
+  napi_value res;
+  napi_get_boolean(e, ok, &res);
+  return res;
+}
+
+static napi_value unregisterNativeHotKey(napi_env e, napi_callback_info info) {
+  size_t n = 1;
+  napi_value args[1];
+  napi_get_cb_info(e, info, &n, args, nullptr, nullptr);
+  uint32_t id = 0;
+  if (n >= 1 && napi_get_value_uint32(e, args[0], &id) == napi_ok) {
+    onMain(^{
+      if (g_pinch_active && (g_pinch_active_hotkey_id == id || g_pinch_owner_hotkey_id == id)) {
+        endPinchGestureIfNeededOnMain();
+      }
+      auto it = g_hotkey_refs.find(id);
+      if (it != g_hotkey_refs.end()) {
+        if (it->second) UnregisterEventHotKey(it->second);
+        g_hotkey_refs.erase(it);
+      }
+    });
+  }
+  napi_value result;
+  napi_get_undefined(e, &result);
+  return result;
+}
+
+static napi_value pinchZoomPressed(napi_env e, napi_callback_info info) {
+  size_t n = 3;
+  napi_value args[3];
+  napi_get_cb_info(e, info, &n, args, nullptr, nullptr);
+  double direction = 1.0;
+  uint32_t hotKeyId = 0;
+  double cgFlagsDouble = 0.0;
+  if (n >= 1) napi_get_value_double(e, args[0], &direction);
+  if (n >= 2) napi_get_value_uint32(e, args[1], &hotKeyId);
+  if (n >= 3) napi_get_value_double(e, args[2], &cgFlagsDouble);
+  uint64_t requiredCGFlags = cgFlagsDouble > 0 ? static_cast<uint64_t>(cgFlagsDouble) : 0ULL;
+
+  __block bool ok = false;
+  onMain(^{
+    if (isScreenLockedNow()) {
+      ok = true;
+      return;
+    }
+    if (!AXIsProcessTrusted()) {
+      ok = false;
+      return;
+    }
+    ok = true;
+
+    stopPinchIdleTimerOnMain();
+    stopPinchRepeatTimerOnMain();
+    g_pinch_burst_gen++;
+    uint64_t burstGen = g_pinch_burst_gen;
+
+    std::vector<std::pair<double, double>> frames;
+    double cursorDelay = 0.0;
+
+    if (!g_pinch_active) {
+      NSString* targetBundle = bundleIdUnderCursor();
+      postMagnifyGestureOnMain(kPinchPhaseBegan, 0.0);
+      g_pinch_active = true;
+      cursorDelay = 0.008;
+
+      // Chromium requires accumulated scale > 1.5 (zoom-in) or < 0.667 (zoom-out)
+      // delivered in small incremental frames (RenderWidgetHostViewMac::PinchEvent).
+      if (isChromiumBundle(targetBundle)) {
+        const int kickCount = 8;
+        const double kickDelta = direction > 0 ? 0.055 : -0.052;
+        for (int i = 0; i < kickCount; i++) {
+          frames.push_back({cursorDelay, kickDelta});
+          cursorDelay += 0.007;
+        }
+      }
+    }
+
+    g_pinch_active_hotkey_id = hotKeyId;
+    g_pinch_owner_hotkey_id = hotKeyId;
+    g_pinch_active_direction = direction;
+    g_pinch_required_cg_flags = requiredCGFlags;
+
+    const int stepFrames = 4;
+    const double perFrameDelta = (direction * 0.18) / static_cast<double>(stepFrames);
+    for (int i = 0; i < stepFrames; i++) {
+      frames.push_back({cursorDelay, perFrameDelta});
+      cursorDelay += 0.010;
+    }
+
+    g_pinch_burst_end_time = CFAbsoluteTimeGetCurrent() + cursorDelay + 0.015;
+
+    for (const auto& entry : frames) {
+      double delay = entry.first;
+      double delta = entry.second;
+      if (delay <= 0.0) {
+        if (g_pinch_active && burstGen == g_pinch_burst_gen) {
+          postMagnifyGestureOnMain(kPinchPhaseChanged, delta);
+        }
+      } else {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+          if (g_pinch_active && burstGen == g_pinch_burst_gen) {
+            postMagnifyGestureOnMain(kPinchPhaseChanged, delta);
+          }
+        });
+      }
+    }
+
+    double repeatDelay = std::max(0.26, cursorDelay + 0.05);
+    uint64_t repeatGen = g_pinch_repeat_gen;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(repeatDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+      if (repeatGen != g_pinch_repeat_gen || !g_pinch_active || g_pinch_active_hotkey_id != hotKeyId) return;
+      if (g_pinch_repeat_timer) {
+        dispatch_source_cancel(g_pinch_repeat_timer);
+        g_pinch_repeat_timer = nil;
+      }
+      dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+      dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0), 24 * NSEC_PER_MSEC, 4 * NSEC_PER_MSEC);
+      dispatch_source_set_event_handler(timer, ^{
+        if (!g_pinch_active || g_pinch_active_hotkey_id != hotKeyId) {
+          stopPinchRepeatTimerOnMain();
+          return;
+        }
+        postMagnifyGestureOnMain(kPinchPhaseChanged, g_pinch_active_direction * 0.045);
+      });
+      g_pinch_repeat_timer = timer;
+      dispatch_resume(timer);
+    });
+  });
+
+  napi_value res;
+  napi_get_boolean(e, ok, &res);
+  return res;
+}
+
+static napi_value pinchZoomReleased(napi_env e, napi_callback_info info) {
+  size_t n = 1;
+  napi_value args[1];
+  napi_get_cb_info(e, info, &n, args, nullptr, nullptr);
+  uint32_t hotKeyId = 0;
+  if (n >= 1 && napi_get_value_uint32(e, args[0], &hotKeyId) == napi_ok) {
+    onMain(^{
+      if (g_pinch_active_hotkey_id != hotKeyId) return;
+      stopPinchRepeatTimerOnMain();
+      g_pinch_active_hotkey_id = 0;
+      g_pinch_active_direction = 0.0;
+      if (!g_pinch_active) return;
+      schedulePinchIdleEndOnMain();
+    });
+  }
+  napi_value result;
+  napi_get_undefined(e, &result);
+  return result;
+}
+
+static napi_value smartZoom(napi_env e, napi_callback_info) {
+  __block bool ok = false;
+  onMain(^{
+    if (isScreenLockedNow()) {
+      ok = true;
+      return;
+    }
+    if (!AXIsProcessTrusted()) {
+      ok = false;
+      return;
+    }
+    ok = true;
+    endPinchGestureIfNeededOnMain();
+    CGEventRef ev = CGEventCreate(nullptr);
+    if (!ev) return;
+    CGEventSetTimestamp(ev, static_cast<CGEventTimestamp>(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)));
+    CGEventSetType(ev, kGestureEventType);
+    CGEventSetFlags(ev, static_cast<CGEventFlags>(0));
+    CGEventSetIntegerValueField(ev, kFieldGestureHIDType, kHIDTypeSmartZoom);
+    CGEventPost(kCGSessionEventTap, ev);
+    CFRelease(ev);
+  });
+  napi_value res;
+  napi_get_boolean(e, ok, &res);
+  return res;
+}
+
+static napi_value resetPinchZoom(napi_env e, napi_callback_info) {
+  onMain(^{
+    endPinchGestureIfNeededOnMain();
+  });
+  napi_value result;
+  napi_get_undefined(e, &result);
+  return result;
+}
+
 static napi_value init(napi_env e,napi_value exports){
   napi_property_descriptor d[]={
     {"query",nullptr,query,nullptr,nullptr,nullptr,napi_default,nullptr},
@@ -2577,7 +3089,15 @@ static napi_value init(napi_env e,napi_value exports){
     {"stopFullscreenWatch",nullptr,stopFullscreenWatch,nullptr,nullptr,nullptr,napi_default,nullptr},
     {"startOutsideClickWatch",nullptr,startOutsideClickWatch,nullptr,nullptr,nullptr,napi_default,nullptr},
     {"stopOutsideClickWatch",nullptr,stopOutsideClickWatch,nullptr,nullptr,nullptr,napi_default,nullptr},
-    {"setStationaryWindow",nullptr,setStationaryWindow,nullptr,nullptr,nullptr,napi_default,nullptr}
+    {"setStationaryWindow",nullptr,setStationaryWindow,nullptr,nullptr,nullptr,napi_default,nullptr},
+    {"startNativeHotKeyWatch",nullptr,startNativeHotKeyWatch,nullptr,nullptr,nullptr,napi_default,nullptr},
+    {"stopNativeHotKeyWatch",nullptr,stopNativeHotKeyWatch,nullptr,nullptr,nullptr,napi_default,nullptr},
+    {"registerNativeHotKey",nullptr,registerNativeHotKey,nullptr,nullptr,nullptr,napi_default,nullptr},
+    {"unregisterNativeHotKey",nullptr,unregisterNativeHotKey,nullptr,nullptr,nullptr,napi_default,nullptr},
+    {"pinchZoomPressed",nullptr,pinchZoomPressed,nullptr,nullptr,nullptr,napi_default,nullptr},
+    {"pinchZoomReleased",nullptr,pinchZoomReleased,nullptr,nullptr,nullptr,napi_default,nullptr},
+    {"smartZoom",nullptr,smartZoom,nullptr,nullptr,nullptr,napi_default,nullptr},
+    {"resetPinchZoom",nullptr,resetPinchZoom,nullptr,nullptr,nullptr,napi_default,nullptr}
   };
   napi_define_properties(e,exports,sizeof(d)/sizeof(d[0]),d);
   napi_add_env_cleanup_hook(e, [](void*) {
@@ -2588,6 +3108,7 @@ static napi_value init(napi_env e,napi_value exports){
     stopIslandBlocker();
     stopFullscreenMonitoring();
     stopOutsideClickMonitoring();
+    stopNativeHotKeyMonitoring();
   }, nullptr);
   return exports;
 }

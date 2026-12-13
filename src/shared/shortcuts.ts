@@ -26,7 +26,10 @@ export type GlobalActionId =
   | 'snap-coding-ai'
   | 'snap-equal-split'
   | 'snap-prev-display'
-  | 'snap-next-display';
+  | 'snap-next-display'
+  | 'pinch-zoom-in'
+  | 'pinch-zoom-out'
+  | 'smart-zoom';
 
 export const globalActionIds: GlobalActionId[] = [
   ...captureModes,
@@ -54,7 +57,10 @@ export const globalActionIds: GlobalActionId[] = [
   'snap-coding-ai',
   'snap-equal-split',
   'snap-prev-display',
-  'snap-next-display'
+  'snap-next-display',
+  'pinch-zoom-in',
+  'pinch-zoom-out',
+  'smart-zoom'
 ];
 
 export const globalActionLabels: Record<GlobalActionId, string> = {
@@ -83,8 +89,17 @@ export const globalActionLabels: Record<GlobalActionId, string> = {
   'snap-coding-ai': '2:1 双栏分屏',
   'snap-equal-split': '1:1 双栏分屏',
   'snap-prev-display': '移至左显示器',
-  'snap-next-display': '移至右显示器'
+  'snap-next-display': '移至右显示器',
+  'pinch-zoom-in': '双指捏合放大',
+  'pinch-zoom-out': '双指捏合缩小',
+  'smart-zoom': '双指双击智能缩放'
 };
+
+export type NativeGestureActionId = 'pinch-zoom-in' | 'pinch-zoom-out' | 'smart-zoom';
+export const nativeGestureActionIds: readonly NativeGestureActionId[] = ['pinch-zoom-in', 'pinch-zoom-out', 'smart-zoom'];
+export function isNativeGestureAction(action: GlobalActionId): action is NativeGestureActionId {
+  return action === 'pinch-zoom-in' || action === 'pinch-zoom-out' || action === 'smart-zoom';
+}
 
 export type EditorActionId = 'text-select' | 'select' | 'arrow' | 'line' | 'rectangle' | 'ellipse' | 'pen' | 'highlight' | 'text' | 'number' | 'redact' | 'mosaic' | 'blur' | 'crop' | 'picker' | 'copy' | 'save' | 'quick-save' | 'pin';
 export const editorActionIds: EditorActionId[] = ['text-select', 'select', 'arrow', 'line', 'rectangle', 'ellipse', 'pen', 'highlight', 'text', 'number', 'redact', 'mosaic', 'blur', 'crop', 'picker', 'copy', 'save', 'quick-save', 'pin'];
@@ -142,4 +157,45 @@ export function validateEditorShortcuts(map: EditorShortcutMap): string | null {
     seen.set(key, action);
   }
   return null;
+}
+
+const macKeyCodes: Record<string, number> = {
+  a: 0, s: 1, d: 2, f: 3, h: 4, g: 5, z: 6, x: 7, c: 8, v: 9, b: 11, q: 12, w: 13, e: 14, r: 15, y: 16, t: 17,
+  '1': 18, '2': 19, '3': 20, '4': 21, '6': 22, '5': 23, equal: 24, plus: 24, '9': 25, '7': 26, minus: 27, '8': 28, '0': 29,
+  bracketright: 30, o: 31, u: 32, bracketleft: 33, i: 34, p: 35, enter: 36, l: 37, j: 38, quote: 39, k: 40,
+  semicolon: 41, backslash: 42, comma: 43, slash: 44, n: 45, m: 46, period: 47, tab: 48, space: 49, backtick: 50,
+  backspace: 51, escape: 53,
+  f1: 122, f2: 120, f3: 99, f4: 118, f5: 96, f6: 97, f7: 98, f8: 100, f9: 101, f10: 109, f11: 103, f12: 111,
+  f13: 105, f14: 107, f15: 113, f16: 106, f17: 64, f18: 79, f19: 80, f20: 90,
+  home: 115, pageup: 116, delete: 117, end: 119, pagedown: 121, left: 123, right: 124, down: 125, up: 126
+};
+
+const macKeypadAlias: Record<number, number> = {
+  24: 69, // Equal -> KeypadPlus
+  27: 78, // Minus -> KeypadMinus
+  29: 82  // 0 -> Keypad0
+};
+
+export interface MacHotKeySpec {
+  keyCode: number;
+  keypadAliasKeyCode?: number;
+  carbonModifiers: number;
+  cgFlags: number;
+}
+
+export function parseMacHotKey(shortcut: string): MacHotKeySpec | null {
+  if (!shortcut) return null;
+  const parts = shortcutParts(shortcut);
+  if (!parts) return null;
+  const keyCode = macKeyCodes[parts.key];
+  if (keyCode === undefined) return null;
+  let carbonModifiers = 0;
+  let cgFlags = 0;
+  for (const mod of parts.modifiers) {
+    if (mod === 'command') { carbonModifiers |= 256; cgFlags |= 0x100000; }
+    else if (mod === 'shift') { carbonModifiers |= 512; cgFlags |= 0x20000; }
+    else if (mod === 'alt') { carbonModifiers |= 2048; cgFlags |= 0x80000; }
+    else if (mod === 'control') { carbonModifiers |= 4096; cgFlags |= 0x40000; }
+  }
+  return { keyCode, keypadAliasKeyCode: macKeypadAlias[keyCode], carbonModifiers, cgFlags };
 }

@@ -38,6 +38,14 @@ export interface NativeAx {
   startOutsideClickWatch(handle: Buffer, cb: () => void): void;
   stopOutsideClickWatch(): void;
   setStationaryWindow(handle: Buffer, visibleOnFullScreen?: boolean): void;
+  startNativeHotKeyWatch(cb: (event: { id: number; kind: 'pressed' | 'released' }) => void): void;
+  stopNativeHotKeyWatch(): void;
+  registerNativeHotKey(id: number, keyCode: number, carbonModifiers: number): boolean;
+  unregisterNativeHotKey(id: number): void;
+  pinchZoomPressed(direction: number, hotKeyId: number, requiredCGFlags: number): boolean;
+  pinchZoomReleased(hotKeyId: number): void;
+  smartZoom(): boolean;
+  resetPinchZoom(): void;
 }
 
 let ax: NativeAx | undefined;

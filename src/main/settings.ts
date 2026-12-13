@@ -34,7 +34,10 @@ const DEFAULT_SUITE_SHORTCUTS: Partial<Record<GlobalActionId, string>> = {
   'snap-center': 'Control+Alt+Down',
   'snap-coding-ai': 'Control+Alt+Enter',
   'snap-prev-display': 'Command+Control+Alt+Left',
-  'snap-next-display': 'Command+Control+Alt+Right'
+  'snap-next-display': 'Command+Control+Alt+Right',
+  'pinch-zoom-in': 'Command+Alt+Equal',
+  'pinch-zoom-out': 'Command+Alt+Minus',
+  'smart-zoom': 'Command+Alt+0'
 };
 
 export function defaultActionBarConfig(hideLegacyTranslatePreset = false): ActionBarConfig {

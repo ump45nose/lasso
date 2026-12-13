@@ -1341,6 +1341,10 @@ const shortcutGroups: { title: string; ids: GlobalActionId[] }[] = [
       'snap-prev-display',
       'snap-next-display'
     ]
+  },
+  {
+    title: '触控板手势',
+    ids: ['pinch-zoom-in', 'pinch-zoom-out', 'smart-zoom']
   }
 ];
 

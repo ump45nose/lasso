@@ -17,6 +17,9 @@ export const shortcutLabel = (value: string) =>
     .replace(/Alt|Option/gi, '⌥')
     .replace(/Shift/gi, '⇧')
     .replaceAll('+', '')
+    .replace(/\bEqual\b/i, '=')
+    .replace(/\bMinus\b/i, '-')
+    .replace(/\bPlus\b/i, '+')
     .replace('Space', '空格');
 
 export function Badge({ target, kind = 'chat', dark = false }: { target: PresetTarget; kind?: 'chat' | 'image'; dark?: boolean }) {
