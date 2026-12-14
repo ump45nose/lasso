@@ -3177,8 +3177,9 @@ static napi_value startActionBarShield(napi_env e, napi_callback_info info) {
     // Non-zero sub-pixel alpha ensures WindowServer hit-tests the panel without changing rendered pixels.
     panel.backgroundColor = [NSColor colorWithWhite:0.0 alpha:0.001];
     panel.hasShadow = NO;
-    panel.level = kCGScreenSaverWindowLevel + 2;
+    // Set floatingPanel before level because -[NSPanel setFloatingPanel:YES] resets level to NSFloatingWindowLevel.
     panel.floatingPanel = YES;
+    panel.level = kCGScreenSaverWindowLevel + 2;
     panel.becomesKeyOnlyIfNeeded = YES;
     panel.hidesOnDeactivate = NO;
     panel.acceptsMouseMovedEvents = YES;
