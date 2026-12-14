@@ -99,6 +99,7 @@ const api: DesktopAPI = {
   voiceListOutputs: () => ipcRenderer.invoke('voice:list-outputs'),
   voiceTestSpeak: (text, presetId) => ipcRenderer.invoke('voice:test-speak', text, presetId),
   voiceTriggerTalk: () => ipcRenderer.invoke('voice:trigger-talk'),
+  voiceStartReview: opts => ipcRenderer.invoke('voice:start-review', opts),
   voiceTriggerSchedule: id => ipcRenderer.invoke('voice:trigger-schedule', id),
   voicePrewarmSchedule: id => ipcRenderer.invoke('voice:prewarm-schedule', id),
   voiceRefreshSources: () => ipcRenderer.invoke('voice:refresh-sources'),

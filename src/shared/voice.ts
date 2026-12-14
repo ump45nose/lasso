@@ -23,6 +23,7 @@ export interface VoicePronunciationRule {
 export interface VoiceScheduleRule {
   id: string;
   name: string;
+  actionKind?: 'broadcast' | 'review_invite';
   enabled: boolean;
   /** 0 = Sunday ... 6 = Saturday */
   daysOfWeek: number[];
@@ -115,6 +116,46 @@ export interface VoiceMemory {
   recentTurns: VoiceChatTurn[];
   prewarmedKeys: Record<string, string>;
   triggeredKeys: Record<string, string>;
+  completedReviewKeys: Record<string, string>;
+}
+
+export type VoiceReviewKind = 'daily' | 'weekly';
+export type VoiceLanguage = 'zh' | 'en';
+export interface VoiceReviewOptions { kind: VoiceReviewKind; date?: string; lang?: VoiceLanguage }
+export interface VoiceFullReview {
+  reviewId: string;
+  kind: VoiceReviewKind;
+  date: string;
+  content: string;
+  stageSummary: string;
+}
+export interface VoicePendingReviewSummary {
+  reviewId: string;
+  kind: VoiceReviewKind;
+  date: string;
+  bullets: string[];
+  memoryCandidates: string[];
+  clientSessionId: string;
+  saving: boolean;
+  saveError: string | null;
+}
+export interface VoiceSessionRecord {
+  id: string;
+  kind: 'chat' | 'daily_review' | 'weekly_review';
+  language: VoiceLanguage;
+  reviewDate?: string;
+  reviewId?: string;
+  startedAt: string;
+  endedAt: string;
+  turns: VoiceChatTurn[];
+  savedToReview: boolean;
+  savedBullets: string[];
+  memoryProposals: Array<{ content: string; ok: boolean }>;
+  englishPolish?: {
+    status: 'idle' | 'pending' | 'ready' | 'error';
+    items: Array<{ original: string; better: string; reason: string }>;
+    error?: string;
+  };
 }
 
 export interface VoiceAttachmentPreview {
@@ -136,6 +177,10 @@ export interface VoiceShellState {
   snoozeUntilIso: string | null;
   attachment: VoiceAttachmentPreview | null;
   lastError: string | null;
+  sessionMode?: 'chat' | 'review' | 'review_invite' | 'review_confirm';
+  sessionLanguage?: VoiceLanguage;
+  reviewProgress?: { kind: VoiceReviewKind; date: string; step: 1 | 2 | 3; stepLabel: string } | null;
+  pendingReviewSummary?: VoicePendingReviewSummary | null;
   fonts?: Appearance;
 }
 
@@ -209,6 +254,12 @@ export interface VoiceCapsuleAPI {
   getShell(): Promise<VoiceShellState>;
   triggerTalk(): Promise<void>;
   cancel(): Promise<void>;
+  skipReviewTopic(): Promise<void>;
+  finishReviewNow(): Promise<void>;
+  acceptReviewInvite(lang?: VoiceLanguage): Promise<void>;
+  confirmSaveReviewNote(): Promise<void>;
+  dismissSaveReviewNote(): Promise<void>;
+  continueReviewFromConfirm(): Promise<void>;
   snooze(minutes: number): Promise<void>;
   attachClipboardImage(): Promise<{ error: string | null }>;
   captureAreaForVoice(): Promise<{ error: string | null }>;
@@ -299,6 +350,13 @@ export const DEFAULT_VOICE_SCHEDULES: VoiceScheduleRule[] = [
     targetVolume: 45,
     listenAfterSpeak: true,
     retryOnNoReplyMinutes: 10
+  },
+  {
+    id: 'evening-review-invite', name: '每晚复盘邀约', actionKind: 'review_invite', enabled: false,
+    daysOfWeek: [0, 1, 2, 3, 4, 5, 6], hour: 22, minute: 30, prewarmMinutes: 0,
+    graceMinutes: 20, brainChannel: 'auto', externalGreetingSlot: '', promptTemplate: '',
+    includeNews: false, audioOutputName: '', bluetoothTarget: '', fallbackOutputName: '',
+    connectTimeoutSeconds: 7, targetVolume: 35, listenAfterSpeak: true, retryOnNoReplyMinutes: 0
   }
 ];
 
@@ -385,7 +443,9 @@ export function normalizeVoiceConfig(raw: unknown): VoiceConfig {
         presets: incoming.tts?.presets?.length ? incoming.tts.presets : base.tts.presets
       },
       pronunciationRules: Array.isArray(incoming.pronunciationRules) ? incoming.pronunciationRules : [],
-      schedules: Array.isArray(incoming.schedules) ? incoming.schedules : base.schedules,
+      schedules: Array.isArray(incoming.schedules)
+        ? [...incoming.schedules, ...base.schedules.filter(s => s.id === 'evening-review-invite' && !incoming.schedules!.some(x => x.id === s.id))]
+        : base.schedules,
       sources: {
         newsEnabled: incoming.sources?.newsEnabled ?? base.sources.newsEnabled,
         newsFeeds: Array.isArray(incoming.sources?.newsFeeds) ? incoming.sources.newsFeeds : [],
@@ -501,7 +561,8 @@ export function normalizeVoiceConfig(raw: unknown): VoiceConfig {
         bluetoothTarget: wake?.bluetoothAddress || wake?.bluetoothName || '',
         fallbackOutputName: wake?.fallbackSpeaker ?? '',
         connectTimeoutSeconds: wake?.connectTimeoutSeconds ?? 7
-      }
+      },
+      { ...DEFAULT_VOICE_SCHEDULES[2] }
     ],
     sources: {
       newsEnabled: true,
@@ -732,4 +793,60 @@ export function deduplicateVoiceHeadlines(raw: string[]): string[] {
     out.push(cleaned);
   }
   return out;
+}
+
+
+export function voiceReviewDate(kind: VoiceReviewKind, date?: string, now = new Date()): string {
+  if (date !== undefined && (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(Date.parse(`${date}T12:00:00Z`)) || new Date(`${date}T12:00:00Z`).toISOString().slice(0, 10) !== date)) {
+    throw new Error('复盘日期格式无效。');
+  }
+  const day = date ? new Date(`${date}T12:00:00`) : new Date(now);
+  if (kind === 'weekly') day.setDate(day.getDate() - (day.getDay() + 6) % 7);
+  return formatVoiceDayKey(day);
+}
+
+export function parseLassoVoiceUrl(raw: string, now = new Date()): Required<VoiceReviewOptions> | null {
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== 'lasso:' || url.hostname !== 'voice-review' || (url.pathname && url.pathname !== '/') || url.username || url.password || url.port) return null;
+    const kind = url.searchParams.get('kind') ?? 'daily';
+    const lang = url.searchParams.get('lang') ?? 'zh';
+    if (!['daily', 'weekly'].includes(kind) || !['zh', 'en'].includes(lang)) return null;
+    const date = url.searchParams.get('date');
+    if (date === '') return null;
+    return { kind: kind as VoiceReviewKind, date: voiceReviewDate(kind as VoiceReviewKind, date ?? undefined, now), lang: lang as VoiceLanguage };
+  } catch { return null; }
+}
+
+export function extractRememberCommand(text: string): string | null {
+  if (/[？?]$/.test(text.trim())) return null;
+  const match = text.trim().match(/^(?:请(?:你)?(?:帮我)?|帮我|替我)?(?:记住|记一下|记下来)[，,:：\s]*(.+?)[。！!]*$/);
+  const content = match?.[1]?.trim();
+  if (!content || /^[，。！？,.!?：:\s]+$/.test(content) || /^(?:了吗|了么|没有|了没|吗)$/.test(content)) return null;
+  return content;
+}
+
+export function voiceReviewCommand(text: string): 'skip' | 'finish' | 'accept' | 'reject' | 'continue' | null {
+  const clean = text.trim().replace(/[，。！？、,.!?\s]/g, '').toLowerCase();
+  if (/^(跳过(?:此项|这项|这个话题)?|下一项|skip)$/.test(clean)) return 'skip';
+  if (/^(立刻收尾|现在收尾|收尾|结束复盘|finish)$/.test(clean)) return 'finish';
+  if (/^(不用(?:记|存|保存|写入)?|不要(?:记|存|保存|写入)?|不写入|不保存|取消|明天(?:吧|再说)?|算了|no|cancel)$/.test(clean)) return 'reject';
+  if (/^(继续(?:聊|补充)?|再补充|continue)$/.test(clean)) return 'continue';
+  if (/^(好(?:的|啊|呀)?|可以(?:保存|写入)?|同意|确认(?:保存|写入)?|保存|写入|开始(?:聊聊)?|yes|ok|okay)$/.test(clean)) return 'accept';
+  return null;
+}
+
+export const VOICE_REVIEW_STEPS = ['速报对齐', '锐评与偏差', '明日／下周行动'] as const;
+export function advanceVoiceReviewStep(step: 1 | 2 | 3): 1 | 2 | 3 | 'finish' {
+  return step === 3 ? 'finish' : (step + 1) as 2 | 3;
+}
+
+/** One silent recheck, within the schedule's grace window. No repeated invitation. */
+export function voiceReviewInviteDecision(opts: {
+  nowMs: number; graceEndMs: number; retryAtMs?: number; hasReview: boolean; completed: boolean;
+}): 'invite' | 'wait' | 'retry' | 'abandon' {
+  if (opts.completed || opts.nowMs > opts.graceEndMs) return 'abandon';
+  if (opts.retryAtMs !== undefined && opts.nowMs < opts.retryAtMs) return 'wait';
+  if (opts.hasReview) return 'invite';
+  return opts.retryAtMs === undefined && opts.nowMs < opts.graceEndMs ? 'retry' : 'abandon';
 }

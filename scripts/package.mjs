@@ -26,6 +26,7 @@ const paths = await packager({
   ignore: [/^\/release(?:\/|$)/, /^\/outputs(?:\/|$)/, /^\/src(?:\/|$)/, /^\/docs(?:\/|$)/, /^\/scripts(?:\/|$)/, /^\/\.git(?:\/|$)/, /^\/\.(?:github|claude|worktree)(?:\/|$)/, /\.tsbuildinfo$/],
   extendInfo: {
     LSUIElement: true,
+    CFBundleURLTypes: [{ CFBundleURLName: "local.mac-ai-prompt.url", CFBundleURLSchemes: ["lasso"] }],
     LSMinimumSystemVersion: '14.2',
     NSScreenCaptureUsageDescription: '选择屏幕区域截图、录屏并录制系统声音。', NSMicrophoneUsageDescription: '录屏时录制麦克风声音，或在 AI 网页与语音助手中使用语音输入。', NSCameraUsageDescription: '录屏时添加摄像头画中画，或在 AI 网页中添加相机内容。', NSBluetoothAlwaysUsageDescription: '语音助手定时播报前自动连接指定的蓝牙音箱。',
     CFBundleDocumentTypes: [{ CFBundleTypeName: 'PNG / JPEG 图片', CFBundleTypeRole: 'Viewer', LSHandlerRank: 'Alternate', LSItemContentTypes: ['public.png', 'public.jpeg'] }],

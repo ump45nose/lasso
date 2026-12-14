@@ -3,6 +3,8 @@ import type { VoiceCapsuleAPI, VoiceShellState } from '../../shared/voice';
 import { useAppearance } from '../fonts';
 import {
   Camera,
+  Check,
+  CircleAlert,
   ClipboardPaste,
   Ellipsis,
   Mic,
@@ -33,7 +35,11 @@ const INITIAL: VoiceShellState = {
   isScheduledSession: false,
   snoozeUntilIso: null,
   attachment: null,
-  lastError: null
+  lastError: null,
+  sessionMode: 'chat',
+  sessionLanguage: 'zh',
+  reviewProgress: null,
+  pendingReviewSummary: null
 };
 
 const WEIGHTS = [0.45, 0.8, 1.0, 0.72, 0.9, 0.5];
@@ -83,6 +89,12 @@ export function VoiceCapsule() {
     };
   }, []);
 
+  const mode = shell.sessionMode ?? 'chat';
+  const lang = shell.sessionLanguage ?? 'zh';
+  const pending = shell.pendingReviewSummary ?? null;
+  const saving = Boolean(pending?.saving);
+  const saveError = pending?.saveError ?? null;
+
   const phaseText = (() => {
     switch (shell.phase) {
       case 'listening':
@@ -98,7 +110,21 @@ export function VoiceCapsule() {
     }
   })();
 
+  const headBadge = (() => {
+    if (mode === 'review') {
+      if (shell.reviewProgress) {
+        const kindLabel = shell.reviewProgress.kind === 'weekly' ? '每周复盘' : '每日复盘';
+        return `${kindLabel} · ${shell.reviewProgress.step}/3 ${shell.reviewProgress.stepLabel}`;
+      }
+      return `语音复盘 · ${phaseText}`;
+    }
+    if (mode === 'review_invite') return '晚间复盘邀约';
+    if (mode === 'review_confirm') return '确认写入补充';
+    return phaseText;
+  })();
+
   const PhaseIcon = (() => {
+    if (mode === 'review_confirm') return saveError ? CircleAlert : Check;
     switch (shell.phase) {
       case 'thinking':
         return Ellipsis;
@@ -111,7 +137,19 @@ export function VoiceCapsule() {
     }
   })();
 
-  const bodyText = shell.subtitle || shell.statusText || '开口说话，或附一张截图一起聊';
+  const showWave = mode !== 'review_confirm' || shell.phase === 'listening' || shell.phase === 'speaking';
+
+  const bodyText = (() => {
+    if (mode === 'review_confirm') {
+      if (shell.subtitle) return shell.subtitle;
+      if (shell.statusText) return shell.statusText;
+      if (pending?.bullets.length) {
+        return `整理了 ${pending.bullets.length} 条要点：${pending.bullets.join('；')}`;
+      }
+      return '确认是否将本次语音补充写入复盘？';
+    }
+    return shell.subtitle || shell.statusText || '开口说话，或附一张截图一起聊';
+  })();
 
   return (
     <div className="vc-root">
@@ -130,23 +168,45 @@ export function VoiceCapsule() {
           <div className="vc-body">
             <div className="vc-head">
               <span className="vc-name">{shell.personaName}</span>
-              <span className="vc-phase">{phaseText}</span>
+              <span className="vc-phase">{headBadge}</span>
+              {(mode === 'review' || mode === 'review_invite') && (
+                <span className={`vc-lang ${lang === 'en' ? 'en' : ''}`}>
+                  {lang === 'en' ? 'EN' : '中'}
+                </span>
+              )}
             </div>
-            <div className="vc-sub">{bodyText}</div>
+            {mode === 'review_confirm' && pending ? (
+              <>
+                <ul className="vc-review-bullets" aria-label="待写入的复盘要点" tabIndex={0}>
+                  {pending.bullets.map((bullet, index) => <li key={index}>{bullet}</li>)}
+                </ul>
+                {pending.memoryCandidates.length > 0 && (
+                  <div className="vc-memory-hint">另提议 {pending.memoryCandidates.length} 条待确认记忆</div>
+                )}
+              </>
+            ) : <div className="vc-sub">{bodyText}</div>}
+            {mode === 'review_confirm' && saveError && (
+              <div className="vc-err" role="alert" title={saveError}>
+                <CircleAlert size={12} />
+                <span>{saveError}</span>
+              </div>
+            )}
           </div>
 
-          <div className="vc-wave" aria-hidden="true">
-            {WEIGHTS.map((w, idx) => (
-              <span
-                key={idx}
-                className="vc-bar"
-                style={{ height: `${Math.max(4, Math.round(20 * level * w))}px` }}
-              />
-            ))}
-          </div>
+          {showWave && (
+            <div className="vc-wave" aria-hidden="true">
+              {WEIGHTS.map((w, idx) => (
+                <span
+                  key={idx}
+                  className="vc-bar"
+                  style={{ height: `${Math.max(4, Math.round(20 * level * w))}px` }}
+                />
+              ))}
+            </div>
+          )}
         </div>
 
-        {shell.attachment && (
+        {mode === 'chat' && shell.attachment && (
           <div className="vc-attach-strip">
             <img className="vc-attach-thumb" src={shell.attachment.thumbnail} alt="" />
             <span className="vc-attach-label">{shell.attachment.label} · 下一句语音将连同此图一起发送</span>
@@ -162,64 +222,155 @@ export function VoiceCapsule() {
         )}
 
         <div className="vc-foot">
-          <div className="vc-tools">
-            <button
-              type="button"
-              className="vc-ib"
-              aria-label="区域截图附给语音"
-              title="截图附给语音"
-              onClick={() => void window.voiceCapsule.captureAreaForVoice()}
-            >
-              <Camera size={13} />
-              <span>截图</span>
-            </button>
-            <button
-              type="button"
-              className="vc-ib"
-              aria-label="附加剪贴板图片"
-              title="附剪贴板图片"
-              onClick={() => void window.voiceCapsule.attachClipboardImage()}
-            >
-              <ClipboardPaste size={13} />
-            </button>
-            <button
-              type="button"
-              className="vc-ib"
-              aria-label="打开屏幕录制"
-              title="打开屏幕录制"
-              onClick={() => void window.voiceCapsule.openRecordingPanel()}
-            >
-              <Video size={13} />
-            </button>
-            <button
-              type="button"
-              className="vc-ib"
-              aria-label="打开语音设置"
-              title="语音设置"
-              onClick={() => void window.voiceCapsule.openVoiceSettings()}
-            >
-              <Settings size={13} />
-            </button>
-          </div>
+          {mode === 'review' ? (
+            <>
+              <div className="vc-tools">
+                <button
+                  type="button"
+                  className="vc-ib"
+                  onClick={() => void window.voiceCapsule.skipReviewTopic()}
+                >
+                  跳过此项
+                </button>
+                <button
+                  type="button"
+                  className="vc-ib"
+                  onClick={() => void window.voiceCapsule.finishReviewNow()}
+                >
+                  立刻收尾
+                </button>
+              </div>
+              <div className="vc-actions">
+                <button
+                  type="button"
+                  className="vc-btn-pri"
+                  onClick={() => void window.voiceCapsule.cancel()}
+                >
+                  结束
+                </button>
+              </div>
+            </>
+          ) : mode === 'review_invite' ? (
+            <>
+              <div className="vc-tools">
+                <button
+                  type="button"
+                  className="vc-ib"
+                  onClick={() => void window.voiceCapsule.acceptReviewInvite('en')}
+                >
+                  用英语聊
+                </button>
+              </div>
+              <div className="vc-actions">
+                <button
+                  type="button"
+                  className="vc-btn-sec"
+                  onClick={() => void window.voiceCapsule.cancel()}
+                >
+                  明天再说
+                </button>
+                <button
+                  type="button"
+                  className="vc-btn-pri"
+                  onClick={() => void window.voiceCapsule.acceptReviewInvite('zh')}
+                >
+                  开始聊聊
+                </button>
+              </div>
+            </>
+          ) : mode === 'review_confirm' ? (
+            <>
+              <div className="vc-tools">
+                <button
+                  type="button"
+                  className="vc-ib"
+                  disabled={saving}
+                  onClick={() => void window.voiceCapsule.continueReviewFromConfirm()}
+                >
+                  继续补充
+                </button>
+              </div>
+              <div className="vc-actions">
+                <button
+                  type="button"
+                  className="vc-btn-sec"
+                  disabled={saving}
+                  onClick={() => void window.voiceCapsule.dismissSaveReviewNote()}
+                >
+                  不写入
+                </button>
+                <button
+                  type="button"
+                  className="vc-btn-pri"
+                  disabled={saving}
+                  onClick={() => void window.voiceCapsule.confirmSaveReviewNote()}
+                >
+                  {saving ? '写入中…' : saveError ? '重试写入' : '确认写入'}
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="vc-tools">
+                <button
+                  type="button"
+                  className="vc-ib"
+                  aria-label="区域截图附给语音"
+                  title="截图附给语音"
+                  onClick={() => void window.voiceCapsule.captureAreaForVoice()}
+                >
+                  <Camera size={13} />
+                  <span>截图</span>
+                </button>
+                <button
+                  type="button"
+                  className="vc-ib"
+                  aria-label="附加剪贴板图片"
+                  title="附剪贴板图片"
+                  onClick={() => void window.voiceCapsule.attachClipboardImage()}
+                >
+                  <ClipboardPaste size={13} />
+                </button>
+                <button
+                  type="button"
+                  className="vc-ib"
+                  aria-label="打开屏幕录制"
+                  title="打开屏幕录制"
+                  onClick={() => void window.voiceCapsule.openRecordingPanel()}
+                >
+                  <Video size={13} />
+                </button>
+                <button
+                  type="button"
+                  className="vc-ib"
+                  aria-label="打开语音设置"
+                  title="语音设置"
+                  onClick={() => void window.voiceCapsule.openVoiceSettings()}
+                >
+                  <Settings size={13} />
+                </button>
+              </div>
 
-          <div className="vc-actions">
-            {(shell.isScheduledSession || shell.phase === 'snoozed') && (
-              <button
-                type="button"
-                className="vc-btn-sec"
-                onClick={() => void window.voiceCapsule.snooze(10)}
-              >
-                延后 10 分钟
-              </button>
-            )}
-            <button
-              type="button"
-              className="vc-btn-pri"
-              onClick={() => void window.voiceCapsule.cancel()}
-            >
-              {shell.phase === 'snoozed' ? '取消提醒' : '结束'}
-            </button>
-          </div>
+              <div className="vc-actions">
+                {(shell.isScheduledSession || shell.phase === 'snoozed') && (
+                  <button
+                    type="button"
+                    className="vc-btn-sec"
+                    onClick={() => void window.voiceCapsule.snooze(10)}
+                  >
+                    延后 10 分钟
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="vc-btn-pri"
+                  onClick={() => void window.voiceCapsule.cancel()}
+                >
+                  {shell.phase === 'snoozed' ? '取消提醒' : '结束'}
+                </button>
+              </div>
+            </>
+          )}
         </div>
       </div>
     </div>

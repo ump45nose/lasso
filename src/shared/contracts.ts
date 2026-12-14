@@ -359,6 +359,7 @@ export interface DesktopAPI {
   voiceListOutputs(): Promise<VoiceAudioOutput[]>;
   voiceTestSpeak(text: string, presetId?: string): Promise<{ error: string | null }>;
   voiceTriggerTalk(): Promise<void>;
+  voiceStartReview(opts: { kind: 'daily' | 'weekly'; date?: string; lang?: 'zh' | 'en' }): Promise<{ error: string | null }>;
   voiceTriggerSchedule(id: string): Promise<{ error: string | null }>;
   voicePrewarmSchedule(id: string): Promise<{ error: string | null }>;
   voiceRefreshSources(): Promise<{ external: VoiceExternalSnapshot; news: VoiceNewsSnapshot }>;

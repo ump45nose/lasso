@@ -737,6 +737,7 @@ export function VoiceSettingsPane(props: {
       {/* 3. 定时播报 */}
       <SubPane scope="voice" id="schedules" active={sub === 'schedules'}>
         {config.schedules.map(rule => {
+          const isReviewInvite = rule.actionKind === 'review_invite';
           const patchRule = (fn: (r: VoiceScheduleRule) => void) =>
             updateConfig(d => {
               const target = d.schedules.find(s => s.id === rule.id);
@@ -764,29 +765,31 @@ export function VoiceSettingsPane(props: {
                     onChange={e => patchRule(r => (r.name = e.target.value))}
                   />
                   <div className="l-row" style={{ marginLeft: 'auto' }}>
-                    <button
-                      type="button"
-                      className="l-btn small"
-                      disabled={busyKey === `pre-${rule.id}`}
-                      onClick={async () => {
-                        setBusyKey(`pre-${rule.id}`);
-                        try {
-                          const res = await window.desktop.voicePrewarmSchedule(rule.id);
-                          setNotice(res.error ? { err: true, text: res.error } : { text: `已完成「${rule.name}」后台预热。` });
-                        } finally {
-                          setBusyKey(null);
-                        }
-                      }}
-                    >
-                      <span>{busyKey === `pre-${rule.id}` ? '预热中…' : '预热'}</span>
-                    </button>
+                    {!isReviewInvite && (
+                      <button
+                        type="button"
+                        className="l-btn small"
+                        disabled={busyKey === `pre-${rule.id}`}
+                        onClick={async () => {
+                          setBusyKey(`pre-${rule.id}`);
+                          try {
+                            const res = await window.desktop.voicePrewarmSchedule(rule.id);
+                            setNotice(res.error ? { err: true, text: res.error } : { text: `已完成「${rule.name}」后台预热。` });
+                          } finally {
+                            setBusyKey(null);
+                          }
+                        }}
+                      >
+                        <span>{busyKey === `pre-${rule.id}` ? '预热中…' : '预热'}</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="l-btn small"
                       onClick={() => void window.desktop.voiceTriggerSchedule(rule.id)}
                     >
                       <Play size={12} />
-                      <span>立即试播</span>
+                      <span>{isReviewInvite ? '立即测试' : '立即试播'}</span>
                     </button>
                     <Switch
                       label={`启用 ${rule.name}`}
@@ -803,6 +806,17 @@ export function VoiceSettingsPane(props: {
                     </button>
                   </div>
                 </div>
+
+                {isReviewInvite && (
+                  <div className="l-set-row">
+                    <div className="l-set-row-main">
+                      <div className="l-set-row-sub">
+                        晚间复盘邀约（仅在当日复盘已落库且未完成语音复盘时轻声询问）
+                      </div>
+                    </div>
+                    <span className="vs-badge warn">复盘邀约</span>
+                  </div>
+                )}
 
                 <div className="l-set-row col">
                   <div className="l-grid-equal">
@@ -849,59 +863,95 @@ export function VoiceSettingsPane(props: {
                     </div>
                   </div>
 
-                  <div className="l-grid-equal">
-                    <SelectBox
-                      compact
-                      label="播报大脑通道"
-                      value={rule.brainChannel}
-                      options={SCHEDULE_BRAIN_OPTIONS}
-                      onChange={v => patchRule(r => (r.brainChannel = v))}
-                    />
-                    <SelectBox
-                      compact
-                      label="目标输出音箱"
-                      value={rule.audioOutputName}
-                      options={mergedOutputs}
-                      onChange={v => patchRule(r => (r.audioOutputName = v))}
-                    />
-                  </div>
-
-                  <div className="l-grid-equal">
-                    <div className="l-row">
-                      <span className="l-set-row-sub">音量 (0–100)</span>
-                      <input
-                        type="number"
-                        min={-1}
-                        max={100}
-                        className="l-input mono"
-                        style={{ width: 76 }}
-                        value={rule.targetVolume}
-                        onChange={e => patchRule(r => (r.targetVolume = Number(e.target.value)))}
+                  {isReviewInvite ? (
+                    <div className="l-grid-equal">
+                      <SelectBox
+                        compact
+                        label="目标输出音箱"
+                        value={rule.audioOutputName}
+                        options={mergedOutputs}
+                        onChange={v => patchRule(r => (r.audioOutputName = v))}
                       />
-                      <span className="l-set-row-sub">预热(分)</span>
-                      <input
-                        type="number"
-                        min={0}
-                        max={60}
-                        className="l-input mono"
-                        style={{ width: 64 }}
-                        value={rule.prewarmMinutes}
-                        onChange={e => patchRule(r => (r.prewarmMinutes = Math.max(0, Number(e.target.value) || 0)))}
-                      />
+                      <div className="l-row">
+                        <span className="l-set-row-sub">音量 (0–100)</span>
+                        <input
+                          type="number"
+                          min={-1}
+                          max={100}
+                          className="l-input mono"
+                          style={{ width: 76 }}
+                          value={rule.targetVolume}
+                          onChange={e => patchRule(r => (r.targetVolume = Number(e.target.value)))}
+                        />
+                        <span className="l-set-row-sub">宽限(分)</span>
+                        <input
+                          type="number"
+                          min={0}
+                          max={120}
+                          className="l-input mono"
+                          style={{ width: 64 }}
+                          value={rule.graceMinutes}
+                          onChange={e => patchRule(r => (r.graceMinutes = Math.max(0, Number(e.target.value) || 0)))}
+                        />
+                      </div>
                     </div>
-                    <input
-                      className="l-input mono"
-                      value={rule.externalGreetingSlot}
-                      placeholder="外部预写问候槽位（如 morning / bedtime）"
-                      onChange={e => patchRule(r => (r.externalGreetingSlot = e.target.value))}
-                    />
-                  </div>
+                  ) : (
+                    <>
+                      <div className="l-grid-equal">
+                        <SelectBox
+                          compact
+                          label="播报大脑通道"
+                          value={rule.brainChannel}
+                          options={SCHEDULE_BRAIN_OPTIONS}
+                          onChange={v => patchRule(r => (r.brainChannel = v))}
+                        />
+                        <SelectBox
+                          compact
+                          label="目标输出音箱"
+                          value={rule.audioOutputName}
+                          options={mergedOutputs}
+                          onChange={v => patchRule(r => (r.audioOutputName = v))}
+                        />
+                      </div>
 
-                  <textarea
-                    className="vs-textarea"
-                    value={rule.promptTemplate}
-                    onChange={e => patchRule(r => (r.promptTemplate = e.target.value))}
-                  />
+                      <div className="l-grid-equal">
+                        <div className="l-row">
+                          <span className="l-set-row-sub">音量 (0–100)</span>
+                          <input
+                            type="number"
+                            min={-1}
+                            max={100}
+                            className="l-input mono"
+                            style={{ width: 76 }}
+                            value={rule.targetVolume}
+                            onChange={e => patchRule(r => (r.targetVolume = Number(e.target.value)))}
+                          />
+                          <span className="l-set-row-sub">预热(分)</span>
+                          <input
+                            type="number"
+                            min={0}
+                            max={60}
+                            className="l-input mono"
+                            style={{ width: 64 }}
+                            value={rule.prewarmMinutes}
+                            onChange={e => patchRule(r => (r.prewarmMinutes = Math.max(0, Number(e.target.value) || 0)))}
+                          />
+                        </div>
+                        <input
+                          className="l-input mono"
+                          value={rule.externalGreetingSlot}
+                          placeholder="外部预写问候槽位（如 morning / bedtime）"
+                          onChange={e => patchRule(r => (r.externalGreetingSlot = e.target.value))}
+                        />
+                      </div>
+
+                      <textarea
+                        className="vs-textarea"
+                        value={rule.promptTemplate}
+                        onChange={e => patchRule(r => (r.promptTemplate = e.target.value))}
+                      />
+                    </>
+                  )}
                 </div>
               </div>
             </div>

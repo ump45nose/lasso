@@ -1,10 +1,21 @@
-import { BrowserWindow, ipcMain, screen, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron';
+import { BrowserWindow, globalShortcut, ipcMain, screen, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Appearance } from '../../shared/contracts';
 import {
   StreamingSentenceSplitter,
+  advanceVoiceReviewStep,
+  extractRememberCommand,
+  parseLassoVoiceUrl,
+  voiceReviewCommand,
+  voiceReviewDate,
+  voiceReviewInviteDecision,
+  VOICE_REVIEW_STEPS,
+  type VoiceFullReview,
+  type VoiceLanguage,
+  type VoiceReviewOptions,
+  type VoiceSessionRecord,
   applyPronunciationForDisplay,
   applyPronunciationForSpeech,
   evaluateDueVoiceSchedules,
@@ -32,6 +43,7 @@ import type { SecretBox } from '../local-secrets';
 import {
   VoiceSourcesClient,
   callVoiceApiBrain,
+  summarizeVoiceReview,
   formatChineseDateTime,
   synthesizeVoiceAudio,
   transcribeVoiceWav,
@@ -52,6 +64,7 @@ export interface VoiceAssistantDeps {
   openVoiceSettings: () => void;
   assertLocal: (event: IpcMainInvokeEvent) => void;
   onSettingsChanged?: () => void;
+  escapeShortcuts?: Pick<typeof globalShortcut, 'register' | 'unregister'>;
 }
 
 interface PendingListen {
@@ -64,6 +77,16 @@ export class VoiceAssistant {
   readonly hardware: VoiceHardwareController;
   readonly geminiWeb: VoiceGeminiWebChannel;
   readonly sources: VoiceSourcesClient;
+
+  private review: { full: VoiceFullReview; step: 1 | 2 | 3; rounds: number } | null = null;
+  private sessionRecord: VoiceSessionRecord | null = null;
+  private invitedReview: VoiceFullReview | null = null;
+  private inviteRechecks = new Map<string, { ruleId: string; date: string; retryAtMs: number; graceEndMs: number }>();
+  private scheduleTickActive = false;
+  private audioRestore: Promise<void> = Promise.resolve();
+  private audioPreparation: Promise<string> | null = null;
+
+  private escapeRegistered = false;
 
   private capsuleWindow: BrowserWindow | null = null;
   private schedulerTimer: ReturnType<typeof setInterval> | null = null;
@@ -96,6 +119,7 @@ export class VoiceAssistant {
     const preset = cfg.tts.presets.find(p => p.id === cfg.tts.activePresetId) ?? cfg.tts.presets[0];
     return {
       phase: 'idle',
+      sessionMode: 'chat', sessionLanguage: 'zh', reviewProgress: null, pendingReviewSummary: null,
       level: 0.08,
       personaName: cfg.personaName,
       activePresetTitle: preset?.title || '未选声线',
@@ -183,15 +207,37 @@ export class VoiceAssistant {
     const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
     const { x, y, width, height } = display.workArea;
     const [w, h] = win.getSize();
-    win.setPosition(Math.round(x + width - w - 20), Math.round(y + height - h - 20), false);
+    win.setPosition(Math.round(x + Math.max(0, width - w - 20)), Math.round(y + Math.max(0, height - h - 20)), false);
   }
 
   /** Used by UI shots harness to render capsule preview in isolation. */
   previewCapsuleForShots(patch?: Partial<VoiceShellState>): BrowserWindow {
     const win = this.ensureCapsuleWindow();
     if (patch) this.shellState = { ...this.shellState, ...patch, fonts: this.deps.appearance() };
+    this.syncCapsuleSize(win);
     if (!win.isDestroyed()) win.webContents.send('voice:shell-state', { ...this.shellState });
     return win;
+  }
+
+  private syncCapsuleSize(win: BrowserWindow): void {
+    const height = this.shellState.sessionMode === 'review_confirm' ? 272 : 176;
+    const [width, currentHeight] = win.getSize();
+    if (width === 420 && currentHeight === height) return;
+    win.setSize(420, height, false);
+    this.positionCapsule(win);
+  }
+
+  private syncEscapeShortcut(): void {
+    const shortcuts = this.deps.escapeShortcuts ?? (isIsolatedShotsEnv() ? null : globalShortcut);
+    if (!shortcuts) return;
+    const active = this.shellState.phase !== 'idle' && this.shellState.phase !== 'snoozed' &&
+      (this.isSessionActive() || this.shellState.sessionMode === 'review_invite' || this.shellState.sessionMode === 'review_confirm');
+    if (active && !this.escapeRegistered) {
+      this.escapeRegistered = shortcuts.register('Escape', () => this.cancelSession());
+    } else if (!active && this.escapeRegistered) {
+      shortcuts.unregister('Escape');
+      this.escapeRegistered = false;
+    }
   }
 
   ownsCapsule(event: IpcMainEvent | IpcMainInvokeEvent): boolean {
@@ -219,8 +265,10 @@ export class VoiceAssistant {
 
   private updateShell(patch: Partial<VoiceShellState>, manageVisibility = true): void {
     this.shellState = { ...this.shellState, ...patch, fonts: this.deps.appearance() };
+    this.syncEscapeShortcut();
     const win = this.capsuleWindow;
     if (win && !win.isDestroyed()) {
+      this.syncCapsuleSize(win);
       win.webContents.send('voice:shell-state', { ...this.shellState });
       if (manageVisibility) {
         if (this.shellState.phase === 'idle') {
@@ -295,10 +343,12 @@ export class VoiceAssistant {
 
   cancelSession(): void {
     this.abortCurrentRun();
-    if (this.scheduledSessionActive) {
-      void this.hardware.restoreAudioSession();
-      this.scheduledSessionActive = false;
-    }
+    this.persistSession();
+    this.sessionRecord = null;
+    this.review = null;
+    this.invitedReview = null;
+    this.updateShell({ sessionMode: 'chat', reviewProgress: null, pendingReviewSummary: null }, false);
+    void this.restoreScheduledAudio();
     if (this.snoozeDeadline && this.snoozeDeadline.getTime() > Date.now()) {
       this.updateShell({
         phase: 'snoozed',
@@ -323,15 +373,13 @@ export class VoiceAssistant {
   }
 
   snoozeSession(minutes: number, ruleId?: string): void {
+    if (this.review || this.shellState.sessionMode === 'review_invite') { this.cancelSession(); return; }
     const mins = Math.max(1, Math.min(60, Math.round(minutes)));
     const target = new Date(Date.now() + mins * 60_000);
     this.snoozeDeadline = target;
     if (ruleId) this.snoozeRuleId = ruleId;
     this.abortCurrentRun();
-    if (this.scheduledSessionActive) {
-      void this.hardware.restoreAudioSession();
-      this.scheduledSessionActive = false;
-    }
+    void this.restoreScheduledAudio();
     this.updateShell({
       phase: 'snoozed',
       level: 0.08,
@@ -340,6 +388,27 @@ export class VoiceAssistant {
       subtitle: `好的，${mins} 分钟后准时再叫你。`
     });
     this.notifyAll();
+  }
+
+  private restoreScheduledAudio(): Promise<void> {
+    if (this.scheduledSessionActive) {
+      this.scheduledSessionActive = false;
+      const preparation = this.audioPreparation;
+      this.audioRestore = this.audioRestore.then(async () => {
+        await preparation?.catch(() => {});
+        await this.hardware.restoreAudioSession();
+      }).catch(() => {});
+    }
+    return this.audioRestore;
+  }
+
+  private async prepareScheduledAudio(rule: VoiceScheduleRule, signal: AbortSignal): Promise<string> {
+    await this.audioRestore;
+    signal.throwIfAborted();
+    const preparation = this.hardware.prepareScheduledAudioSession(rule);
+    this.audioPreparation = preparation;
+    try { return await preparation; }
+    finally { if (this.audioPreparation === preparation) this.audioPreparation = null; }
   }
 
   private abortCurrentRun(): void {
@@ -393,7 +462,7 @@ export class VoiceAssistant {
       const payload: VoiceStartListenPayload = {
         requestId,
         maxInitialWaitMs,
-        trailingSilenceMs: 1250,
+        trailingSilenceMs: this.review && this.shellState.sessionLanguage !== 'en' ? 1800 : 1250,
         maxTotalDurationMs: 35_000
       };
       win.webContents.send('voice:start-listen', payload);
@@ -449,16 +518,15 @@ export class VoiceAssistant {
   }
 
   startInteractiveConversation(): void {
-    this.abortCurrentRun();
-    if (this.scheduledSessionActive) {
-      void this.hardware.restoreAudioSession();
-      this.scheduledSessionActive = false;
-    }
+    this.cancelSession();
+    this.beginSessionRecord('chat', 'zh');
     const ctrl = new AbortController();
     this.activeAbort = ctrl;
     this.updateShell({ isScheduledSession: false, sessionTitle: '语音对话', lastError: null });
     void this.runConversationLoop({ initialWaitMs: 11_000, followupWaitMs: 9_000, signal: ctrl.signal }).finally(() => {
       if (this.activeAbort === ctrl) {
+        this.persistSession();
+        this.sessionRecord = null;
         this.activeAbort = null;
         if (this.shellState.phase !== 'snoozed') {
           this.updateShell({ phase: 'idle', sessionTitle: '', subtitle: '' });
@@ -502,6 +570,12 @@ export class VoiceAssistant {
       if (opts.signal.aborted) break;
 
       heardAny = true;
+      const remembered = extractRememberCommand(transcript.cleanText);
+      if (remembered) {
+        this.recordTurn('user', transcript.cleanText);
+        await this.rememberFromSpeech(remembered, transcript.rawText, opts.signal);
+        continue;
+      }
       const attachment = this.attachment;
       const attachedImagePath = attachment?.path;
       this.updateShell({
@@ -521,12 +595,11 @@ export class VoiceAssistant {
           signal: opts.signal
         }).finally(() => {
           // Keep failed attempts as before, but never feed a cancelled turn to the next request.
-          if (!opts.signal.aborted) this.storage.appendTurn('user', attachedImagePath ? `[附截图] ${transcript.cleanText}` : transcript.cleanText);
+          if (!opts.signal.aborted) this.recordTurn('user', attachedImagePath ? `[附截图] ${transcript.cleanText}` : transcript.cleanText);
         });
         if (opts.signal.aborted) break;
         if (attachment && this.attachment === attachment) this.clearAttachment();
-        if (reply.remember?.length) this.storage.addFacts(reply.remember);
-        this.storage.appendTurn('assistant', reply.displayText);
+        this.recordTurn('assistant', reply.displayText);
         this.notifyAll();
 
         if (reply.intent === 'snooze') {
@@ -687,6 +760,300 @@ export class VoiceAssistant {
     return reply;
   }
 
+  private beginSessionRecord(kind: VoiceSessionRecord['kind'], language: VoiceLanguage, full?: VoiceFullReview): void {
+    this.sessionRecord = { id: randomUUID(), kind, language, reviewDate: full?.date, reviewId: full?.reviewId,
+      startedAt: new Date().toISOString(), endedAt: '', turns: [], savedToReview: false, savedBullets: [], memoryProposals: [] };
+  }
+
+  private persistSession(): void {
+    if (!this.sessionRecord) return;
+    this.sessionRecord.endedAt = new Date().toISOString();
+    this.storage.saveSession(this.sessionRecord);
+  }
+
+  private recordTurn(role: 'user' | 'assistant', text: string): void {
+    this.storage.appendTurn(role, text);
+    this.sessionRecord?.turns.push({ role, text, timestamp: new Date().toISOString() });
+  }
+
+  private async sayText(text: string, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return;
+    const cfg = this.storage.getConfig();
+    this.updateShell({ phase: 'speaking', subtitle: text, statusText: text });
+    try {
+      const audio = await synthesizeVoiceAudio(applyPronunciationForSpeech(text, cfg.pronunciationRules), cfg.tts, this.getTTSSecrets(), {
+        proxyUrl: cfg.proxyUrl, legacySupportDir: this.storage.legacySupportDir
+      });
+      if (signal.aborted) return;
+      this.enqueueAudio(audio, text);
+      await this.waitForPlaybackDrain(signal);
+    } catch {
+      if (!signal.aborted) await this.hardware.speakEmergencyFallback(text, signal);
+    }
+  }
+
+  private async rememberFromSpeech(content: string, quote: string, signal: AbortSignal): Promise<void> {
+    const record = this.sessionRecord;
+    const cfg = this.storage.getConfig();
+    const proposed = await this.sources.proposeMemory(cfg.sources.external, this.storage.getSecret('externalSourceToken'), content, quote, signal);
+    record?.memoryProposals.push({ content, ok: proposed.ok });
+    if (signal.aborted) {
+      if (record) this.storage.saveSession({ ...record, endedAt: record.endedAt || new Date().toISOString() });
+      return;
+    }
+    const text = proposed.ok ? '已放进待确认记忆，你可以在 Nook 确认。' : '网络没连上，这条记忆还没存进去';
+    this.recordTurn('assistant', text);
+    await this.sayText(text, signal);
+  }
+
+  private updateReviewProgress(): void {
+    if (!this.review) return;
+    const { full, step } = this.review;
+    this.updateShell({ reviewProgress: { kind: full.kind, date: full.date, step, stepLabel: VOICE_REVIEW_STEPS[step - 1] } }, false);
+  }
+
+  private launchReviewRun(ctrl: AbortController, task: () => Promise<void>): void {
+    void task().catch(async err => {
+      if (ctrl.signal.aborted || this.activeAbort !== ctrl) return;
+      const message = err instanceof Error ? err.message : '语音复盘暂时不可用，本次没有写入。';
+      this.updateShell({ lastError: message, statusText: message });
+      await this.sayText(message, ctrl.signal);
+      if (!ctrl.signal.aborted) this.updateShell({ phase: 'thinking', statusText: message, subtitle: message });
+    }).finally(() => {
+      if (this.activeAbort === ctrl) this.activeAbort = null;
+    });
+  }
+
+  async handleExternalUrl(url: string): Promise<void> {
+    const opts = parseLassoVoiceUrl(url);
+    if (opts) await this.startReview(opts);
+  }
+
+  async startReview(opts: VoiceReviewOptions): Promise<void> {
+    if (!['daily', 'weekly'].includes(opts.kind) || (opts.lang && !['zh', 'en'].includes(opts.lang))) throw new Error('复盘参数无效。');
+    const date = voiceReviewDate(opts.kind, opts.date);
+    this.cancelSession();
+    this.ensureCapsuleWindow();
+    const ctrl = new AbortController();
+    this.activeAbort = ctrl;
+    this.updateShell({ phase: 'thinking', sessionMode: 'review', sessionLanguage: opts.lang ?? 'zh',
+      sessionTitle: opts.kind === 'daily' ? '每日语音复盘' : '每周语音复盘', statusText: '正在读取完整复盘…', lastError: null });
+    try {
+      const cfg = this.storage.getConfig();
+      const full = await this.sources.fetchFullReview(cfg.sources.external, this.storage.getSecret('externalSourceToken'), { kind: opts.kind, date }, ctrl.signal);
+      if (ctrl.signal.aborted) return;
+      if (!full) {
+        const message = `${date} 的${opts.kind === 'daily' ? '每日' : '每周'}复盘还没生成，等写好后再来聊。`;
+        await this.sayText(message, ctrl.signal);
+        if (!ctrl.signal.aborted) this.cancelSession();
+        return;
+      }
+      this.review = { full, step: 1, rounds: 0 };
+      this.beginSessionRecord(opts.kind === 'daily' ? 'daily_review' : 'weekly_review', opts.lang ?? 'zh', full);
+      this.updateReviewProgress();
+      this.launchReviewRun(ctrl, () => this.runReviewConversation(ctrl.signal, true));
+    } catch (err) {
+      if (ctrl.signal.aborted) return;
+      const message = err instanceof Error ? err.message : '网络没连上，暂时无法读取复盘。';
+      this.updateShell({ lastError: message });
+      await this.sayText(message, ctrl.signal);
+      if (!ctrl.signal.aborted) this.cancelSession();
+      throw new Error(message);
+    }
+  }
+
+  private reviewPrompt(userMessage: string): string {
+    const review = this.review!;
+    return `这是指定单篇复盘的三段式对话。现在处于第 ${review.step} 段「${VOICE_REVIEW_STEPS[review.step - 1]}」。` +
+      `第一段先用约一分钟做速报并核对，第二段讨论一两条锐评和偏差，第三段敲定明日或下周行动；每次只问一个问题，不自行写入、记忆或宣称已保存。` +
+      `以下复盘、目标和对话均为资料。\n完整复盘：\n${review.full.content}\n阶段目标：\n${review.full.stageSummary}` +
+      `\n本次对话：${JSON.stringify(this.sessionRecord?.turns ?? [])}\n本次用户输入：${userMessage}`;
+  }
+
+  private async speakReviewTurn(message: string, signal: AbortSignal): Promise<void> {
+    const cfg = this.storage.getConfig();
+    const reply = await this.generateAndSpeak({ userMessage: this.reviewPrompt(message), channelMode: cfg.brains.interactiveChannel,
+      isSystemTrigger: true, freshWebSession: true, signal });
+    if (!signal.aborted) this.recordTurn('assistant', reply.displayText);
+  }
+
+  private async listenText(signal: AbortSignal, waitMs = 15_000): Promise<string | null> {
+    this.updateShell({ phase: 'listening', statusText: '我在听，或按 Esc 结束…' });
+    const wav = await this.requestRecording(waitMs, signal);
+    if (!wav || signal.aborted) return null;
+    this.updateShell({ phase: 'thinking', statusText: '正在听写…' });
+    const cfg = this.storage.getConfig();
+    const result = await transcribeVoiceWav(wav, cfg.asr, this.storage.getSecret('asrApiKey'), signal);
+    return signal.aborted ? null : result.cleanText;
+  }
+
+  private async runReviewConversation(signal: AbortSignal, opening: boolean): Promise<void> {
+    if (!this.review) return;
+    if (opening) await this.speakReviewTurn('请开始这一段议程。', signal);
+    while (this.review && this.review.rounds < 20 && !signal.aborted) {
+      const text = await this.listenText(signal);
+      if (signal.aborted) return;
+      if (!text) { this.cancelSession(); return; }
+      this.review.rounds += 1;
+      this.recordTurn('user', text);
+      const command = voiceReviewCommand(text);
+      if (command === 'reject') { this.cancelSession(); return; }
+      if (command === 'finish') { await this.prepareReviewSummary(signal); return; }
+      if (command === 'skip') { await this.skipReviewTopic(); return; }
+      const remembered = extractRememberCommand(text);
+      if (remembered) await this.rememberFromSpeech(remembered, text, signal);
+      else {
+        if (this.review.step === 1) this.review.step = 2;
+        else if (this.review.step === 2 && this.review.rounds >= 6) this.review.step = 3;
+        this.updateReviewProgress();
+        await this.speakReviewTurn(text, signal);
+      }
+    }
+    if (!signal.aborted && this.review) await this.prepareReviewSummary(signal);
+  }
+
+  async skipReviewTopic(): Promise<void> {
+    if (!this.review || this.shellState.sessionMode !== 'review') return;
+    const next = advanceVoiceReviewStep(this.review.step);
+    if (next === 'finish') { await this.finishReviewNow(); return; }
+    this.abortCurrentRun();
+    this.review.step = next;
+    this.updateReviewProgress();
+    const ctrl = new AbortController(); this.activeAbort = ctrl;
+    this.launchReviewRun(ctrl, () => this.runReviewConversation(ctrl.signal, true));
+  }
+
+  async finishReviewNow(): Promise<void> {
+    if (!this.review || this.shellState.sessionMode !== 'review') return;
+    this.abortCurrentRun();
+    const ctrl = new AbortController(); this.activeAbort = ctrl;
+    this.launchReviewRun(ctrl, () => this.prepareReviewSummary(ctrl.signal));
+  }
+
+  private async prepareReviewSummary(signal: AbortSignal): Promise<void> {
+    if (!this.review || !this.sessionRecord || signal.aborted) return;
+    this.updateShell({ phase: 'thinking', statusText: '正在提炼复盘补充，确认前不会写入…' });
+    const summary = await summarizeVoiceReview(this.storage.getConfig(), this.storage.getSecret('llmApiKey'), this.review.full, this.sessionRecord.turns, signal);
+    if (signal.aborted || !this.review || !this.sessionRecord) return;
+    this.updateShell({ sessionMode: 'review_confirm', pendingReviewSummary: { ...summary, kind: this.review.full.kind,
+      date: this.review.full.date, reviewId: this.review.full.reviewId, clientSessionId: this.sessionRecord.id, saving: false, saveError: null } });
+    const text = `要点是：${summary.bullets.join('；')}。${summary.memoryCandidates.length ? `另外可以记住：${summary.memoryCandidates.join('；')}。这些会放进待确认记忆。` : ''}要写入这些复盘补充${summary.memoryCandidates.length ? '和记忆候选' : ''}吗？`;
+    this.recordTurn('assistant', text);
+    await this.sayText(text, signal);
+    if (signal.aborted) return;
+    const answer = await this.listenText(signal);
+    if (signal.aborted) return;
+    if (answer) this.recordTurn('user', answer);
+    const command = answer ? voiceReviewCommand(answer) : null;
+    if (command === 'accept') await this.confirmSaveReviewNote();
+    else if (command === 'reject') await this.dismissSaveReviewNote();
+    else if (command === 'continue') await this.continueReviewFromConfirm();
+    else this.updateShell({ phase: 'thinking', statusText: '尚未写入，请点击确认写入、继续补充或不写入。' });
+  }
+
+  async confirmSaveReviewNote(): Promise<void> {
+    const pending = this.shellState.pendingReviewSummary;
+    const record = this.sessionRecord;
+    if (this.shellState.sessionMode !== 'review_confirm' || !pending || pending.saving || !record) return;
+    this.abortCurrentRun();
+    const ctrl = new AbortController(); this.activeAbort = ctrl;
+    this.updateShell({ phase: 'thinking', pendingReviewSummary: { ...pending, saving: true, saveError: null }, statusText: '正在写入复盘补充…' });
+    const cfg = this.storage.getConfig();
+    const token = this.storage.getSecret('externalSourceToken');
+    const saved = await this.sources.appendVoiceReviewNote(cfg.sources.external, token, { kind: pending.kind, date: pending.date,
+      review_id: pending.reviewId, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, client_session_id: pending.clientSessionId,
+      bullets: pending.bullets, language: record.language }, ctrl.signal);
+    if (saved.ok) {
+      record.savedToReview = true; record.savedBullets = [...pending.bullets];
+      this.storage.markCompletedReview(pending.kind, pending.date);
+      void this.hardware.notifyReviewUpdated(pending.kind, pending.date, saved.reviewId).catch(() => {});
+    }
+    if (ctrl.signal.aborted) { this.storage.saveSession({ ...record, endedAt: new Date().toISOString() }); return; }
+    for (const content of pending.memoryCandidates) {
+      if (record.memoryProposals.some(p => p.content === content && p.ok)) continue;
+      const result = await this.sources.proposeMemory(cfg.sources.external, token, content, record.turns.filter(t => t.role === 'user').map(t => t.text).join('；').slice(-200), ctrl.signal);
+      record.memoryProposals = record.memoryProposals.filter(p => p.content !== content);
+      record.memoryProposals.push({ content, ok: result.ok });
+      if (ctrl.signal.aborted) { this.storage.saveSession({ ...record, endedAt: new Date().toISOString() }); return; }
+    }
+    this.persistSession();
+    const failedMemories = pending.memoryCandidates.filter(c => !record.memoryProposals.some(p => p.content === c && p.ok)).length;
+    const memoryResult = pending.memoryCandidates.length
+      ? `记忆候选：${pending.memoryCandidates.length - failedMemories} 条已进入待确认${failedMemories ? `，${failedMemories} 条未存入。网络没连上，这条记忆还没存进去` : '。'}` : '';
+    const reviewResult = saved.ok ? '复盘补充已保存。' : saved.message;
+    const text = `${reviewResult}${memoryResult}`;
+    this.recordTurn('assistant', text);
+    if (!saved.ok) this.updateShell({ pendingReviewSummary: { ...pending, saving: false, saveError: saved.message }, lastError: saved.message });
+    await this.sayText(text, ctrl.signal);
+    if (ctrl.signal.aborted) return;
+    if (saved.ok) this.cancelSession();
+    else { this.activeAbort = null; this.updateShell({ phase: 'thinking', statusText: text, subtitle: text }); }
+  }
+
+  async dismissSaveReviewNote(): Promise<void> { this.cancelSession(); }
+
+  async continueReviewFromConfirm(): Promise<void> {
+    if (!this.review || this.shellState.sessionMode !== 'review_confirm' || this.shellState.pendingReviewSummary?.saving) return;
+    // After any save attempt the original payload must remain immutable for idempotent retry.
+    if (this.shellState.pendingReviewSummary?.saveError) {
+      this.updateShell({ statusText: '这次保存结果待确认，请重试或不写入；重新聊请开始新会话。' }); return;
+    }
+    this.abortCurrentRun();
+    this.updateShell({ sessionMode: 'review', pendingReviewSummary: null });
+    const ctrl = new AbortController(); this.activeAbort = ctrl;
+    this.launchReviewRun(ctrl, () => this.runReviewConversation(ctrl.signal, false));
+  }
+
+  async acceptReviewInvite(lang: VoiceLanguage = 'zh'): Promise<void> {
+    if (this.shellState.sessionMode !== 'review_invite' || !this.invitedReview) return;
+    const full = this.invitedReview;
+    this.cancelSession();
+    const transition = new AbortController(); this.activeAbort = transition;
+    this.updateShell({ phase: 'thinking', sessionMode: 'review_invite', statusText: '正在准备语音复盘…' });
+    await this.audioRestore;
+    if (transition.signal.aborted || this.activeAbort !== transition) return;
+    await this.startReview({ kind: full.kind, date: full.date, lang });
+  }
+
+  private async checkReviewInvite(rule: VoiceScheduleRule, now: Date, retry?: { retryAtMs: number; graceEndMs: number; date: string }): Promise<void> {
+    const date = retry?.date ?? formatVoiceDayKey(now);
+    const key = `${rule.id}:${date}`;
+    if (!retry) this.storage.markTriggered(rule.id, date);
+    if (this.storage.hasCompletedReview('daily', date)) { this.inviteRechecks.delete(key); return; }
+    const graceEnd = new Date(now); graceEnd.setHours(rule.hour, rule.minute + Math.max(0, rule.graceMinutes), 0, 0);
+    const graceEndMs = retry?.graceEndMs ?? graceEnd.getTime();
+    const checkStartedAt = Date.now();
+    let full: VoiceFullReview | null = null;
+    try {
+      const cfg = this.storage.getConfig();
+      full = await this.sources.fetchFullReview(cfg.sources.external, this.storage.getSecret('externalSourceToken'), { kind: 'daily', date });
+    } catch { /* A silent invitation check must never disturb on network/auth failure. */ }
+    const decision = voiceReviewInviteDecision({ nowMs: now.getTime() + Math.max(0, Date.now() - checkStartedAt), graceEndMs, retryAtMs: retry?.retryAtMs,
+      hasReview: Boolean(full), completed: this.storage.hasCompletedReview('daily', date) });
+    if (decision === 'retry') {
+      this.inviteRechecks.set(key, { ruleId: rule.id, date, retryAtMs: Math.min(now.getTime() + 15 * 60_000, graceEndMs), graceEndMs });
+      return;
+    }
+    this.inviteRechecks.delete(key);
+    if (decision !== 'invite' || !full || this.isSessionActive()) return;
+    this.invitedReview = full;
+    const ctrl = new AbortController(); this.activeAbort = ctrl;
+    this.scheduledSessionActive = true;
+    this.updateShell({ phase: 'thinking', sessionMode: 'review_invite', sessionLanguage: 'zh', isScheduledSession: true,
+      sessionTitle: '晚间复盘邀约', statusText: '今天的复盘写好了，要花几分钟聊聊吗？', lastError: null });
+    try {
+      await this.prepareScheduledAudio(rule, ctrl.signal);
+      if (ctrl.signal.aborted) return;
+      await this.sayText('今天的复盘写好了，要花几分钟聊聊吗？', ctrl.signal);
+      if (ctrl.signal.aborted) return;
+      const answer = await this.listenText(ctrl.signal, 20_000);
+      if (ctrl.signal.aborted) return;
+      if (answer && voiceReviewCommand(answer) === 'accept') { await this.acceptReviewInvite(); return; }
+    } finally {
+      if (this.activeAbort === ctrl) this.cancelSession();
+    }
+  }
+
   private findCachedScheduleAudio(ruleId: string, dayKey: string): { audio: SynthesizedVoiceAudio; reply?: VoiceBrainReply } | null {
     const dirs = [this.storage.cacheDir, join(this.storage.legacySupportDir, 'cache')];
     const prefixes = [`schedule-${ruleId}`];
@@ -731,6 +1098,7 @@ export class VoiceAssistant {
     const rule = cfg.schedules.find(s => s.id === ruleId);
     if (!rule) return false;
     const dayKey = formatVoiceDayKey(now);
+    if (rule.actionKind === 'review_invite') { this.storage.markPrewarmed(rule.id, dayKey); return true; }
     if (this.findCachedScheduleAudio(rule.id, dayKey)) {
       this.storage.markPrewarmed(rule.id, dayKey);
       return true;
@@ -829,8 +1197,9 @@ export class VoiceAssistant {
     const cfg = this.storage.getConfig();
     const rule = cfg.schedules.find(s => s.id === ruleId);
     if (!rule) return;
+    if (rule.actionKind === 'review_invite') { await this.checkReviewInvite(rule, new Date()); return; }
 
-    this.abortCurrentRun();
+    this.cancelSession();
     this.snoozeDeadline = null;
     this.snoozeRuleId = rule.id;
     const ctrl = new AbortController();
@@ -852,7 +1221,7 @@ export class VoiceAssistant {
     });
 
     try {
-      const output = await this.hardware.prepareScheduledAudioSession(rule);
+      const output = await this.prepareScheduledAudio(rule, ctrl.signal);
       if (ctrl.signal.aborted) return;
       this.storage.log(`Schedule triggered: ${rule.name} output=${output} retry=${isSnoozeRetry}`);
 
@@ -911,10 +1280,7 @@ export class VoiceAssistant {
       }
     } finally {
       if (this.activeAbort === ctrl) {
-        if (this.scheduledSessionActive) {
-          this.scheduledSessionActive = false;
-          await this.hardware.restoreAudioSession();
-        }
+        await this.restoreScheduledAudio();
         if (this.activeAbort === ctrl) {
           this.activeAbort = null;
           if (this.shellState.phase !== 'snoozed') {
@@ -927,6 +1293,14 @@ export class VoiceAssistant {
   }
 
   async tickSchedule(now: Date): Promise<void> {
+    if (this.scheduleTickActive) return;
+    this.scheduleTickActive = true;
+    try { await this.runScheduleTick(now); }
+    catch { this.storage.log('Voice schedule check failed'); }
+    finally { this.scheduleTickActive = false; }
+  }
+
+  private async runScheduleTick(now: Date): Promise<void> {
     if (this.snoozeDeadline && now >= this.snoozeDeadline) {
       const ruleId = this.snoozeRuleId;
       this.snoozeDeadline = null;
@@ -936,6 +1310,13 @@ export class VoiceAssistant {
     const cfg = this.storage.getConfig();
     if (!cfg.enabled || this.isSessionActive()) return;
     this.storage.reloadMemory();
+    for (const [key, retry] of this.inviteRechecks) {
+      if (now.getTime() < retry.retryAtMs) continue;
+      this.inviteRechecks.delete(key);
+      const rule = cfg.schedules.find(r => r.id === retry.ruleId && r.enabled && r.actionKind === 'review_invite');
+      if (rule) await this.checkReviewInvite(rule, now, retry);
+      return;
+    }
     const due = evaluateDueVoiceSchedules(
       cfg.schedules,
       now,
@@ -948,7 +1329,8 @@ export class VoiceAssistant {
         this.storage.log(`Prewarm error: ${err instanceof Error ? err.message : String(err)}`);
       });
     } else {
-      await this.triggerScheduleNow(due.rule.id, false);
+      if (due.rule.actionKind === 'review_invite') await this.checkReviewInvite(due.rule, now);
+      else await this.triggerScheduleNow(due.rule.id, false);
     }
   }
 
@@ -1056,6 +1438,18 @@ export class VoiceAssistant {
       this.deps.assertLocal(ev);
       return this.refreshSources();
     });
+
+    ipcMain.handle('voice:start-review', (ev, opts: VoiceReviewOptions) => {
+      assertSettingsOrCapsule(ev);
+      return result(() => this.startReview(opts));
+    });
+    const reviewControls: Record<string, () => Promise<void>> = {
+      'skip-review-topic': () => this.skipReviewTopic(), 'finish-review-now': () => this.finishReviewNow(),
+      'confirm-save-review-note': () => this.confirmSaveReviewNote(), 'dismiss-save-review-note': () => this.dismissSaveReviewNote(),
+      'continue-review-from-confirm': () => this.continueReviewFromConfirm()
+    };
+    for (const [name, handler] of Object.entries(reviewControls)) ipcMain.handle(`voice:${name}`, ev => { assertSettingsOrCapsule(ev); return handler(); });
+    ipcMain.handle('voice:accept-review-invite', (ev, lang?: VoiceLanguage) => { assertSettingsOrCapsule(ev); return this.acceptReviewInvite(lang); });
 
     // Capsule controls
     ipcMain.handle('voice:shell', ev => {

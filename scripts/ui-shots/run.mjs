@@ -1832,7 +1832,7 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
 
       sw.hide();
 
-      // Voice Assistant floating capsule preview shot
+      // Voice Assistant floating capsule preview shots (chat + review + invite + confirm)
       const voice = globalThis.__lassoVoiceAssistant;
       if (voice) {
         const cap = voice.previewCapsuleForShots({
@@ -1842,11 +1842,133 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
           sessionTitle: '工作日早安叫醒',
           activeChannelLabel: 'Gemini 网页端',
           subtitle: '八点二十了，先把上午最顺手的那件事处理掉，顺便听两条今天的科技要闻吧。',
-          isScheduledSession: true
+          isScheduledSession: true,
+          sessionMode: 'chat',
+          sessionLanguage: 'zh',
+          reviewProgress: null,
+          pendingReviewSummary: null,
+          lastError: null
         });
         cap.showInactive();
         await wait(350);
         names.push(await save(cap, 'v4-voice-capsule'));
+
+        voice.previewCapsuleForShots({
+          phase: 'speaking',
+          level: 0.68,
+          personaName: '小伴',
+          sessionTitle: '每日复盘',
+          subtitle: 'You spent two hours on infra cleanup—was that planned, or did you get pulled off track?',
+          isScheduledSession: false,
+          sessionMode: 'review',
+          sessionLanguage: 'en',
+          reviewProgress: { kind: 'daily', date: '2026-12-14', step: 2, stepLabel: '锐评对账' },
+          pendingReviewSummary: null,
+          lastError: null
+        });
+        await wait(250);
+        const reviewOk = await page(
+          cap,
+          `(() => {
+            const txt = document.body.textContent || '';
+            return txt.includes('每日复盘 · 2/3 锐评对账') && txt.includes('EN') && txt.includes('跳过此项') && txt.includes('立刻收尾') && txt.includes('结束');
+          })()`
+        );
+        if (!reviewOk) throw Error('Voice capsule review state missing expected controls or badges');
+        names.push(await save(cap, 'v4-voice-capsule-review'));
+
+        voice.previewCapsuleForShots({
+          phase: 'speaking',
+          level: 0.48,
+          personaName: '小伴',
+          sessionTitle: '晚间复盘邀约',
+          subtitle: '今天的复盘刚写好，要不要花 5 分钟语音过一遍？可以直接开口答我。',
+          isScheduledSession: true,
+          sessionMode: 'review_invite',
+          sessionLanguage: 'zh',
+          reviewProgress: null,
+          pendingReviewSummary: null,
+          lastError: null
+        });
+        await wait(250);
+        const inviteOk = await page(
+          cap,
+          `(() => {
+            const txt = document.body.textContent || '';
+            return txt.includes('晚间复盘邀约') && txt.includes('用英语聊') && txt.includes('明天再说') && txt.includes('开始聊聊');
+          })()`
+        );
+        if (!inviteOk) throw Error('Voice capsule invite state missing expected controls or badges');
+        names.push(await save(cap, 'v4-voice-capsule-invite'));
+
+        voice.previewCapsuleForShots({
+          phase: 'thinking',
+          level: 0.14,
+          personaName: '小伴',
+          sessionTitle: '确认写入补充',
+          subtitle: '整理了 3 条要点，写进今天复盘的语音补充里行吗？',
+          isScheduledSession: false,
+          sessionMode: 'review_confirm',
+          sessionLanguage: 'zh',
+          reviewProgress: null,
+          pendingReviewSummary: {
+            reviewId: 'rev-demo-1',
+            kind: 'daily',
+            date: '2026-12-14',
+            bullets: ['明天先完成语音复盘与服务端的联调，逐项核对写入结果、失败重试和取消流程；遇到阻塞先记录具体原因，午前同步进展，再安排后续开发，避免晚上临时补验收；如果接口返回失败，要保留尚未写入的内容供重试，并确认同一次补充不会重复写入，最后再检查另一台电脑上的复盘是否显示最新结果。', '晚间不再临时增加需求，收尾后留出半小时休息。', '本周先把已开始的功能验收完成，再安排下一批工作。'],
+            memoryCandidates: ['偏好在上午完成最重要的联调与验收工作'],
+            clientSessionId: 'demo-session-1',
+            saving: false,
+            saveError: null
+          },
+          lastError: null
+        });
+        await wait(250);
+        const confirmOk = await page(
+          cap,
+          `(() => {
+            const txt = document.body.textContent || '';
+            const list = document.querySelector('.vc-review-bullets');
+            const style = list && getComputedStyle(list);
+            return window.innerWidth === 420 && window.innerHeight === 272 && list?.children.length === 3 && style.overflowY === 'auto' && style.webkitLineClamp === 'none' && list.scrollHeight > list.clientHeight && txt.includes('另提议 1 条待确认记忆') && txt.includes('确认写入补充') && txt.includes('继续补充') && txt.includes('不写入') && txt.includes('确认写入');
+          })()`
+        );
+        if (!confirmOk) throw Error('Voice capsule confirm state missing expected controls, scrollable bullets or 420×272 bounds: ' + await page(cap, `JSON.stringify({ width: innerWidth, height: innerHeight, text: document.body.textContent, list: (() => { const el = document.querySelector('.vc-review-bullets'); return el && { count: el.children.length, scrollHeight: el.scrollHeight, clientHeight: el.clientHeight, clamp: getComputedStyle(el).webkitLineClamp, overflow: getComputedStyle(el).overflowY }; })() })`));
+        const scrollOk = await page(cap, `(() => {
+          const list = document.querySelector('.vc-review-bullets');
+          list.scrollTop = list.scrollHeight;
+          const bottom = list.lastElementChild.getBoundingClientRect().bottom;
+          const ok = list.scrollTop > 0 && bottom <= list.getBoundingClientRect().bottom + 1;
+          list.scrollTop = 0;
+          return ok;
+        })()`);
+        if (!scrollOk) throw Error('Voice capsule confirmation cannot scroll to the final bullet');
+        names.push(await save(cap, 'v4-voice-capsule-confirm'));
+
+        // Verify confirm error & saving states briefly without altering saved shot list
+        voice.previewCapsuleForShots({
+          sessionMode: 'review_confirm',
+          pendingReviewSummary: {
+            reviewId: 'rev-demo-1',
+            kind: 'daily',
+            date: '2026-12-14',
+            bullets: ['明日优先完成联调验证'],
+            memoryCandidates: [],
+            clientSessionId: 'demo-session-1',
+            saving: false,
+            saveError: '复盘服务暂不可用，请重试'
+          }
+        });
+        await wait(150);
+        const retryOk = await page(
+          cap,
+          `(() => {
+            const txt = document.body.textContent || '';
+            return txt.includes('复盘服务暂不可用，请重试') && txt.includes('重试写入');
+          })()`
+        );
+        if (!retryOk) throw Error('Voice capsule confirm error state did not show error or 重试写入');
+
         cap.hide();
       }
       return names;

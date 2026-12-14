@@ -69,13 +69,15 @@ html.voice-capsule-page #root {
 .vc-head {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
+  min-width: 0;
 }
 
 .vc-name {
   font-size: 13px;
   font-weight: 500;
   color: var(--on-ink);
+  flex-shrink: 0;
 }
 
 .vc-phase {
@@ -84,10 +86,32 @@ html.voice-capsule-page #root {
   padding: 1px 7px;
   border-radius: 999px;
   background: var(--on-ink-wash);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vc-lang {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.4;
+  padding: 1px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--on-ink-line);
+  color: var(--on-ink-2);
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.vc-lang.en {
+  border-color: var(--clay);
+  color: var(--clay);
+  background: var(--on-ink-wash);
 }
 
 .vc-sub {
-  margin-top: 3px;
+  margin-top: 4px;
   font-size: 12.5px;
   line-height: 1.45;
   color: var(--on-ink-2);
@@ -95,6 +119,50 @@ html.voice-capsule-page #root {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
+}
+
+.vc-review-bullets {
+  margin: 6px 0 0;
+  padding-left: 17px;
+  max-height: 126px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--on-ink-2);
+  -webkit-app-region: no-drag;
+}
+
+.vc-review-bullets li + li {
+  margin-top: 5px;
+}
+
+.vc-memory-hint {
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: var(--on-ink-2);
+}
+
+.vc-err {
+  margin-top: 4px;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--clay);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.vc-err > svg {
+  flex-shrink: 0;
+}
+
+.vc-err > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .vc-wave {
@@ -164,10 +232,11 @@ html.voice-capsule-page #root {
   background: transparent;
   color: var(--on-ink-2);
   font-size: 11.5px;
+  white-space: nowrap;
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  transition: background var(--t-fast), color var(--t-fast), border-color var(--t-fast);
+  transition: background var(--t-fast), color var(--t-fast), border-color var(--t-fast), transform var(--t-fast);
 }
 
 .vc-ib:hover:not(:disabled) {
@@ -176,10 +245,17 @@ html.voice-capsule-page #root {
   color: var(--on-ink);
 }
 
+.vc-ib:active:not(:disabled) {
+  background: var(--clay-press);
+  border-color: var(--clay-press);
+  transform: scale(0.96);
+}
+
 .vc-actions {
   display: flex;
   align-items: center;
   gap: 6px;
+  flex-shrink: 0;
   -webkit-app-region: no-drag;
 }
 
@@ -191,10 +267,11 @@ html.voice-capsule-page #root {
   border: 0;
   font-size: 11.5px;
   font-weight: 500;
+  white-space: nowrap;
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  transition: background var(--t-fast), transform var(--t-fast);
+  transition: background var(--t-fast), color var(--t-fast), transform var(--t-fast);
 }
 
 .vc-btn-sec {
@@ -202,8 +279,14 @@ html.voice-capsule-page #root {
   color: var(--on-ink);
 }
 
-.vc-btn-sec:hover {
+.vc-btn-sec:hover:not(:disabled) {
   background: var(--clay);
+  color: var(--on-ink);
+}
+
+.vc-btn-sec:active:not(:disabled) {
+  background: var(--clay-press);
+  transform: scale(0.96);
 }
 
 .vc-btn-pri {
@@ -211,8 +294,12 @@ html.voice-capsule-page #root {
   color: var(--on-ink);
 }
 
-.vc-btn-pri:hover {
+.vc-btn-pri:hover:not(:disabled) {
   background: var(--clay-press);
+}
+
+.vc-btn-pri:active:not(:disabled) {
+  transform: scale(0.96);
 }
 
 /* Settings Pane helpers */

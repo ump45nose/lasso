@@ -9,6 +9,7 @@ import {
   type VoiceConfig,
   type VoiceMemory,
   type VoiceSecretKey,
+  type VoiceSessionRecord,
   type VoiceSecretStatus
 } from '../../shared/voice';
 import { writeFileAtomic } from '../files';
@@ -36,6 +37,7 @@ export class VoiceStorage {
   readonly personaPath: string;
   readonly memoryPath: string;
   readonly secretsPath: string;
+  readonly historyPath: string;
   readonly logPath: string;
 
   private config: VoiceConfig;
@@ -50,6 +52,7 @@ export class VoiceStorage {
     this.configPath = join(this.rootDir, 'config.json');
     this.personaPath = join(this.rootDir, 'persona.md');
     this.memoryPath = join(this.rootDir, 'memory.json');
+    this.historyPath = join(this.rootDir, 'history.json');
     this.secretsPath = join(this.rootDir, 'secrets.enc');
     this.logPath = join(this.rootDir, 'events.log');
 
@@ -102,7 +105,7 @@ export class VoiceStorage {
   }
 
   private loadMemory(): VoiceMemory {
-    const empty: VoiceMemory = { facts: [], recentTurns: [], prewarmedKeys: {}, triggeredKeys: {} };
+    const empty: VoiceMemory = { facts: [], recentTurns: [], prewarmedKeys: {}, triggeredKeys: {}, completedReviewKeys: {} };
     if (!existsSync(this.memoryPath)) return empty;
     try {
       const raw = JSON.parse(readFileSync(this.memoryPath, 'utf8')) as Record<string, unknown>;
@@ -130,7 +133,7 @@ export class VoiceStorage {
               timestamp: t.timestamp || new Date().toISOString()
             }))
         : [];
-      return { facts, recentTurns, prewarmedKeys, triggeredKeys };
+      return { facts, recentTurns, prewarmedKeys, triggeredKeys, completedReviewKeys: raw.completedReviewKeys && typeof raw.completedReviewKeys === 'object' ? { ...(raw.completedReviewKeys as Record<string, string>) } : {} };
     } catch {
       return empty;
     }
@@ -286,6 +289,29 @@ export class VoiceStorage {
     this.memory.triggeredKeys[`${scheduleId}:${dayKey}`] = new Date().toISOString();
     this.pruneMap(this.memory.triggeredKeys);
     this.saveMemory();
+  }
+
+  hasCompletedReview(kind: 'daily' | 'weekly', date: string): boolean {
+    return Boolean(this.memory.completedReviewKeys[`${kind}:${date}`]);
+  }
+
+  markCompletedReview(kind: 'daily' | 'weekly', date: string): void {
+    this.memory.completedReviewKeys[`${kind}:${date}`] = new Date().toISOString();
+    this.pruneMap(this.memory.completedReviewKeys);
+    this.saveMemory();
+  }
+
+  getHistory(): VoiceSessionRecord[] {
+    try {
+      const rows: unknown = JSON.parse(readFileSync(this.historyPath, 'utf8'));
+      return Array.isArray(rows) ? rows.filter(r => r && typeof r.id === 'string').slice(-30) : [];
+    } catch { return []; }
+  }
+
+  saveSession(record: VoiceSessionRecord): void {
+    const rows = this.getHistory().filter(r => r.id !== record.id);
+    rows.push(structuredClone(record));
+    writeFileAtomic(this.historyPath, JSON.stringify(rows.slice(-30), null, 2) + '\n');
   }
 
   private pruneMap(map: Record<string, string>): void {

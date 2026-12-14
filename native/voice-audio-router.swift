@@ -186,11 +186,17 @@ func printJSON<T: Encodable>(_ value: T) {
 
 let args = Array(CommandLine.arguments.dropFirst())
 guard let cmd = args.first else {
-    fputs("Usage: voicepet-audio-router <list-outputs|get-output|set-output|list-bluetooth|connect-bluetooth>\n", stderr)
+    fputs("Usage: voicepet-audio-router <list-outputs|get-output|set-output|list-bluetooth|connect-bluetooth|notify>\n", stderr)
     exit(2)
 }
 
 switch cmd {
+case "notify":
+    guard args.count >= 2 else { exit(2) }
+    DistributedNotificationCenter.default().postNotificationName(
+        NSNotification.Name(args[1]), object: args.count >= 3 ? args[2] : nil,
+        userInfo: nil, deliverImmediately: true
+    )
 case "list-outputs":
     printJSON(listOutputDevices())
 case "get-output":

@@ -39,6 +39,10 @@ export class VoiceHardwareController {
     }
   }
 
+  async notifyReviewUpdated(kind: 'daily' | 'weekly', date: string, reviewId: string): Promise<void> {
+    await this.runRouter(['notify', 'com.yuwk.nook.reviewUpdated', JSON.stringify({ kind, date, review_id: reviewId })], 3000);
+  }
+
   async listAudioOutputs(): Promise<VoiceAudioOutput[]> {
     if (isIsolatedShotsEnv()) {
       return [
@@ -189,8 +193,8 @@ export class VoiceHardwareController {
     this.releaseWakeAssertion();
   }
 
-  async speakEmergencyFallback(text: string): Promise<void> {
+  async speakEmergencyFallback(text: string, signal?: AbortSignal): Promise<void> {
     if (isIsolatedShotsEnv()) return;
-    await execFileAsync('/usr/bin/say', ['-v', 'Tingting', text], { timeout: 25_000 }).catch(() => {});
+    await execFileAsync('/usr/bin/say', ['-v', 'Tingting', text], { timeout: 25_000, signal }).catch(() => {});
   }
 }

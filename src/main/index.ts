@@ -85,6 +85,7 @@ import { ActionShortcuts } from './action-shortcuts';
 import { installCaptureLibraryIPC } from './capture-library';
 import { fromMainFrame, result, sealLocal } from './ipc';
 import { VoiceAssistant } from './voice/coordinator';
+import { parseLassoVoiceUrl } from '../shared/voice';
 
 app.setName('Lasso');
 const isolatedRoot = process.env.LASSO_DATA_ROOT;
@@ -120,6 +121,16 @@ let webdav: WebDavSyncService;
 let media: MediaWindow;
 let intelligence: IntelligenceService;
 let voiceAssistant: VoiceAssistant | undefined;
+const pendingVoiceUrls = process.argv.filter(arg => parseLassoVoiceUrl(arg));
+let voiceUrlActivationUntil = pendingVoiceUrls.length ? Date.now() + 2000 : 0;
+function receiveVoiceUrl(url: string): boolean {
+  if (!parseLassoVoiceUrl(url)) return false;
+  voiceUrlActivationUntil = Date.now() + 2000;
+  if (voiceAssistant) void voiceAssistant.handleExternalUrl(url).catch(() => {});
+  else pendingVoiceUrls.push(url);
+  return true;
+}
+app.on('open-url', (event, url) => { if (receiveVoiceUrl(url)) event.preventDefault(); });
 let fileServices: { start(callback: (path: string) => void): void; stop(): void } | undefined;
 const pendingMediaFiles: string[] = [];
 let openingMediaFile = false;
@@ -493,6 +504,8 @@ function updateTray() {
     Menu.buildFromTemplate([
       { label: '打开 AI 对话窗', accelerator: shortcuts['open-launcher'] || undefined, click: showWindow },
       { label: '语音对话', accelerator: shortcuts['voice-talk'] || undefined, click: () => voiceAssistant?.handleHotkeyTrigger() },
+      { label: '语音过今日复盘', click: () => void voiceAssistant?.startReview({ kind: 'daily' }).catch(() => {}) },
+      { label: '语音过本周复盘', click: () => void voiceAssistant?.startReview({ kind: 'weekly' }).catch(() => {}) },
       { label: '输入翻译', accelerator: shortcuts['open-translator'] || undefined, click: () => island?.translator.open() },
       { label: '剪贴板历史', accelerator: shortcuts['open-clipboard-history'] || undefined, click: () => island?.clipboardHistory.open() },
       { label: '浮动便签', accelerator: shortcuts['toggle-notes'] || undefined, click: () => island?.notes.toggleDrawer(true) },
@@ -2097,15 +2110,21 @@ async function boot() {
   const conflicts = actionShortcuts.configure(state.settings);
   if (conflicts.length) state.notice = conflicts.join('；');
   capture.configure(state.settings);
-  if (!launchInBackground) showWindow();
+  if (pendingVoiceUrls.length) {
+    const url = pendingVoiceUrls.splice(0).at(-1)!;
+    voiceUrlActivationUntil = Date.now() + 2000;
+    void voiceAssistant?.handleExternalUrl(url).catch(() => {});
+  } else if (!launchInBackground) showWindow();
 }
 
 if (!hasLock) app.quit();
 else {
   app.on('second-instance', (_event, argv) => {
+    if (argv.some(arg => receiveVoiceUrl(arg))) return;
     if (!argv.includes('--background')) showWindow();
   });
   app.on('activate', () => {
+    if (pendingVoiceUrls.length || Date.now() < voiceUrlActivationUntil) return;
     if (!win || win.isDestroyed()) return;
     showWindow();
   });
