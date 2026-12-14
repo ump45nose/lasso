@@ -19,29 +19,78 @@ class Item {
   }
 }
 
-function fixture({ noCopy = false, concurrentCopy = false, readError = false, concealed = false } = {}) {
+const CONCEALED_TYPE = 'electron application/osclipboard;format="org.nspasteboard.ConcealedType"';
+const TRANSIENT_TYPE = 'electron application/osclipboard;format="org.nspasteboard.TransientType"';
+
+function fixture({
+  noCopy = false,
+  concurrentCopy = false,
+  concurrentAfterEmpty = false,
+  readError = false,
+  concealed = false,
+  transient = false,
+  delayedSameCount = false,
+  useNativeRich = false
+} = {}) {
   let count = 10, reads = 0;
   let items = [new Item({
     'text/plain': 'Original clipboard', 'text/html': '<b>Original clipboard</b>',
     'application/x-custom': new Blob(['opaque']),
-    'electron application/bookmark': { title: 'Bookmark', url: 'https://example.com' }
+    'electron application/bookmark': { title: 'Bookmark', url: 'https://example.com' },
+    ...(concealed ? { [CONCEALED_TYPE]: new Blob(['']) } : {}),
+    ...(transient ? { [TRANSIENT_TYPE]: new Blob(['']) } : {})
   })];
+  const hasType = type => items.some(item => item.types.includes(type));
   const clipboard = {
     read: async () => {
       if (++reads === 2) {
         if (readError) throw Error('Copy read failed');
         if (concurrentCopy) { items = [new Item({ 'text/plain': 'New user copy' })]; ++count; }
+        if (delayedSameCount) {
+          const empty = [];
+          setTimeout(() => {
+            items = [new Item({ 'text/plain': 'Other issues:\n1. Check orca.\n2. Harden ape.', 'text/html': html })];
+          }, 5);
+          return empty;
+        }
+        if (concurrentAfterEmpty) {
+          const empty = [];
+          // User copies new content while our copy is still empty on count=11 -> bumps to count=12.
+          setTimeout(() => {
+            items = [new Item({ 'text/plain': 'New user copy' })];
+            ++count;
+          }, 5);
+          return empty;
+        }
       }
       return items;
     },
     write: async values => { items = values; ++count; },
     clear: () => { items = []; ++count; }
   };
+  let richReads = 0;
   const ax = {
     frontmostApp: () => ({ pid: 123, bundleId: 'com.google.Chrome' }),
-    pasteboardMeta: () => ({ changeCount: count, concealed }),
+    pasteboardMeta: () => ({ changeCount: count, concealed: hasType(CONCEALED_TYPE), transient: hasType(TRANSIENT_TYPE) }),
+    ...(useNativeRich ? {
+      pasteboardRich: () => {
+        if (++richReads === 1 && (delayedSameCount || concurrentAfterEmpty)) {
+          return { text: '', html: '' };
+        }
+        const first = items[0];
+        if (!first) return { text: '', html: '' };
+        const plain = first.values['text/plain'];
+        const rich = first.values['text/html'];
+        return { text: typeof plain === 'string' ? plain : '', html: typeof rich === 'string' ? rich : '' };
+      }
+    } : {}),
     copySelectionToProcess: () => {
-      if (!noCopy) { items = [new Item({ 'text/plain': 'Other issues:1. Check orca.2. Harden ape.Another paragraph with 6eb89c3.', 'text/html': html })]; ++count; }
+      if (!noCopy) {
+        items = (delayedSameCount || concurrentAfterEmpty)
+          ? []
+          : [new Item({ 'text/plain': 'Other issues:1. Check orca.2. Harden ape.Another paragraph with 6eb89c3.', 'text/html': html })];
+        ++count;
+      }
       return true;
     }
   };
@@ -147,4 +196,35 @@ test('styled editor HTML wrapping raw Markdown preserves Markdown syntax without
   assert.ok(!result.includes('\\#'));
   assert.ok(!result.includes('\\*'));
   assert.ok(!result.includes('\\|'));
+});
+
+test('transient previous clipboard does not block rich selection copy and preserves transient marker on restore', async () => {
+  const f = fixture({ transient: true, useNativeRich: true });
+  assert.equal(f.ax.pasteboardMeta().transient, true);
+  assert.equal(f.ax.pasteboardMeta().concealed, false);
+  const markdown = await f.readSelectionMarkdown(123, f.ax);
+  assert.match(markdown, /^Other issues:\n\n1\.\s+Check orca\.\n2\.\s+Harden ape\./);
+  assert.equal(f.ax.pasteboardMeta().transient, true);
+  const [restored] = await f.clipboard.read();
+  assert.equal(await (await restored.getType('text/plain')).text(), 'Original clipboard');
+  assert.ok(restored.types.includes(TRANSIENT_TYPE));
+});
+
+test('delayed population on same changeCount extracts Markdown and restores original clipboard', async () => {
+  for (const useNativeRich of [false, true]) {
+    const f = fixture({ delayedSameCount: true, useNativeRich });
+    const markdown = await f.readSelectionMarkdown(123, f.ax);
+    assert.match(markdown, /^Other issues:\n\n1\.\s+Check orca\.\n2\.\s+Harden ape\./);
+    const [restored] = await f.clipboard.read();
+    assert.equal(await (await restored.getType('text/plain')).text(), 'Original clipboard');
+  }
+});
+
+test('concurrent user copy arriving after an empty clear never gets overwritten by snapshot restore', async () => {
+  for (const useNativeRich of [false, true]) {
+    const f = fixture({ concurrentAfterEmpty: true, useNativeRich });
+    assert.equal(await f.readSelectionMarkdown(123, f.ax), null);
+    const [current] = await f.clipboard.read();
+    assert.equal(await (await current.getType('text/plain')).text(), 'New user copy');
+  }
 });

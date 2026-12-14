@@ -118,7 +118,10 @@ export class ClipboardHistoryPanel {
 
   async selectionMarkdown(pid: number): Promise<string | null> {
     const source = this.ax.frontmostApp?.();
-    if (this.writing || !source || (source.pid !== pid && source.pid !== process.pid) || (source.pid === pid && isSensitiveCopy(source.bundleId, false))) return null;
+    if (this.writing || !source || (source.pid !== pid && source.pid !== process.pid) || (source.pid === pid && isSensitiveCopy(source.bundleId, false))) {
+      console.warn('[selection-markdown] skipped', { pid, writing: this.writing, frontPid: source?.pid ?? 0 });
+      return null;
+    }
     ++this.writing;
     try { return await readSelectionMarkdown(pid, this.ax); }
     finally { this.ignoreCurrentCopy(); --this.writing; }
@@ -240,7 +243,8 @@ export class ClipboardHistoryPanel {
     this.changeCount = meta.changeCount;
     const source = this.ax.frontmostApp?.();
     const isSelf = source?.pid === process.pid;
-    if (!source || meta.concealed || (!isSelf && isSensitiveCopy(source.bundleId, meta.concealed))) return null;
+    const ephemeral = Boolean(meta.concealed || meta.transient);
+    if (!source || ephemeral || (!isSelf && isSensitiveCopy(source.bundleId, ephemeral))) return null;
     this.polling = true;
     try {
       const timestamp = Date.now(), id = randomUUID();
@@ -420,7 +424,7 @@ export class ClipboardHistoryPanel {
 
   private copyStillCurrent(changeCount: number): boolean {
     const current = this.ax.pasteboardMeta?.();
-    return !this.quitting && !this.window.isDestroyed() && !this.writing && this.changeCount === changeCount && current?.changeCount === changeCount && !current.concealed;
+    return !this.quitting && !this.window.isDestroyed() && !this.writing && this.changeCount === changeCount && current?.changeCount === changeCount && !current.concealed && !current.transient;
   }
 
   private async writeEntry(entry: ClipboardEntry) {

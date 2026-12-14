@@ -4,6 +4,7 @@ import type { IpcMainEvent, IpcMainInvokeEvent, NativeImage } from 'electron';
 import { join } from 'node:path';
 import { fromMainFrame, sealLocal } from './ipc';
 import { WindowMotion } from './motion';
+import { nativeAx, type NativeAx } from './native-ax';
 import { fitToWorkArea } from './position';
 import { composePrompt } from './presets';
 import {
@@ -99,12 +100,16 @@ export class ActionBar {
   private fastAbort: AbortController | null = null;
   private fastPreset: Preset | null = null;
   private fastPrompt = '';
+  private readonly ax: Partial<NativeAx>;
+  private shieldActive = false;
+  private shieldRect = { x: 0, y: 0, width: 0, height: 0 };
 
   constructor(
     private runPreset: (id: string, selection: SelectionContext) => Promise<void>,
     private openSettings: () => void,
     private fast: ActionBarFastCallbacks
   ) {
+    this.ax = process.env.LASSO_DATA_ROOT ? {} : nativeAx();
     this.window = new BrowserWindow({
       width: this.width + SIDE * 2,
       height: HEIGHT,
@@ -131,6 +136,27 @@ export class ActionBar {
     this.window.setAlwaysOnTop(true, 'screen-saver', 1);
     this.window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
     sealLocal(this.window.webContents);
+
+    if (this.ax.startActionBarShield) {
+      this.shieldActive = true;
+      this.ax.startActionBarShield(ev => {
+        if (this.window.isDestroyed() || this.fastCard || !this.window.isVisible()) return;
+        const bounds = this.window.getBounds();
+        const x = ev.type === 'mouseLeave' ? -1 : Math.round(this.shieldRect.x - bounds.x + ev.x);
+        const y = ev.type === 'mouseLeave' ? -1 : Math.round(this.shieldRect.y - bounds.y + ev.y);
+        if (ev.type === 'mouseDown' || ev.type === 'mouseUp') {
+          this.window.webContents.sendInputEvent({
+            type: ev.type,
+            x,
+            y,
+            button: 'left',
+            clickCount: Math.max(1, ev.clickCount || 1)
+          });
+        } else {
+          this.window.webContents.sendInputEvent({ type: ev.type, x, y });
+        }
+      });
+    }
 
     const check = (event: IpcMainEvent | IpcMainInvokeEvent) => {
       if (!fromMainFrame(event, this.window)) throw new Error('动作条来源不匹配');
@@ -181,6 +207,8 @@ export class ActionBar {
 
     ipcMain.on('bar:hit', (event, inside: boolean) => {
       check(event);
+      // When the native non-activating NSPanel shield is active, keep the BrowserWindow click-through so clicking buttons never activates Lasso.
+      if (this.shieldActive && !this.fastCard) return;
       this.window.setIgnoreMouseEvents(!inside, { forward: true });
     });
 
@@ -321,7 +349,10 @@ export class ActionBar {
     this.fastPreset = null;
     this.fastPrompt = '';
     this.fastCard = null;
-    if (!this.window.isDestroyed()) this.window.setFocusable(false);
+    if (!this.window.isDestroyed()) {
+      this.window.setFocusable(false);
+      if (this.shieldActive) this.window.setIgnoreMouseEvents(true, { forward: true });
+    }
     this.fastCardHeight = 0;
   }
 
@@ -345,6 +376,7 @@ export class ActionBar {
       firstTokenMs: null
     };
     if (this.window.isDestroyed()) return;
+    this.hideShield();
     this.window.setFocusable(true);
     const wasVisible = this.window.isVisible();
     if (!wasVisible) {
@@ -407,12 +439,33 @@ export class ActionBar {
         : 0;
     const extra = Math.max(0, activeExtraHeight - TIP);
     const width = Math.max(this.width, cardH > 0 ? FAST_WIDTH : this.menuOpen ? BAR_MENU.width : 0) + SIDE * 2;
-    this.window.setBounds({
+    const nextBounds = {
       x: this.bar.x,
       y: this.bar.top - TIP - (this.layout.menu === 'above' ? extra : 0),
       width,
       height: HEIGHT + extra
-    });
+    };
+    this.window.setBounds(nextBounds);
+    this.syncShield(nextBounds);
+  }
+
+  private hideShield() {
+    this.shieldRect = { x: 0, y: 0, width: 0, height: 0 };
+    this.ax.setActionBarShield?.(false);
+  }
+
+  private syncShield(bounds?: { x: number; y: number; width: number; height: number }) {
+    if (!this.shieldActive) return;
+    if (this.window.isDestroyed() || this.fastCard || !this.selection || !this.window.isVisible()) {
+      this.hideShield();
+      return;
+    }
+    const winBounds = bounds ?? this.window.getBounds();
+    const rect = this.menuOpen
+      ? winBounds
+      : { x: this.bar.x + SIDE, y: this.bar.top, width: this.width, height: BAR };
+    this.shieldRect = rect;
+    this.ax.setActionBarShield?.(true, rect.x, rect.y, rect.width, rect.height);
   }
 
   show(selection: SelectionContext) {
@@ -424,6 +477,7 @@ export class ActionBar {
     this.position(selection);
     this.window.setIgnoreMouseEvents(true, { forward: true });
     this.motion.show(true);
+    this.syncShield();
     this.window.webContents.send('bar:enter', this.layout);
     this.publish();
   }
@@ -450,12 +504,14 @@ export class ActionBar {
     this.closeFast();
     this.selection = null;
     this.menuOpen = false;
+    this.hideShield();
     this.window.setIgnoreMouseEvents(true, { forward: true });
     this.motion.hide(immediate);
   }
 
   destroy() {
     this.closeFast();
+    this.ax.stopActionBarShield?.();
     this.motion.dispose();
     if (!this.window.isDestroyed()) this.window.destroy();
   }

@@ -10,7 +10,7 @@ export interface NativeAx {
   requestScreen(): Promise<boolean>;
   frontmostApp(): { bundleId: string; name: string; pid: number };
   paste(): void;
-  pasteboardMeta(): { changeCount: number; concealed: boolean };
+  pasteboardMeta(): { changeCount: number; concealed: boolean; transient?: boolean };
   pasteboardRich(): { text: string; html: string };
   activateProcess(pid: number): boolean;
   pasteToProcess(pid: number): boolean;
@@ -46,6 +46,9 @@ export interface NativeAx {
   pinchZoomReleased(hotKeyId: number): void;
   smartZoom(): boolean;
   resetPinchZoom(): void;
+  startActionBarShield(cb: (event: { type: 'mouseEnter' | 'mouseLeave' | 'mouseMove' | 'mouseDown' | 'mouseUp'; x: number; y: number; clickCount: number }) => void): void;
+  setActionBarShield(visible: boolean, x?: number, y?: number, width?: number, height?: number): void;
+  stopActionBarShield(): void;
 }
 
 let ax: NativeAx | undefined;

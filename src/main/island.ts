@@ -1193,7 +1193,7 @@ export class NotchIsland {
     if (!settings.copyTranslateEnabled || !copy || copy.entry.kind !== 'text' || copy.changeCount === this.lastTranslatedChangeCount) return;
     if (settings.copyTranslateTrigger === 'double-cmd-c' && (!this.pendingDoubleCopyAt || Date.now() - this.pendingDoubleCopyAt > 700 || copy.timestamp < this.pendingDoubleCopyAt - 450)) return;
     const meta = this.ax.pasteboardMeta?.();
-    if (!meta || meta.concealed || meta.changeCount !== copy.changeCount) return;
+    if (!meta || meta.concealed || meta.transient || meta.changeCount !== copy.changeCount) return;
     this.pendingDoubleCopyAt = 0;
     this.lastTranslatedChangeCount = copy.changeCount;
     this.translator.open(copy.markdown || copy.entry.text, copy.pid, undefined, { autoSend: true });

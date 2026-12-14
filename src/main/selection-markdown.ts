@@ -88,38 +88,61 @@ export async function readSelectionMarkdown(pid: number, ax: Partial<NativeAx>):
   return withClipboardAccess(() => readSelectionMarkdownUnlocked(pid, ax));
 }
 
+function logFallback(reason: string, detail?: Record<string, unknown>): null {
+  console.warn('[selection-markdown] fallback:', reason, detail ?? {});
+  return null;
+}
+
 async function readSelectionMarkdownUnlocked(pid: number, ax: Partial<NativeAx>): Promise<string | null> {
   const before = ax.pasteboardMeta?.();
-  if (!before || before.concealed || !ax.copySelectionToProcess) return null;
+  if (!before || !ax.copySelectionToProcess) return logFallback('unavailable', { pid });
+  if (before.concealed) return logFallback('concealed-before', { pid });
 
-  // Clicking ActionBar activates Lasso on macOS; restore focus to the source app before copying.
+  // Fallback if Lasso was already frontmost (ActionBar uses type:'panel' so normal clicks keep the source app active).
   const initialFront = ax.frontmostApp?.();
-  if (!initialFront) return null;
+  if (!initialFront) return logFallback('no-frontmost', { pid });
   if (initialFront.pid !== pid) {
-    if (initialFront.pid !== process.pid || !ax.activateProcess?.(pid)) return null;
+    if (initialFront.pid !== process.pid || !ax.activateProcess?.(pid)) {
+      return logFallback('frontmost-mismatch', { pid, frontPid: initialFront.pid });
+    }
     const activateDeadline = Date.now() + 250;
     while (Date.now() < activateDeadline && ax.frontmostApp?.().pid !== pid) {
       await new Promise(resolve => setTimeout(resolve, 10));
     }
-    if (ax.frontmostApp?.().pid !== pid) return null;
+    if (ax.frontmostApp?.().pid !== pid) {
+      return logFallback('activate-timeout', { pid, frontPid: ax.frontmostApp?.().pid ?? 0 });
+    }
     await new Promise(resolve => setTimeout(resolve, 25));
   }
 
   const items = await clipboard.read();
   const snapshot = await snapshotClipboard(items);
-  if (ax.pasteboardMeta?.().changeCount !== before.changeCount || ax.frontmostApp?.().pid !== pid) return null;
+  const preCopyMeta = ax.pasteboardMeta?.();
+  const preCopyFront = ax.frontmostApp?.();
+  if (preCopyMeta?.changeCount !== before.changeCount || preCopyFront?.pid !== pid) {
+    return logFallback('changed-before-copy', { pid, frontPid: preCopyFront?.pid ?? 0 });
+  }
 
   let copiedCount: number | null = null;
   try {
-    if (!ax.copySelectionToProcess(pid, false)) return null;
+    if (!ax.copySelectionToProcess(pid, false)) return logFallback('copy-dispatch-failed', { pid });
     const startedAt = Date.now();
     const deadline = startedAt + 800;
     let retriedWithKey = false;
     while (Date.now() < deadline) {
       const current = ax.pasteboardMeta?.();
       if (current && current.changeCount !== before.changeCount) {
-        copiedCount = current.changeCount;
-        if (current.concealed || ax.frontmostApp?.().pid !== pid) return null;
+        if (copiedCount === null) {
+          if (current.concealed || ax.frontmostApp?.().pid !== pid) {
+            return logFallback(current.concealed ? 'concealed-after' : 'frontmost-lost', { pid });
+          }
+          copiedCount = current.changeCount;
+        } else if (current.changeCount !== copiedCount) {
+          // A newer changeCount arrived after our copy; never claim ownership or overwrite it.
+          return logFallback('concurrent-copy', { pid });
+        } else if (current.concealed || ax.frontmostApp?.().pid !== pid) {
+          return logFallback(current.concealed ? 'concealed-after' : 'frontmost-lost', { pid });
+        }
         const nativeRich = ax.pasteboardRich?.();
         let text = nativeRich?.text ?? '';
         let html = nativeRich?.html ?? '';
@@ -130,8 +153,16 @@ async function readSelectionMarkdownUnlocked(pid: number, ax: Partial<NativeAx>)
             readClipboardItemText(copied, HTML_MIME_TYPES)
           ]);
         }
-        if (ax.pasteboardMeta?.().changeCount !== copiedCount) return null;
-        return selectionMarkdown(text, html) || null;
+        const afterRead = ax.pasteboardMeta?.();
+        if (afterRead && afterRead.changeCount !== copiedCount) {
+          return logFallback('concurrent-copy', { pid });
+        }
+        if (!text && !html) {
+          // Same changeCount still being populated after clearContents; wait without chasing newer counts.
+          await new Promise(resolve => setTimeout(resolve, 15));
+          continue;
+        }
+        return selectionMarkdown(text, html) || logFallback('empty-markdown', { pid });
       }
       if (!retriedWithKey && Date.now() - startedAt >= 180) {
         retriedWithKey = true;
@@ -139,7 +170,7 @@ async function readSelectionMarkdownUnlocked(pid: number, ax: Partial<NativeAx>)
       }
       await new Promise(resolve => setTimeout(resolve, 15));
     }
-    return null;
+    return logFallback(copiedCount !== null ? 'empty-copy-timeout' : 'copy-timeout', { pid, retriedWithKey });
   } finally {
     // Another user copy wins over restoration of our earlier snapshot.
     if (copiedCount !== null && ax.pasteboardMeta?.().changeCount === copiedCount) {
