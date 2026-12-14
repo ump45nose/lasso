@@ -8,7 +8,7 @@ import type { VisionServiceConfig, VisionServiceInput } from './intelligence';
 import type { CaptureDelay, CaptureEfficiencyState, EfficiencyCaptureMode } from './capture-efficiency';
 import type { EditorShortcutMap, GlobalActionId, IgnoredAppRule } from './shortcuts';
 import type { CaptureHistoryState, PinArrangeMode, PinKind, PinWorkspaceSettings, PinWorkspaceState, WebDavConfig, WebDavConfigInput, WebDavSyncDirection } from './history-sync';
-import type { VoiceAudioOutput, VoiceConfig, VoiceExternalSnapshot, VoiceGeminiCatalog, VoiceGeminiStatus, VoiceMemory, VoiceNewsSnapshot, VoiceSecretKey, VoiceSecretStatus, VoiceSnapshot } from './voice';
+import type { VoiceAudioOutput, VoiceConfig, VoiceExternalSnapshot, VoiceGeminiCatalog, VoiceGeminiStatus, VoiceLanguage, VoiceMemory, VoiceNewsSnapshot, VoiceSecretKey, VoiceSecretStatus, VoiceSessionRecord, VoiceSnapshot } from './voice';
 
 export type Target = 'chatgpt' | 'gemini' | 'api';
 export type WebTarget = 'chatgpt' | 'gemini';
@@ -359,6 +359,9 @@ export interface DesktopAPI {
   voiceListOutputs(): Promise<VoiceAudioOutput[]>;
   voiceTestSpeak(text: string, presetId?: string): Promise<{ error: string | null }>;
   voiceTriggerTalk(): Promise<void>;
+  voiceStartTalk(lang?: VoiceLanguage): Promise<void>;
+  voiceRetryEnglishPolish(sessionId: string): Promise<{ error: string | null }>;
+  voiceDeleteHistory(sessionId: string): Promise<VoiceSessionRecord[]>;
   voiceStartReview(opts: { kind: 'daily' | 'weekly'; date?: string; lang?: 'zh' | 'en' }): Promise<{ error: string | null }>;
   voiceTriggerSchedule(id: string): Promise<{ error: string | null }>;
   voicePrewarmSchedule(id: string): Promise<{ error: string | null }>;

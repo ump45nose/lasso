@@ -3,17 +3,24 @@ import type {
   VoiceAudioOutput,
   VoiceConfig,
   VoiceGeminiCatalog,
+  VoiceLanguage,
   VoiceScheduleBrain,
   VoiceScheduleRule,
   VoiceSecretKey,
   VoiceSecretStatus,
+  VoiceSessionRecord,
   VoiceSnapshot,
   VoiceTTSProvider
 } from '../../shared/voice';
 import {
   Check,
+  ChevronDown,
+  ChevronUp,
+  CircleAlert,
   ExternalLink,
   KeyRound,
+  Loader2,
+  Mic,
   Play,
   Plus,
   RefreshCw,
@@ -25,15 +32,28 @@ import { Segmented, SelectBox, SubNav, SubPane, useSubNav } from '../motion';
 import { Switch } from '../Switch';
 import './voice.css';
 
-type VoiceSub = 'channels' | 'voice' | 'schedules' | 'persona' | 'sources';
+type VoiceSub = 'channels' | 'voice' | 'schedules' | 'persona' | 'history' | 'sources';
 
 const SUB_TABS: readonly (readonly [VoiceSub, string])[] = [
   ['channels', '网页与渠道'],
   ['voice', '声音与词典'],
   ['schedules', '定时播报'],
   ['persona', '人设与记忆'],
-  ['sources', '外部数据与日志']
+  ['history', '复盘与记录'],
+  ['sources', '外部数据']
 ];
+
+function formatRecordTitle(record: VoiceSessionRecord): string {
+  if (record.kind === 'daily_review') return record.reviewDate ? `每日复盘 · ${record.reviewDate}` : '每日复盘';
+  if (record.kind === 'weekly_review') return record.reviewDate ? `每周复盘 · ${record.reviewDate}` : '每周复盘';
+  return '语音对话';
+}
+
+function formatRecordTime(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+}
 
 const PROVIDER_OPTIONS: readonly (readonly [VoiceTTSProvider, string])[] = [
   ['gemini_native', 'Gemini 原生声线'],
@@ -156,6 +176,8 @@ export function VoiceSettingsPane(props: {
   const [newSpoken, setNewSpoken] = useState('');
   const [personaDraft, setPersonaDraft] = useState('');
   const [newFact, setNewFact] = useState('');
+  const [expandedTranscripts, setExpandedTranscripts] = useState<Record<string, boolean>>({});
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -206,14 +228,44 @@ export function VoiceSettingsPane(props: {
   }
 
   const { config } = snap;
+  const defaultLanguage: VoiceLanguage = config.defaultLanguage === 'en' ? 'en' : 'zh';
+  const history = snap.history ?? [];
   const outputOptions: Array<readonly [string, string]> = [
     ['', '跟随系统当前输出'],
     ...outputs.map(o => [o.name, o.isDefault ? `${o.name}（当前默认）` : o.name] as const)
   ];
 
+  const startReview = async (kind: 'daily' | 'weekly') => {
+    const key = `review-${kind}`;
+    setBusyKey(key);
+    setNotice(null);
+    try {
+      const res = await window.desktop.voiceStartReview({ kind, lang: defaultLanguage });
+      if (res.error) setNotice({ err: true, text: res.error });
+    } catch (err) {
+      setNotice({ err: true, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
   return (
     <>
-      <SubNav scope="voice" label="语音助手分类" value={sub} options={SUB_TABS} onChange={setSub} />
+      <div className="vs-subnav">
+        <SubNav scope="voice" label="语音助手分类" value={sub} options={SUB_TABS} onChange={setSub} />
+        <div className="vs-lang-switch">
+          <span className="vs-lang-lbl">默认语言</span>
+          <Segmented
+            label="默认对话语言"
+            value={defaultLanguage}
+            options={[
+              ['zh', '中文'],
+              ['en', 'English']
+            ]}
+            onChange={lang => updateConfig(d => (d.defaultLanguage = lang))}
+          />
+        </div>
+      </div>
 
       {notice && <div className={`vs-notice ${notice.err ? 'err' : ''}`}>{notice.text}</div>}
 
@@ -598,6 +650,16 @@ export function VoiceSettingsPane(props: {
               />
             </div>
 
+            <div className="l-set-row col">
+              <div className="l-set-row-sub">英语模式发声风格指令（Gemini 原生声线）</div>
+              <input
+                className="l-input"
+                value={config.tts.englishStyleInstruction ?? ''}
+                onChange={e => updateConfig(d => (d.tts.englishStyleInstruction = e.target.value))}
+                placeholder="close-mic, warm, natural conversational English, clear relaxed pace, never robotic"
+              />
+            </div>
+
             <SecretRow
               label="Gemini 语音密钥"
               sub="用于 Gemini 原生声线（Leda / Sulafat 等）"
@@ -721,6 +783,23 @@ export function VoiceSettingsPane(props: {
                   value={config.asr.model}
                   onChange={e => updateConfig(d => (d.asr.model = e.target.value))}
                   placeholder="听写模型"
+                />
+              </div>
+            </div>
+            <div className="l-set-row col">
+              <div className="l-set-row-sub">英语模式听写（可选：模型留空复用默认听写模型；语言提示默认 en，留空不传）</div>
+              <div className="l-grid-equal">
+                <input
+                  className="l-input mono"
+                  value={config.asr.englishModel ?? ''}
+                  onChange={e => updateConfig(d => (d.asr.englishModel = e.target.value))}
+                  placeholder="英语听写模型（留空复用默认）"
+                />
+                <input
+                  className="l-input mono"
+                  value={config.asr.englishLanguageHint ?? 'en'}
+                  onChange={e => updateConfig(d => (d.asr.englishLanguageHint = e.target.value))}
+                  placeholder="语言提示（如 en）"
                 />
               </div>
             </div>
@@ -1086,7 +1165,195 @@ export function VoiceSettingsPane(props: {
         </div>
       </SubPane>
 
-      {/* 5. 外部数据与日志 */}
+      {/* 5. 复盘与记录 */}
+      <SubPane scope="voice" id="history" active={sub === 'history'}>
+        <div className="vs-quick-bar">
+          <div className="vs-quick-actions">
+            <button
+              type="button"
+              className="l-btn primary small"
+              disabled={busyKey !== null}
+              onClick={() => void startReview('daily')}
+            >
+              <span>{busyKey === 'review-daily' ? '准备中…' : '语音过今日复盘'}</span>
+            </button>
+            <button
+              type="button"
+              className="l-btn small"
+              disabled={busyKey !== null}
+              onClick={() => void startReview('weekly')}
+            >
+              <span>{busyKey === 'review-weekly' ? '准备中…' : '语音过本周复盘'}</span>
+            </button>
+            <button
+              type="button"
+              className="l-btn small"
+              disabled={busyKey !== null}
+              onClick={() => void window.desktop.voiceStartTalk(defaultLanguage)}
+            >
+              <Mic size={13} />
+              <span>{defaultLanguage === 'en' ? '英语开口聊' : '立即开口聊'}</span>
+            </button>
+          </div>
+          <span className="vs-quick-hint">
+            {defaultLanguage === 'en' ? '英语模式 · 停顿 2.5s · 结束后出润色卡' : '中文模式 · 停顿 1.8s · 结束后确认写入复盘'}
+          </span>
+        </div>
+
+        {history.length === 0 ? (
+          <div className="vs-empty-state">暂无复盘或英语对话记录；点上方按钮即可开始。</div>
+        ) : (
+          <div className="vs-hist-list">
+            {history.map(record => {
+              const turnCount = Math.ceil(record.turns.length / 2);
+              const timeStr = formatRecordTime(record.endedAt || record.startedAt);
+              const expanded = Boolean(expandedTranscripts[record.id]);
+              const confirmingDelete = confirmDeleteId === record.id;
+              const polish = record.englishPolish;
+              const retrying = busyKey === `polish-${record.id}`;
+
+              return (
+                <article key={record.id} className="vs-hist-card">
+                  <div className="vs-hist-meta">
+                    <strong className="vs-hist-title">{formatRecordTitle(record)}</strong>
+                    <span className={`vs-badge ${record.language === 'en' ? 'en' : ''}`}>
+                      {record.language === 'en' ? 'EN' : '中'}
+                    </span>
+                    {record.savedToReview ? (
+                      <span className="vs-badge ok">已写入复盘补充</span>
+                    ) : (
+                      <span className="vs-badge">未写入</span>
+                    )}
+                    <span className="vs-hist-time">
+                      {timeStr ? `${timeStr} · ` : ''}
+                      {turnCount} 轮
+                    </span>
+                    {confirmingDelete ? (
+                      <button
+                        type="button"
+                        className="l-btn small danger-solid"
+                        aria-label="确认删除对话记录"
+                        onBlur={() => setConfirmDeleteId(prev => (prev === record.id ? null : prev))}
+                        onClick={async () => {
+                          setConfirmDeleteId(null);
+                          const nextHistory = await window.desktop.voiceDeleteHistory(record.id);
+                          setSnap(prev => (prev ? { ...prev, history: nextHistory } : prev));
+                        }}
+                      >
+                        确认删除
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="l-ghost small"
+                        aria-label="删除对话记录"
+                        onClick={() => setConfirmDeleteId(record.id)}
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    )}
+                  </div>
+
+                  {record.savedBullets.length > 0 && (
+                    <div className="vs-summary-box">
+                      <div className="vs-box-title">已追加至 Nook「## 语音复盘补充」</div>
+                      <ul>
+                        {record.savedBullets.map((bullet, idx) => (
+                          <li key={idx}>{bullet}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {record.language === 'en' && (
+                    <div className="vs-polish-section">
+                      <div className="vs-box-title">英语表达润色（本地保留 · 不混入中文复盘）</div>
+                      {polish?.status === 'ready' && polish.items.length > 0 ? (
+                        <div className="vs-polish-list">
+                          {polish.items.map((item, idx) => (
+                            <div key={idx} className="vs-polish-item">
+                              <div className="vs-polish-orig">{item.original}</div>
+                              <div className="vs-polish-better">{item.better}</div>
+                              <div className="vs-polish-why">{item.reason}</div>
+                            </div>
+                          ))}
+                        </div>
+                      ) : polish?.status === 'pending' ? (
+                        <div className="vs-polish-state">
+                          <Loader2 size={13} className="l-spin" />
+                          <span>正在用模型接口整理 2～3 条地道表达建议…</span>
+                        </div>
+                      ) : polish?.status === 'error' ? (
+                        <div className="vs-polish-state err">
+                          <CircleAlert size={13} />
+                          <span className="vs-polish-err-text">{polish.error || '润色生成失败，原文已保存'}</span>
+                          <button
+                            type="button"
+                            className="l-btn small"
+                            disabled={retrying}
+                            onClick={async () => {
+                              setBusyKey(`polish-${record.id}`);
+                              setNotice(null);
+                              try {
+                                const res = await window.desktop.voiceRetryEnglishPolish(record.id);
+                                if (res.error) setNotice({ err: true, text: res.error });
+                              } finally {
+                                setBusyKey(null);
+                              }
+                            }}
+                          >
+                            {retrying ? '重试中…' : '重试'}
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="vs-polish-state">
+                          <span>本次英文表达已很自然，暂无润色建议。</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {record.turns.length > 0 && (
+                    <div className="vs-transcript-wrap">
+                      <button
+                        type="button"
+                        className="vs-transcript-toggle"
+                        aria-expanded={expanded}
+                        onClick={() =>
+                          setExpandedTranscripts(prev => ({
+                            ...prev,
+                            [record.id]: !prev[record.id]
+                          }))
+                        }
+                      >
+                        <span>完整对话记录（{turnCount} 轮）</span>
+                        <span className="vs-transcript-action">
+                          <span>{expanded ? '收起原文' : '展开原文'}</span>
+                          {expanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                        </span>
+                      </button>
+                      {expanded && (
+                        <div className="vs-transcript-body">
+                          {record.turns.map((turn, idx) => (
+                            <div key={idx} className={`vs-turn ${turn.role}`}>
+                              <span className="vs-turn-role">
+                                {turn.role === 'user' ? '我' : config.personaName || '小伴'}
+                              </span>
+                              <span className="vs-turn-text">{turn.text}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </article>
+              );
+            })}
+          </div>
+        )}
+      </SubPane>
+
+      {/* 6. 外部数据 */}
       <SubPane scope="voice" id="sources" active={sub === 'sources'}>
         <div className="l-set-group">
           <div className="l-set-lbl">

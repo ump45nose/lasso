@@ -10,6 +10,7 @@ import { on } from './bridge';
 const api: VoiceCapsuleAPI = {
   getShell: () => ipcRenderer.invoke('voice:shell'),
   triggerTalk: () => ipcRenderer.invoke('voice:trigger-talk'),
+  toggleSessionLanguage: () => ipcRenderer.invoke('voice:toggle-session-language'),
   cancel: () => ipcRenderer.invoke('voice:cancel'),
   skipReviewTopic: () => ipcRenderer.invoke('voice:skip-review-topic'),
   finishReviewNow: () => ipcRenderer.invoke('voice:finish-review-now'),

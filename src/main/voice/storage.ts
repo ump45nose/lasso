@@ -304,14 +304,30 @@ export class VoiceStorage {
   getHistory(): VoiceSessionRecord[] {
     try {
       const rows: unknown = JSON.parse(readFileSync(this.historyPath, 'utf8'));
-      return Array.isArray(rows) ? rows.filter(r => r && typeof r.id === 'string').slice(-30) : [];
+      return Array.isArray(rows) ? rows.filter(r => r && typeof r.id === 'string')
+        .sort((a, b) => String(b.endedAt).localeCompare(String(a.endedAt))).slice(0, 30) : [];
     } catch { return []; }
   }
 
   saveSession(record: VoiceSessionRecord): void {
-    const rows = this.getHistory().filter(r => r.id !== record.id);
-    rows.push(structuredClone(record));
-    writeFileAtomic(this.historyPath, JSON.stringify(rows.slice(-30), null, 2) + '\n');
+    const rows = [structuredClone(record), ...this.getHistory().filter(r => r.id !== record.id)]
+      .sort((a, b) => b.endedAt.localeCompare(a.endedAt)).slice(0, 30);
+    writeFileAtomic(this.historyPath, JSON.stringify(rows, null, 2) + '\n');
+  }
+
+  updateHistoryRecord(id: string, updater: (record: VoiceSessionRecord) => VoiceSessionRecord): VoiceSessionRecord | null {
+    const rows = this.getHistory();
+    const index = rows.findIndex(r => r.id === id);
+    if (index < 0) return null;
+    rows[index] = updater(structuredClone(rows[index]));
+    writeFileAtomic(this.historyPath, JSON.stringify(rows, null, 2) + '\n');
+    return structuredClone(rows[index]);
+  }
+
+  deleteHistoryRecord(id: string): VoiceSessionRecord[] {
+    const rows = this.getHistory().filter(r => r.id !== id);
+    writeFileAtomic(this.historyPath, JSON.stringify(rows, null, 2) + '\n');
+    return rows;
   }
 
   private pruneMap(map: Record<string, string>): void {

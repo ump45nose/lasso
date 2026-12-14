@@ -86,7 +86,7 @@ function loadVoiceModule(path) {
   new Function('exports', 'require', 'module', result.outputFiles[0].text)(module.exports, name => name === 'electron' ? electronMock : require(name), module);
   return module.exports;
 }
-const { VoiceSourcesClient, summarizeVoiceReview } = loadVoiceModule('src/main/voice/clients.ts');
+const { VoiceSourcesClient, summarizeVoiceReview, transcribeVoiceWav, synthesizeVoiceAudio, generateEnglishPolish, buildApiSystemPrompt } = loadVoiceModule('src/main/voice/clients.ts');
 const { VoiceStorage } = loadVoiceModule('src/main/voice/storage.ts');
 const { VoiceAssistant } = loadVoiceModule('src/main/voice/coordinator.ts');
 const secretBox = { encrypt: text => Buffer.from(text), decrypt: data => data.toString() };
@@ -120,6 +120,12 @@ async function fakeHttp(t, handler) {
     requests.push(entry);
     try {
       const result = await handler(entry, requests);
+      if (result?.stream) {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        await result.stream(res);
+        res.end();
+        return;
+      }
       res.writeHead(result?.status ?? 200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(result?.body ?? {}));
     } catch {
@@ -416,9 +422,9 @@ test('VoiceStorage persists completed keys and the latest 30 full session record
   storage.markCompletedReview('daily', fullReview.date);
   const restarted = new VoiceStorage(secretBox, root);
   assert.equal(restarted.hasCompletedReview('daily', fullReview.date), true);
-  assert.equal(restarted.getHistory().length, 30); assert.equal(restarted.getHistory()[0].id, 'synthetic-2'); assert.equal(restarted.getHistory().at(-1).turns[0].text, '合成对话');
-  const latest = restarted.getHistory().at(-1); latest.savedBullets = ['更新的合成要点']; restarted.saveSession(latest);
-  assert.equal(restarted.getHistory().length, 30); assert.equal(JSON.parse(readFileSync(restarted.historyPath, 'utf8')).at(-1).savedBullets[0], '更新的合成要点');
+  assert.equal(restarted.getHistory().length, 30); assert.equal(restarted.getHistory()[0].id, 'synthetic-31'); assert.equal(restarted.getHistory().at(-1).id, 'synthetic-2');
+  const latest = restarted.getHistory()[0]; latest.savedBullets = ['更新的合成要点']; restarted.saveSession(latest);
+  assert.equal(restarted.getHistory().length, 30); assert.equal(JSON.parse(readFileSync(restarted.historyPath, 'utf8'))[0].savedBullets[0], '更新的合成要点');
 });
 
 
@@ -554,4 +560,451 @@ test('isolated shots skip global Escape and confirmation size is restored on exi
   assert.deepEqual(size, [420, 176]);
   assistant.capsuleWindow = null;
   assistant.cancelSession();
+});
+
+test('language preferences migrate without changing broadcasts and English hotkey starts unbound', () => {
+  const cfg = voice.normalizeVoiceConfig({ schemaVersion: 2, asr: { model: 'old-asr' }, tts: { styleInstruction: 'old-style' } });
+  assert.equal(cfg.defaultLanguage, 'zh'); assert.equal(cfg.asr.englishModel, ''); assert.equal(cfg.asr.englishLanguageHint, 'en');
+  assert.match(cfg.tts.englishStyleInstruction, /natural conversational English/);
+  assert.equal(voice.normalizeVoiceConfig({}).asr.englishLanguageHint, 'en');
+  cfg.defaultLanguage = 'en'; cfg.asr.englishLanguageHint = ''; cfg.tts.englishStyleInstruction = 'custom English';
+  const normalized = voice.normalizeVoiceConfig(cfg);
+  assert.equal(normalized.defaultLanguage, 'en'); assert.equal(normalized.asr.englishLanguageHint, ''); assert.equal(normalized.tts.englishStyleInstruction, 'custom English');
+  assert.deepEqual(normalized.schedules, voice.defaultVoiceConfig().schedules);
+  const shortcuts = loadVoiceModule('src/shared/shortcuts.ts');
+  assert.ok(shortcuts.globalActionIds.includes('voice-talk-en')); assert.equal(shortcuts.globalActionLabels['voice-talk-en'], '英语语音对话');
+  assert.equal(loadVoiceModule('src/main/settings.ts').defaultSettings().actionShortcuts['voice-talk-en'], '');
+});
+
+test('English streaming dots wait for lookahead across decimal, version and abbreviation chunks', () => {
+  const splitter = new voice.StreamingSentenceSplitter({ language: 'en' });
+  const text = 'We use v2.1 at 3.5 with Dr. Example at 9 a.m. e.g. a simple case. '; // Synthetic title and name.
+  const pieces = [];
+  for (const ch of text) pieces.push(...splitter.push(ch));
+  assert.deepEqual(pieces, [text.trim()]);
+  assert.deepEqual(splitter.push('Really? Yes! Done.'), ['Really?', 'Yes!', 'Done.']);
+  assert.deepEqual(splitter.flush(), []);
+  const generic = new voice.StreamingSentenceSplitter();
+  assert.deepEqual(generic.push('A plain sentence. Another one.\n'), ['A plain sentence.', 'Another one.']);
+  const wrapped = new voice.StreamingSentenceSplitter({ language: 'en' });
+  assert.deepEqual(wrapped.push('Please ask our Dr.\nExample about it. '), ['Please ask our Dr. Example about it.']);
+});
+
+test('every common abbreviation stays intact and Chinese splitting keeps its latency', () => {
+  for (const abbreviation of ['Mr.', 'Mrs.', 'Ms.', 'Dr.', 'Prof.', 'Sr.', 'Jr.', 'St.', 'vs.', 'etc.', 'e.g.', 'i.e.', 'a.m.', 'p.m.', 'U.S.', 'No.']) {
+    const splitter = new voice.StreamingSentenceSplitter({ language: 'en' });
+    assert.deepEqual(splitter.push(`Please consider ${abbreviation} `), []);
+    assert.deepEqual(splitter.push('this example. '), [`Please consider ${abbreviation} this example.`]);
+  }
+  const zh = new voice.StreamingSentenceSplitter();
+  assert.deepEqual(zh.push('这是原来的一整句中文。'), ['这是原来的一整句中文。']);
+  assert.deepEqual(zh.push('这是一句有足够长度用于第二次分句测试的中文！'), ['这是一句有足够长度用于第二次分句测试的中文！']);
+});
+
+test('English ASR selects its trimmed model and optional language hint without affecting Chinese', async t => {
+  const originalFetch = globalThis.fetch; t.after(() => { globalThis.fetch = originalFetch; });
+  const forms = [];
+  globalThis.fetch = async (_url, init) => {
+    forms.push(init.body);
+    return Response.json({ text: 'A synthetic English sentence.' });
+  };
+  const cfg = { baseUrl: 'https://asr.example/v1', model: 'base-asr', englishModel: ' english-asr ', englishLanguageHint: ' en ' };
+  assert.equal((await transcribeVoiceWav(Buffer.alloc(2048), cfg, 'synthetic', undefined, { language: 'en' })).cleanText, 'A synthetic English sentence.');
+  assert.equal(forms[0].get('model'), 'english-asr'); assert.equal(forms[0].get('language'), 'en'); assert.equal(forms[0].get('file').name, 'speech.wav');
+  await transcribeVoiceWav(Buffer.alloc(2048), { ...cfg, englishModel: ' ', englishLanguageHint: '' }, 'synthetic', undefined, { language: 'en' });
+  assert.equal(forms[1].get('model'), 'base-asr'); assert.equal(forms[1].has('language'), false);
+  await transcribeVoiceWav(Buffer.alloc(2048), cfg, 'synthetic');
+  assert.equal(forms[2].get('model'), 'base-asr'); assert.equal(forms[2].has('language'), false);
+});
+
+const englishTurns = [
+  { role: 'user', text: 'Yesterday I go to the library. I very like reading.', timestamp: '2026-12-14T20:00:00Z' },
+  { role: 'assistant', text: 'What did you read there?', timestamp: '2026-12-14T20:01:00Z' }
+];
+const polishItems = [
+  { original: 'Yesterday I go to the library.', better: 'Yesterday I went to the library.', reason: '说昨天发生的事，用过去式更自然。' },
+  { original: 'I very like reading.', better: 'I really enjoy reading.', reason: '用 really enjoy 表达很喜欢更顺口。' }
+];
+const polishResponse = { choices: [{ message: { content: JSON.stringify({ items: polishItems }) } }] };
+const fakeAudioResponse = () => Response.json({ candidates: [{ content: { parts: [{ inlineData: { data: Buffer.alloc(1024).toString('base64') } }] } }] });
+async function finishPolish(assistant) {
+  await Promise.all([...assistant.polishJobs.values()].map(job => job.task));
+}
+
+test('English speech and subtitles bypass Chinese dictionaries and use the English native style', async t => {
+  const rules = [{ id: 'synthetic', display: 'reading', spoken: '里丁', enabled: true }];
+  assert.equal(voice.applyPronunciationForSpeech('I like reading.', rules, 'en'), 'I like reading.');
+  assert.equal(voice.applyPronunciationForDisplay('I like 里丁.', rules, 'en'), 'I like 里丁.');
+  assert.equal(voice.applyPronunciationForSpeech('I like reading.', rules), 'I like 里丁.');
+  const originalFetch = globalThis.fetch; t.after(() => { globalThis.fetch = originalFetch; });
+  const prompts = [];
+  globalThis.fetch = async (_url, init) => { prompts.push(JSON.parse(init.body).contents[0].parts[0].text); return fakeAudioResponse(); };
+  const cfg = voice.defaultVoiceConfig(); cfg.tts.englishStyleInstruction = 'Synthetic English style'; cfg.tts.styleInstruction = 'Synthetic Chinese style';
+  const secrets = { geminiApiKey: 'synthetic', fishApiKey: '', openaiTtsApiKey: '', colabStudioApiKey: '' };
+  await synthesizeVoiceAudio('I like reading.', cfg.tts, secrets, { legacySupportDir: testRoot, language: 'en' });
+  await synthesizeVoiceAudio('合成中文。', cfg.tts, secrets, { legacySupportDir: testRoot });
+  assert.equal(prompts[0], '[Synthetic English style] I like reading.'); assert.match(prompts[1], /^\[Synthetic Chinese style\]/);
+});
+
+test('English hotkeys only finish the active sentence and English recordings tolerate 2500ms', async () => {
+  const { assistant } = harness();
+  const sent = [];
+  const win = { isDestroyed: () => false, webContents: { send: (...args) => sent.push(args) } };
+  assistant.capsuleWindow = win; assistant.ensureCapsuleWindow = () => win;
+  assistant.syncCapsuleSize = () => {};
+  for (const mode of ['chat', 'review']) {
+    assistant.updateShell({ phase: 'listening', sessionLanguage: 'en', sessionMode: mode }, false);
+    assistant.review = mode === 'review' ? { full: fullReview } : null;
+    const ctrl = new AbortController(); assistant.activeAbort = ctrl;
+    const recording = assistant.requestRecording(15000, ctrl.signal);
+    assert.equal(sent.at(-1)[1].trailingSilenceMs, 2500);
+    sent.length = 0; assistant.handleHotkeyTrigger();
+    assert.deepEqual(sent, [['voice:stop-listen', true]]); assert.equal(assistant.shellState.sessionLanguage, 'en'); assert.equal(ctrl.signal.aborted, false);
+    sent.length = 0; assistant.handleHotkeyTrigger('en');
+    assert.deepEqual(sent, [['voice:stop-listen', true]]); assert.equal(ctrl.signal.aborted, false);
+    assistant.pendingListen.resolve(null); assistant.pendingListen = null; await recording;
+  }
+  assistant.capsuleWindow = null; assistant.review = null; assistant.cancelSession();
+  const started = [];
+  assistant.startInteractiveConversation = language => started.push(language);
+  for (const phase of ['idle', 'snoozed', 'thinking', 'speaking']) {
+    assistant.updateShell({ phase }, false); assistant.handleHotkeyTrigger('en');
+  }
+  assert.deepEqual(started, ['en', 'en', 'en', 'en']);
+});
+
+test('language toggle persists the idle default and preserves review progress during active switching', async () => {
+  const { assistant, seed } = harness();
+  await assistant.toggleSessionLanguage(); assert.equal(assistant.storage.getConfig().defaultLanguage, 'en');
+  assert.equal(assistant.shellState.sessionLanguage, 'en');
+  let running;
+  assistant.runConversationLoop = opts => new Promise(resolve => { running = opts; opts.signal.addEventListener('abort', () => resolve(false), { once: true }); });
+  assistant.startInteractiveConversation();
+  assert.equal(assistant.sessionRecord.language, 'en'); assert.equal(assistant.shellState.sessionLanguage, 'en');
+  assistant.cancelSession(); assert.equal(running.signal.aborted, true);
+  seed(); assistant.review.step = 2; const id = assistant.sessionRecord.id;
+  let resumed = false;
+  assistant.launchReviewRun = (_ctrl, task) => { resumed = true; };
+  await assistant.toggleSessionLanguage();
+  assert.equal(assistant.shellState.sessionLanguage, 'en'); assert.equal(assistant.sessionRecord.id, id); assert.equal(assistant.review.step, 2); assert.equal(resumed, true);
+  assistant.cancelSession(); await finishPolish(assistant);
+});
+
+test('language toggle while fetching a review restarts the same target in English', async () => {
+  const { assistant } = harness();
+  let release; assistant.sources.fetchFullReview = () => new Promise(resolve => { release = resolve; });
+  const loading = assistant.startReview({ kind: 'weekly', date: fullReview.date });
+  const target = { ...assistant.reviewOptions }; const ctrl = assistant.activeAbort;
+  let restarted; assistant.startReview = async opts => { restarted = opts; assistant.cancelSession(); };
+  await assistant.toggleSessionLanguage();
+  assert.deepEqual(restarted, { ...target, lang: 'en' }); assert.equal(ctrl.signal.aborted, true);
+  release(null); await loading;
+});
+
+for (const channel of ['api', 'gemini_web']) test(`English ${channel} chat and review prompts keep speaking and spelling in English`, async t => {
+  const { assistant, seed } = harness();
+  const originalFetch = globalThis.fetch; t.after(() => { globalThis.fetch = originalFetch; });
+  const prompts = []; const speech = [];
+  globalThis.fetch = async (url, init) => {
+    const body = JSON.parse(init.body);
+    if (body.contents) { speech.push(body.contents[0].parts[0].text); return fakeAudioResponse(); }
+    prompts.push(body.messages[0].content);
+    return Response.json({ choices: [{ message: { content: JSON.stringify({ spoken_text: 'Reading is fun. What do you enjoy?', intent: 'continue' }) } }] });
+  };
+  const cfg = assistant.storage.getConfig(); cfg.brains.api = { enabled: true, baseUrl: 'https://llm.example/v1', model: 'synthetic', fallbackModel: '' };
+  cfg.pronunciationRules = [{ id: 'synthetic', display: 'Reading', spoken: '里丁', enabled: true }]; assistant.storage.saveConfig(cfg);
+  assistant.enqueueAudio = () => {}; assistant.waitForPlaybackDrain = async () => {};
+  assistant.geminiWeb.ask = async (prompt, _cfg, opts) => { prompts.push(prompt); opts.onDelta?.('Reading is fun. What do you enjoy?'); return 'Reading is fun. What do you enjoy?'; };
+  for (const review of [false, true]) {
+    if (review) seed();
+    assistant.updateShell({ sessionLanguage: 'en' }, false);
+    const message = review ? assistant.reviewPrompt('I had a busy day.') : 'I had a busy day.';
+    const reply = await assistant.generateAndSpeak({ userMessage: message, channelMode: channel, isSystemTrigger: review, freshWebSession: true, signal: new AbortController().signal });
+    assert.match(reply.spokenText, /^Reading/); assert.match(reply.displayText, /^Reading/);
+  }
+  assert.ok(prompts.every(prompt => /natural modern conversational English/.test(prompt) && /mixes Chinese/.test(prompt) && /Never interrupt to correct/.test(prompt)));
+  assert.ok(speech.length >= 2); assert.ok(speech.every(prompt => /natural conversational English/.test(prompt) && !/里丁/.test(prompt)));
+  assistant.cancelSession();
+});
+
+test('English commands recognize closing, agenda and yes/no speech', () => {
+  for (const text of ['bye', 'good night', "that's all", 'wrap up', "let’s end here"]) assert.equal(voice.voiceReviewCommand(text), 'finish');
+  for (const text of ['skip', 'next topic']) assert.equal(voice.voiceReviewCommand(text), 'skip');
+  assert.equal(voice.voiceReviewCommand('Yes!'), 'accept'); assert.equal(voice.voiceReviewCommand('No.'), 'reject');
+  assert.equal(voice.inferIntentFromPlainText('Shall we wrap up?'), 'continue');
+});
+
+test('English ordinary chat completes into pending history then ready polish via stable API', async t => {
+  const { assistant } = harness();
+  let release; const barrier = new Promise(resolve => { release = resolve; });
+  const server = await fakeHttp(t, async req => {
+    if (req.url.pathname.includes('transcriptions')) return { body: { text: englishTurns[0].text } };
+    await barrier; return { body: polishResponse };
+  }); configureApi(assistant, server);
+  const cfg = assistant.storage.getConfig(); cfg.asr.baseUrl = server.baseUrl; cfg.defaultLanguage = 'en'; assistant.storage.saveConfig(cfg);
+  let recordings = 0; assistant.requestRecording = async () => recordings++ === 0 ? Buffer.alloc(2048) : null;
+  assistant.generateAndSpeak = async () => ({ spokenText: englishTurns[1].text, displayText: englishTurns[1].text, intent: 'end' });
+  let pendingSeen; const pending = new Promise(resolve => { pendingSeen = resolve; });
+  const statuses = []; assistant.subscribers.add(() => {
+    const status = assistant.getSnapshot().history[0]?.englishPolish?.status;
+    if (status) statuses.push(status);
+    if (status === 'pending') pendingSeen();
+  });
+  assistant.startInteractiveConversation(); await pending;
+  let history = JSON.parse(readFileSync(assistant.storage.historyPath, 'utf8'));
+  assert.equal(history[0].kind, 'chat'); assert.equal(history[0].language, 'en'); assert.equal(history[0].turns.length, 2); assert.equal(history[0].englishPolish.status, 'pending');
+  release(); await finishPolish(assistant);
+  history = assistant.getSnapshot().history;
+  assert.equal(history[0].englishPolish.status, 'ready'); assert.deepEqual(history[0].englishPolish.items, polishItems);
+  assert.ok(statuses.includes('pending')); assert.equal(statuses.at(-1), 'ready');
+  const requests = server.requests.filter(req => req.url.pathname === '/chat/completions'); assert.equal(requests.length, 1); assert.equal(requests[0].body.model, 'synthetic-model');
+  assert.ok(server.requests.every(req => !req.url.pathname.includes('voice-notes')));
+});
+
+test('interrupting the first English reply retains the recognized user utterance for polish', async t => {
+  const { assistant } = harness();
+  const server = await fakeHttp(t, req => ({ body: req.url.pathname.includes('transcriptions') ? { text: englishTurns[0].text } : polishResponse }));
+  configureApi(assistant, server);
+  const cfg = assistant.storage.getConfig(); cfg.asr.baseUrl = server.baseUrl; assistant.storage.saveConfig(cfg);
+  assistant.beginSessionRecord('chat', 'en'); assistant.updateShell({ sessionLanguage: 'en' }, false);
+  assistant.requestRecording = async () => Buffer.alloc(2048);
+  let entered; const thinking = new Promise(resolve => { entered = resolve; }); let release;
+  assistant.generateAndSpeak = () => new Promise(resolve => { release = resolve; entered(); });
+  const ctrl = new AbortController(); assistant.activeAbort = ctrl;
+  const running = assistant.runConversationLoop({ initialWaitMs: 1, followupWaitMs: 1, signal: ctrl.signal });
+  await thinking; assistant.cancelSession();
+  release({ displayText: 'A stale response', intent: 'continue' }); await running; await finishPolish(assistant);
+  const record = assistant.storage.getHistory()[0];
+  assert.equal(record.turns.length, 1); assert.equal(record.turns[0].text, englishTurns[0].text); assert.equal(record.englishPolish.status, 'ready');
+});
+
+test('English review summary stays Chinese and polish never enters the note payload', async t => {
+  const { assistant, seed } = harness(); seed(); assistant.sessionRecord.language = 'en'; assistant.sessionRecord.turns = structuredClone(englishTurns);
+  assistant.updateShell({ sessionLanguage: 'en' }, false);
+  const server = await fakeHttp(t, req => {
+    if (req.url.pathname === '/chat/completions') return { body: req.body.messages[0].content.includes('"items"') ? polishResponse : summaryResponse };
+    if (req.url.pathname.includes('memory')) return { body: { id: 'synthetic-memory', status: 'pending' } };
+    return { body: { status: 'appended', review_id: fullReview.reviewId, recorded_at: '2026-12-14T22:35:00Z' } };
+  }); configureApi(assistant, server);
+  assistant.generateAndSpeak = async opts => { assert.match(opts.userMessage, /natural English/); return { displayText: 'May I save these review points?', spokenText: 'May I save these review points?', intent: 'continue' }; };
+  assistant.listenText = async () => 'yes';
+  await assistant.prepareReviewSummary(new AbortController().signal); await finishPolish(assistant);
+  const record = assistant.storage.getHistory()[0]; assert.equal(record.kind, 'daily_review'); assert.equal(record.englishPolish.status, 'ready'); assert.equal(record.savedToReview, true);
+  const notes = server.requests.filter(req => req.url.pathname === '/v2/reviews/voice-notes'); assert.equal(notes.length, 1);
+  assert.deepEqual(notes[0].body.bullets, ['核对示例偏差', '明天先完成示例行动']); assert.equal(notes[0].body.language, 'en');
+  assert.deepEqual(Object.keys(notes[0].body).sort(), ['kind', 'date', 'review_id', 'timezone', 'client_session_id', 'bullets', 'language'].sort());
+  for (const item of polishItems) assert.equal(JSON.stringify(notes[0].body).includes(item.better), false);
+  assert.match(server.requests.find(req => req.url.pathname === '/chat/completions').body.messages[0].content, /简短中文要点/);
+});
+
+test('polish error is persisted and retry replaces it with ready items', async t => {
+  const { assistant } = harness(); let fail = true;
+  const server = await fakeHttp(t, () => fail ? { status: 503 } : { body: polishResponse }); configureApi(assistant, server);
+  assistant.beginSessionRecord('chat', 'en'); assistant.sessionRecord.turns = structuredClone(englishTurns); const id = assistant.sessionRecord.id;
+  assistant.cancelSession(); assert.equal(assistant.storage.getHistory()[0].englishPolish.status, 'pending');
+  await finishPolish(assistant);
+  assert.equal(assistant.storage.getHistory()[0].englishPolish.status, 'error'); assert.match(assistant.storage.getHistory()[0].englishPolish.error, /503/);
+  fail = false; const retried = assistant.retryEnglishPolish(id);
+  assert.equal(assistant.storage.getHistory()[0].englishPolish.status, 'pending'); assert.deepEqual(await retried, { error: null });
+  assert.equal(assistant.storage.getHistory()[0].englishPolish.status, 'ready'); assert.equal(assistant.storage.getHistory()[0].englishPolish.error, undefined);
+  assert.equal(server.requests.length, 2);
+});
+
+test('deleting history aborts its polish job and late replies cannot recreate it', async t => {
+  const { assistant } = harness(); let release; const barrier = new Promise(resolve => { release = resolve; });
+  const server = await fakeHttp(t, async () => { await barrier; return { body: polishResponse }; }); configureApi(assistant, server);
+  assistant.beginSessionRecord('chat', 'en'); assistant.sessionRecord.turns = structuredClone(englishTurns); const id = assistant.sessionRecord.id;
+  assistant.cancelSession(); const job = assistant.polishJobs.get(id);
+  assert.deepEqual(assistant.deleteHistory(id), []); assert.equal(job.controller.signal.aborted, true);
+  release(); await job.task;
+  assert.deepEqual(assistant.storage.getHistory(), []); assert.deepEqual(await assistant.retryEnglishPolish(id), { error: '没有可润色的英语会话。' });
+});
+
+test('empty or Chinese sessions never launch English polish; retry validates model JSON', async t => {
+  const { assistant } = harness();
+  assistant.beginSessionRecord('chat', 'en'); assistant.cancelSession(); assert.equal(assistant.storage.getHistory().length, 0);
+  assistant.beginSessionRecord('chat', 'zh'); assistant.sessionRecord.turns = structuredClone(englishTurns); assistant.cancelSession();
+  assert.equal(assistant.storage.getHistory()[0].englishPolish, undefined); assert.equal(assistant.polishJobs.size, 0);
+  let content = '{"items":[]}';
+  const server = await fakeHttp(t, () => ({ body: { choices: [{ message: { content } }] } }));
+  const cfg = voice.defaultVoiceConfig(); cfg.brains.api = { enabled: true, baseUrl: server.baseUrl, model: 'synthetic', fallbackModel: '' };
+  await assert.rejects(generateEnglishPolish(englishTurns, cfg, 'synthetic'), /格式无效/);
+  content = JSON.stringify({ items: [polishItems[0], { ...polishItems[1], original: 'Fabricated user sentence' }] });
+  await assert.rejects(generateEnglishPolish(englishTurns, cfg, 'synthetic'), /格式无效/);
+});
+
+test('ordinary scheduled broadcast and its followup remain Chinese under an English default', async t => {
+  const { assistant } = harness();
+  const originalFetch = globalThis.fetch; t.after(() => { globalThis.fetch = originalFetch; });
+  const prompts = [];
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(init.body); prompts.push(body.messages[0].content);
+    return Response.json({ choices: [{ message: { content: '{"spoken_text":"合成中文播报。","intent":"continue"}' } }] });
+  };
+  const cfg = assistant.storage.getConfig(); cfg.defaultLanguage = 'en'; cfg.brains.geminiWeb.enabled = false;
+  cfg.brains.api = { enabled: true, baseUrl: 'https://llm.example/v1', model: 'synthetic', fallbackModel: '' }; assistant.storage.saveConfig(cfg);
+  const reply = await assistant.generateScheduleReply({ ...cfg.schedules[0], brainChannel: 'api', externalGreetingSlot: '' }, '2026-12-14', new Date(2026, 11, 14), false);
+  assert.equal(reply.spokenText, '合成中文播报。'); assert.match(prompts[0], /自然中文口语/); assert.doesNotMatch(prompts[0], /Speak only natural modern conversational English/);
+  assistant.findCachedScheduleAudio = () => ({ audio: { buffer: Buffer.alloc(2048), mimeType: 'audio/wav', extension: 'wav' }, reply });
+  assistant.enqueueAudio = () => {}; assistant.waitForPlaybackDrain = async () => {};
+  assistant.runConversationLoop = async () => { assert.equal(assistant.shellState.sessionLanguage, 'zh'); return true; };
+  await assistant.triggerScheduleNow(cfg.schedules[0].id);
+  assert.equal(assistant.shellState.phase, 'idle');
+});
+
+test('preload IPC controls expose language start, toggle, retry and history deletion', async () => {
+  const handlers = new Map(); const events = new Map();
+  electronMock.ipcMain.handle = (name, callback) => handlers.set(name, callback); electronMock.ipcMain.on = (name, callback) => events.set(name, callback);
+  const { assistant } = harness(); assistant.installIPC(() => {});
+  let started; assistant.startInteractiveConversation = lang => { started = lang; };
+  await handlers.get('voice:start-talk')({}, 'en'); assert.equal(started, 'en');
+  await handlers.get('voice:toggle-session-language')({}); assert.equal(assistant.storage.getConfig().defaultLanguage, 'en');
+  assert.deepEqual(await handlers.get('voice:retry-english-polish')({}, 'missing'), { error: '没有可润色的英语会话。' });
+  assert.deepEqual(await handlers.get('voice:delete-history')({}, 'missing'), []);
+  assistant.ownsCapsule = () => true; assistant.updateShell({ phase: 'listening', sessionLanguage: 'en' }, false);
+  events.get('voice:capsule:level')({}, 'listening', 0.5, true); assert.match(assistant.shellState.statusText, /press hotkey when done/);
+  const bridge = {}; const invoked = [];
+  electronMock.contextBridge = { exposeInMainWorld: (name, api) => { bridge[name] = api; } };
+  electronMock.ipcRenderer = { invoke: (...args) => { invoked.push(args); return Promise.resolve(); } };
+  loadVoiceModule('src/preload/voice.ts'); await bridge.voiceCapsule.toggleSessionLanguage();
+  loadVoiceModule('src/preload/index.ts'); await bridge.desktop.voiceStartTalk('en'); await bridge.desktop.voiceRetryEnglishPolish('synthetic'); await bridge.desktop.voiceDeleteHistory('synthetic');
+  assert.deepEqual(invoked, [['voice:toggle-session-language'], ['voice:start-talk', 'en'], ['voice:retry-english-polish', 'synthetic'], ['voice:delete-history', 'synthetic']]);
+  assistant.cancelSession();
+});
+
+
+for (const language of ['en', 'zh']) for (const review of [false, true]) {
+  test(`API ${language} ${review ? 'review' : 'chat'} synthesizes sentences before SSE completion`, { timeout: 5000 }, async t => {
+    const { assistant, seed } = harness();
+    if (review) seed();
+    assistant.updateShell({ sessionLanguage: language }, false);
+    const first = language === 'en' ? 'Reading is fun.' : '今天已经完成了最重要的工作。';
+    const second = language === 'en' ? 'What do you enjoy?' : '明天准备先做哪一件事情呢？';
+    let firstSynthesized;
+    const firstAudio = new Promise(resolve => { firstSynthesized = resolve; });
+    let completed = false;
+    const speech = []; const queued = [];
+    const originalFetch = globalThis.fetch;
+    t.after(() => { globalThis.fetch = originalFetch; });
+    globalThis.fetch = async (url, init) => {
+      const body = JSON.parse(init.body);
+      if (!body.contents) return originalFetch(url, init);
+      speech.push(body.contents[0].parts[0].text);
+      if (speech.length === 1) { assert.equal(completed, false); firstSynthesized(); }
+      return fakeAudioResponse();
+    };
+    const server = await fakeHttp(t, req => ({ stream: async res => {
+      assert.equal(req.body.stream, true);
+      assert.equal(req.body.response_format, undefined);
+      assert.doesNotMatch(req.body.messages[0].content, /spoken_text|合法 JSON/);
+      // Split the event JSON itself as well as the utterance across network writes.
+      const event = `data: ${JSON.stringify({ choices: [{ delta: { content: first } }] })}\r\n\r\n`;
+      res.write(': keepalive\r\n\r\ndata: {"choices":[{"delta":{"role":"assistant"}}]}\r\n\r\n');
+      res.write(event.slice(0, 20)); res.write(event.slice(20));
+      await firstAudio;
+      completed = true;
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: ' ' + second } }] })}\n\ndata: [DONE]\n\n`);
+    } }));
+    configureApi(assistant, server);
+    assistant.enqueueAudio = (_audio, display) => queued.push(display);
+    assistant.waitForPlaybackDrain = async () => {};
+    const reply = await assistant.generateAndSpeak({ userMessage: 'Synthetic turn', channelMode: 'api',
+      isSystemTrigger: review, freshWebSession: true, signal: new AbortController().signal });
+    assert.equal(reply.displayText, `${first} ${second}`);
+    assert.equal(speech.length, 2);
+    assert.ok(speech[0].includes(first)); assert.ok(speech[1].includes(second));
+    assert.equal(queued.length, 2); assert.equal(queued[0], first);
+    assistant.cancelSession();
+  });
+}
+
+for (const retry of [false, true]) test(`deleted failed-review history stays deleted after ${retry ? 'retry and exit' : 'exit'}`, async t => {
+  const { assistant, seed } = harness(); seed();
+  assistant.sessionRecord.language = 'en'; assistant.sessionRecord.turns = structuredClone(englishTurns);
+  assistant.updateShell({ sessionLanguage: 'en' }, false);
+  const server = await fakeHttp(t, req => req.url.pathname === '/chat/completions'
+    ? { body: summaryResponse } : { status: 503 });
+  configureApi(assistant, server);
+  assistant.generateAndSpeak = async () => ({ displayText: 'May I save?', spokenText: 'May I save?', intent: 'continue' });
+  assistant.listenText = async () => 'yes';
+  await assistant.prepareReviewSummary(new AbortController().signal);
+  assert.equal(assistant.shellState.sessionMode, 'review_confirm');
+  assert.ok(assistant.shellState.pendingReviewSummary.saveError);
+  const id = assistant.sessionRecord.id;
+  assert.equal(assistant.storage.getHistory()[0].id, id);
+  assert.deepEqual(assistant.deleteHistory(id), []);
+  if (retry) { await assistant.confirmSaveReviewNote(); assert.deepEqual(assistant.storage.getHistory(), []); }
+  await assistant.dismissSaveReviewNote(); await finishPolish(assistant);
+  assert.deepEqual(assistant.storage.getHistory(), []);
+  assert.equal(assistant.polishJobs.size, 0);
+  assert.equal(server.requests.filter(req => req.body?.messages?.[0]?.content.includes('"items"')).length, 0);
+});
+
+test('English mode with only Chinese user speech never marks pending or requests polish', async t => {
+  const { assistant } = harness();
+  const server = await fakeHttp(t, () => ({ body: polishResponse })); configureApi(assistant, server);
+  assistant.beginSessionRecord('chat', 'en');
+  const id = assistant.sessionRecord.id;
+  assistant.sessionRecord.turns = [
+    { role: 'user', text: '今天完成了计划，明天继续。', timestamp: new Date().toISOString() },
+    { role: 'assistant', text: 'That sounds good. What comes next?', timestamp: new Date().toISOString() }
+  ];
+  const statuses = [];
+  assistant.subscribers.add(() => { statuses.push(assistant.getSnapshot().history[0]?.englishPolish?.status); });
+  assistant.cancelSession(); await finishPolish(assistant);
+  assert.equal(assistant.storage.getHistory()[0].englishPolish, undefined);
+  assert.equal(statuses.includes('pending'), false);
+  assert.deepEqual(await assistant.retryEnglishPolish(id), { error: '没有可润色的英语会话。' });
+  assert.equal(server.requests.length, 0);
+  assert.equal(assistant.polishJobs.size, 0);
+});
+
+for (const channel of ['api', 'gemini_web']) test(`${channel} streaming rejects when every TTS sentence fails with HTTP 503`, async t => {
+  const { assistant } = harness();
+  assistant.updateShell({ sessionLanguage: 'en' }, false);
+  const text = 'Reading is fun. What do you enjoy?';
+  const server = await fakeHttp(t, () => ({ stream: async res => {
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\ndata: [DONE]\n\n`);
+  } }));
+  configureApi(assistant, server);
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  let synthesized = 0; let queued = 0;
+  globalThis.fetch = async (url, init) => {
+    if (!JSON.parse(init.body).contents) return originalFetch(url, init);
+    synthesized += 1;
+    return new Response('Synthetic unavailable', { status: 503 });
+  };
+  assistant.geminiWeb.ask = async (_prompt, _cfg, opts) => { opts.onDelta(text); return text; };
+  assistant.enqueueAudio = () => { queued += 1; };
+  assistant.waitForPlaybackDrain = async () => {};
+  await assert.rejects(assistant.generateAndSpeak({ userMessage: 'Synthetic turn', channelMode: channel,
+    isSystemTrigger: false, freshWebSession: true, signal: new AbortController().signal }), /HTTP 503/);
+  assert.equal(synthesized, 2);
+  assert.equal(queued, 0);
+  assistant.cancelSession();
+});
+
+test('English polish accepts a single-letter English word and still skips Chinese-only speech', async t => {
+  const { assistant } = harness();
+  const server = await fakeHttp(t, () => ({ body: { choices: [{ message: { content: JSON.stringify({ items: [
+    { original: '我想说', better: 'I want to say', reason: '用完整英文表达想说的意思。' },
+    { original: 'I', better: 'I have something to say.', reason: '给单独的主语补上完整表达。' }
+  ] }) } }] } }));
+  configureApi(assistant, server);
+  assistant.beginSessionRecord('chat', 'en');
+  const englishId = assistant.sessionRecord.id;
+  assistant.sessionRecord.turns = [{ role: 'user', text: '我想说 I。', timestamp: new Date().toISOString() }];
+  assistant.cancelSession(); await finishPolish(assistant);
+  assert.equal(assistant.storage.getHistory().find(row => row.id === englishId).englishPolish?.status, 'ready');
+  assert.equal(server.requests.length, 1);
+  assert.deepEqual(await assistant.retryEnglishPolish(englishId), { error: null });
+  assert.equal(server.requests.length, 2);
+  assistant.beginSessionRecord('chat', 'en');
+  const chineseId = assistant.sessionRecord.id;
+  assistant.sessionRecord.turns = [{ role: 'user', text: '今天挺顺利的。', timestamp: new Date().toISOString() }];
+  assistant.cancelSession(); await finishPolish(assistant);
+  assert.equal(assistant.storage.getHistory().find(row => row.id === chineseId).englishPolish, undefined);
+  assert.deepEqual(await assistant.retryEnglishPolish(chineseId), { error: '没有可润色的英语会话。' });
+  assert.equal(server.requests.length, 2);
 });

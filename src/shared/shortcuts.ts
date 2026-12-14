@@ -10,6 +10,7 @@ export type GlobalActionId =
   | 'pin-clipboard'
   | 'open-launcher'
   | 'voice-talk'
+  | 'voice-talk-en'
   | 'open-translator'
   | 'open-clipboard-history'
   | 'toggle-notes'
@@ -41,6 +42,7 @@ export const globalActionIds: GlobalActionId[] = [
   'pin-clipboard',
   'open-launcher',
   'voice-talk',
+  'voice-talk-en',
   'open-translator',
   'open-clipboard-history',
   'toggle-notes',
@@ -73,6 +75,7 @@ export const globalActionLabels: Record<GlobalActionId, string> = {
   'pin-clipboard': '贴出剪贴板内容',
   'open-launcher': '打开 AI 对话窗',
   'voice-talk': '语音对话',
+  'voice-talk-en': '英语语音对话',
   'open-translator': '输入翻译',
   'open-clipboard-history': '剪贴板历史',
   'toggle-notes': '浮动便签',

@@ -43,6 +43,8 @@ import type { SecretBox } from '../local-secrets';
 import {
   VoiceSourcesClient,
   callVoiceApiBrain,
+  ENGLISH_VOICE_INSTRUCTIONS,
+  generateEnglishPolish,
   summarizeVoiceReview,
   formatChineseDateTime,
   synthesizeVoiceAudio,
@@ -79,12 +81,14 @@ export class VoiceAssistant {
   readonly sources: VoiceSourcesClient;
 
   private review: { full: VoiceFullReview; step: 1 | 2 | 3; rounds: number } | null = null;
-  private sessionRecord: VoiceSessionRecord | null = null;
+  private reviewOptions: VoiceReviewOptions | null = null;
+  private sessionRecord: (VoiceSessionRecord & { deletedFromHistory?: boolean }) | null = null;
   private invitedReview: VoiceFullReview | null = null;
   private inviteRechecks = new Map<string, { ruleId: string; date: string; retryAtMs: number; graceEndMs: number }>();
   private scheduleTickActive = false;
   private audioRestore: Promise<void> = Promise.resolve();
   private audioPreparation: Promise<string> | null = null;
+  private polishJobs = new Map<string, { controller: AbortController; task: Promise<{ error: string | null }> }>();
 
   private escapeRegistered = false;
 
@@ -119,7 +123,7 @@ export class VoiceAssistant {
     const preset = cfg.tts.presets.find(p => p.id === cfg.tts.activePresetId) ?? cfg.tts.presets[0];
     return {
       phase: 'idle',
-      sessionMode: 'chat', sessionLanguage: 'zh', reviewProgress: null, pendingReviewSummary: null,
+      sessionMode: 'chat', sessionLanguage: cfg.defaultLanguage ?? 'zh', reviewProgress: null, pendingReviewSummary: null,
       level: 0.08,
       personaName: cfg.personaName,
       activePresetTitle: preset?.title || '未选声线',
@@ -138,6 +142,9 @@ export class VoiceAssistant {
   start(): void {
     this.ensureCapsuleWindow();
     if (!isIsolatedShotsEnv()) {
+      for (const record of this.storage.getHistory()) {
+        if (record.englishPolish?.status === 'pending') void this.retryEnglishPolish(record.id);
+      }
       void this.refreshSources().catch(() => {});
       if (this.schedulerTimer) clearInterval(this.schedulerTimer);
       this.schedulerTimer = setInterval(() => {
@@ -153,6 +160,7 @@ export class VoiceAssistant {
       this.schedulerTimer = null;
     }
     this.cancelSession();
+    for (const job of this.polishJobs.values()) job.controller.abort();
     this.geminiWeb.dispose();
     if (this.capsuleWindow && !this.capsuleWindow.isDestroyed()) this.capsuleWindow.destroy();
     this.capsuleWindow = null;
@@ -247,6 +255,7 @@ export class VoiceAssistant {
   getSnapshot(): VoiceSnapshot {
     return {
       config: this.storage.getConfig(),
+      history: this.storage.getHistory(),
       personaMarkdown: this.storage.getPersonaMarkdown(),
       memory: this.storage.getMemory(),
       secretStatus: this.storage.getSecretStatus(),
@@ -288,7 +297,8 @@ export class VoiceAssistant {
       {
         personaName: cfg.personaName,
         activePresetTitle: preset?.title || '未选声线',
-        activeChannelLabel: cfg.brains.interactiveChannel === 'gemini_web' ? 'Gemini 网页端' : '模型接口'
+        activeChannelLabel: cfg.brains.interactiveChannel === 'gemini_web' ? 'Gemini 网页端' : '模型接口',
+        ...(!this.isSessionActive() ? { sessionLanguage: cfg.defaultLanguage ?? 'zh' } : {})
       },
       false
     );
@@ -324,19 +334,18 @@ export class VoiceAssistant {
     return { external, news };
   }
 
-  handleHotkeyTrigger(): void {
+  handleHotkeyTrigger(language?: VoiceLanguage): void {
     switch (this.shellState.phase) {
       case 'idle':
       case 'snoozed':
-        this.startInteractiveConversation();
+        this.startInteractiveConversation(language);
         break;
       case 'listening':
         this.capsuleWindow?.webContents.send('voice:stop-listen', true);
         break;
       case 'thinking':
       case 'speaking':
-        this.abortCurrentRun();
-        this.startInteractiveConversation();
+        this.startInteractiveConversation(language ?? this.shellState.sessionLanguage);
         break;
     }
   }
@@ -346,8 +355,9 @@ export class VoiceAssistant {
     this.persistSession();
     this.sessionRecord = null;
     this.review = null;
+    this.reviewOptions = null;
     this.invitedReview = null;
-    this.updateShell({ sessionMode: 'chat', reviewProgress: null, pendingReviewSummary: null }, false);
+    this.updateShell({ sessionMode: 'chat', sessionLanguage: this.storage.getConfig().defaultLanguage ?? 'zh', reviewProgress: null, pendingReviewSummary: null }, false);
     void this.restoreScheduledAudio();
     if (this.snoozeDeadline && this.snoozeDeadline.getTime() > Date.now()) {
       this.updateShell({
@@ -379,6 +389,8 @@ export class VoiceAssistant {
     this.snoozeDeadline = target;
     if (ruleId) this.snoozeRuleId = ruleId;
     this.abortCurrentRun();
+    this.persistSession();
+    this.sessionRecord = null;
     void this.restoreScheduledAudio();
     this.updateShell({
       phase: 'snoozed',
@@ -462,7 +474,7 @@ export class VoiceAssistant {
       const payload: VoiceStartListenPayload = {
         requestId,
         maxInitialWaitMs,
-        trailingSilenceMs: this.review && this.shellState.sessionLanguage !== 'en' ? 1800 : 1250,
+        trailingSilenceMs: this.shellState.sessionLanguage === 'en' ? 2500 : this.review ? 1800 : 1250,
         maxTotalDurationMs: 35_000
       };
       win.webContents.send('voice:start-listen', payload);
@@ -489,17 +501,19 @@ export class VoiceAssistant {
 
   async testSpeak(text: string, presetId?: string): Promise<void> {
     const cfg = this.storage.getConfig();
-    const spoken = applyPronunciationForSpeech(text, cfg.pronunciationRules);
-    const display = applyPronunciationForDisplay(text, cfg.pronunciationRules);
-    this.abortCurrentRun();
+    const language = cfg.defaultLanguage ?? 'zh';
+    const spoken = applyPronunciationForSpeech(text, cfg.pronunciationRules, language);
+    const display = applyPronunciationForDisplay(text, cfg.pronunciationRules, language);
+    this.cancelSession();
     const ctrl = new AbortController();
     this.activeAbort = ctrl;
-    this.updateShell({ phase: 'thinking', sessionTitle: '试听声线', statusText: '正在合成试听语音…', subtitle: display, lastError: null });
+    this.updateShell({ phase: 'thinking', sessionLanguage: language, sessionTitle: '试听声线', statusText: '正在合成试听语音…', subtitle: display, lastError: null });
     try {
       const audio = await synthesizeVoiceAudio(spoken, cfg.tts, this.getTTSSecrets(), {
         presetId,
         proxyUrl: cfg.proxyUrl,
-        legacySupportDir: this.storage.legacySupportDir
+        legacySupportDir: this.storage.legacySupportDir,
+        language
       });
       if (ctrl.signal.aborted) return;
       this.enqueueAudio(audio, display);
@@ -517,23 +531,65 @@ export class VoiceAssistant {
     }
   }
 
-  startInteractiveConversation(): void {
+  startInteractiveConversation(language: VoiceLanguage = this.storage.getConfig().defaultLanguage ?? 'zh'): void {
+    if (language !== 'zh' && language !== 'en') throw new Error('语音语言参数无效。');
     this.cancelSession();
-    this.beginSessionRecord('chat', 'zh');
+    this.beginSessionRecord('chat', language);
+    this.updateShell({ sessionLanguage: language, isScheduledSession: false, sessionTitle: language === 'en' ? 'English conversation' : '语音对话', lastError: null });
+    this.launchChatRun();
+  }
+
+  private launchChatRun(): void {
     const ctrl = new AbortController();
     this.activeAbort = ctrl;
-    this.updateShell({ isScheduledSession: false, sessionTitle: '语音对话', lastError: null });
     void this.runConversationLoop({ initialWaitMs: 11_000, followupWaitMs: 9_000, signal: ctrl.signal }).finally(() => {
       if (this.activeAbort === ctrl) {
         this.persistSession();
         this.sessionRecord = null;
         this.activeAbort = null;
         if (this.shellState.phase !== 'snoozed') {
-          this.updateShell({ phase: 'idle', sessionTitle: '', subtitle: '' });
+          this.updateShell({ phase: 'idle', sessionLanguage: this.storage.getConfig().defaultLanguage ?? 'zh', sessionTitle: '', subtitle: '' });
         }
         this.notifyAll();
       }
     });
+  }
+
+  async toggleSessionLanguage(): Promise<void> {
+    const next = this.shellState.sessionLanguage === 'en' ? 'zh' : 'en';
+    if (!this.isSessionActive()) {
+      const cfg = this.storage.getConfig();
+      cfg.defaultLanguage = next;
+      this.storage.saveConfig(cfg);
+      this.syncMetadata();
+      return;
+    }
+    if (this.shellState.pendingReviewSummary?.saving) return;
+    if (this.shellState.sessionMode === 'review_invite') { await this.acceptReviewInvite(next); return; }
+    if (this.shellState.sessionMode === 'review' && !this.review && this.reviewOptions) {
+      await this.startReview({ ...this.reviewOptions, lang: next }); return;
+    }
+    this.abortCurrentRun();
+    if (this.sessionRecord) this.sessionRecord.language = next;
+    this.updateShell({ sessionLanguage: next }, false);
+    if (this.review) {
+      const ctrl = new AbortController(); this.activeAbort = ctrl;
+      this.launchReviewRun(ctrl, () => this.shellState.sessionMode === 'review_confirm'
+        ? this.requestReviewConfirmation(ctrl.signal) : this.runReviewConversation(ctrl.signal, false));
+    } else {
+      // A scheduled Chinese broadcast becomes an ordinary conversation only on an explicit switch.
+      const transition = new AbortController(); this.activeAbort = transition;
+      await this.restoreScheduledAudio();
+      if (transition.signal.aborted || this.activeAbort !== transition) return;
+      if (!this.sessionRecord) this.beginSessionRecord('chat', next);
+      this.updateShell({ isScheduledSession: false, sessionTitle: next === 'en' ? 'English conversation' : '语音对话' }, false);
+      this.launchChatRun();
+    }
+    this.notifyAll();
+  }
+
+  private listeningStatus(heard = false): string {
+    return this.shellState.sessionLanguage === 'en' ? 'Listening… press hotkey when done' : heard ? '正在听你说…' : '我在听，或按 Esc 结束…';
   }
 
   private async runConversationLoop(opts: {
@@ -548,7 +604,7 @@ export class VoiceAssistant {
       this.updateShell({
         phase: 'listening',
         level: 0.08,
-        statusText: turn === 0 ? '我在听，直接说…' : '继续说，或按 Esc 结束…',
+        statusText: this.shellState.sessionLanguage === 'en' ? this.listeningStatus() : turn === 0 ? '我在听，直接说…' : '继续说，或按 Esc 结束…',
         subtitle: ''
       });
       const wav = await this.requestRecording(turn === 0 ? opts.initialWaitMs : opts.followupWaitMs, opts.signal);
@@ -557,7 +613,7 @@ export class VoiceAssistant {
       this.updateShell({ phase: 'thinking', level: 0.22, statusText: '正在听写…', subtitle: '' });
       let transcript: { cleanText: string; rawText: string };
       try {
-        transcript = await transcribeVoiceWav(wav, cfg.asr, this.storage.getSecret('asrApiKey'), opts.signal);
+        transcript = await transcribeVoiceWav(wav, cfg.asr, this.storage.getSecret('asrApiKey'), opts.signal, { language: this.shellState.sessionLanguage });
       } catch (err) {
         if (opts.signal.aborted) break;
         const msg = err instanceof Error ? err.message : String(err);
@@ -570,6 +626,13 @@ export class VoiceAssistant {
       if (opts.signal.aborted) break;
 
       heardAny = true;
+      if (this.shellState.sessionLanguage === 'en' && voiceReviewCommand(transcript.cleanText) === 'finish') {
+        this.recordTurn('user', transcript.cleanText);
+        const farewell = 'Thanks for the chat. Bye!';
+        this.recordTurn('assistant', farewell);
+        await this.sayText(farewell, opts.signal);
+        break;
+      }
       const remembered = extractRememberCommand(transcript.cleanText);
       if (remembered) {
         this.recordTurn('user', transcript.cleanText);
@@ -578,6 +641,10 @@ export class VoiceAssistant {
       }
       const attachment = this.attachment;
       const attachedImagePath = attachment?.path;
+      const userText = attachedImagePath ? `[附截图] ${transcript.cleanText}` : transcript.cleanText;
+      // Archive the recognized utterance even if a hotkey interrupts the reply.
+      // Conversation memory is appended after generation so the API never receives it twice.
+      this.sessionRecord?.turns.push({ role: 'user', text: userText, timestamp: new Date().toISOString() });
       this.updateShell({
         phase: 'thinking',
         level: 0.25,
@@ -595,7 +662,7 @@ export class VoiceAssistant {
           signal: opts.signal
         }).finally(() => {
           // Keep failed attempts as before, but never feed a cancelled turn to the next request.
-          if (!opts.signal.aborted) this.recordTurn('user', attachedImagePath ? `[附截图] ${transcript.cleanText}` : transcript.cleanText);
+          if (!opts.signal.aborted) this.storage.appendTurn('user', userText);
         });
         if (opts.signal.aborted) break;
         if (attachment && this.attachment === attachment) this.clearAttachment();
@@ -629,12 +696,15 @@ export class VoiceAssistant {
     opts.signal.throwIfAborted();
     const cfg = this.storage.getConfig();
     const ttsSecrets = this.getTTSSecrets();
+    const language = this.shellState.sessionLanguage ?? 'zh';
     const rules = cfg.pronunciationRules;
     const preferWeb = opts.channelMode === 'gemini_web' || (opts.channelMode === 'auto' && cfg.brains.geminiWeb.enabled);
 
     type Slot = Promise<{ audio: SynthesizedVoiceAudio; display: string } | null>;
     const slots: Slot[] = [];
     let streamedCount = 0;
+    let enqueuedCount = 0;
+    let firstSynthError: unknown;
     let subtitleSoFar = '';
     let dispatching = false;
 
@@ -648,6 +718,7 @@ export class VoiceAssistant {
             if (!res || opts.signal.aborted) continue;
             subtitleSoFar = subtitleSoFar ? `${subtitleSoFar}${res.display}` : res.display;
             this.enqueueAudio(res.audio, subtitleSoFar);
+            enqueuedCount += 1;
           }
         } finally {
           dispatching = false;
@@ -656,30 +727,36 @@ export class VoiceAssistant {
       })();
     };
 
+    const enqueuePiece = (piece: string) => {
+      if (opts.signal.aborted) return;
+      const spoken = applyPronunciationForSpeech(piece, rules, language);
+      const display = applyPronunciationForDisplay(piece, rules, language);
+      if (!spoken) return;
+      streamedCount += 1;
+      slots.push(
+        synthesizeVoiceAudio(spoken, cfg.tts, ttsSecrets, {
+          proxyUrl: cfg.proxyUrl,
+          legacySupportDir: this.storage.legacySupportDir,
+          language
+        })
+          .then(audio => ({ audio, display }))
+          .catch(err => {
+            firstSynthError ??= err;
+            return null;
+          })
+      );
+      kick();
+    };
+
     if (preferWeb && cfg.brains.geminiWeb.enabled) {
       try {
         const nowStr = formatChineseDateTime(new Date());
-        const webPrompt = opts.isSystemTrigger
+        const webPrompt = language === 'en'
+          ? `[Voice conversation · ${nowStr}] ${ENGLISH_VOICE_INSTRUCTIONS}\n\n${opts.userMessage}`
+          : opts.isSystemTrigger
           ? `[桌面语音播报 · ${nowStr}] 请直接输出一段纯中文自然口语台词（不要加解释、Markdown、编号或括号动作）：\n\n${opts.userMessage}`
           : `[语音对话 · ${nowStr} · 请用简短自然口语回复，不要用 Markdown、编号或括号动作] ${opts.userMessage}`;
-        const splitter = cfg.brains.geminiWeb.streamSpeakBySentence ? new StreamingSentenceSplitter() : null;
-
-        const enqueuePiece = (piece: string) => {
-          if (opts.signal.aborted) return;
-          const spoken = applyPronunciationForSpeech(piece, rules);
-          const display = applyPronunciationForDisplay(piece, rules);
-          if (!spoken) return;
-          streamedCount += 1;
-          slots.push(
-            synthesizeVoiceAudio(spoken, cfg.tts, ttsSecrets, {
-              proxyUrl: cfg.proxyUrl,
-              legacySupportDir: this.storage.legacySupportDir
-            })
-              .then(audio => ({ audio, display }))
-              .catch(() => null)
-          );
-          kick();
-        };
+        const splitter = cfg.brains.geminiWeb.streamSpeakBySentence ? new StreamingSentenceSplitter({ language }) : null;
 
         const fullRaw = await this.geminiWeb.ask(webPrompt, cfg.brains.geminiWeb, {
           freshSession: opts.freshWebSession,
@@ -698,11 +775,11 @@ export class VoiceAssistant {
 
         const cleaned = stripSpeechArtifacts(fullRaw);
         const reply: VoiceBrainReply = {
-          spokenText: applyPronunciationForSpeech(cleaned, rules),
-          displayText: applyPronunciationForDisplay(cleaned, rules),
+          spokenText: applyPronunciationForSpeech(cleaned, rules, language),
+          displayText: applyPronunciationForDisplay(cleaned, rules, language),
           intent: !opts.isSystemTrigger && inferSnoozeMinutesFromUserSpeech(opts.userMessage)
             ? 'snooze'
-            : inferIntentFromPlainText(applyPronunciationForDisplay(cleaned, rules)),
+            : inferIntentFromPlainText(applyPronunciationForDisplay(cleaned, rules, language)),
           snoozeMinutes: !opts.isSystemTrigger ? inferSnoozeMinutesFromUserSpeech(opts.userMessage) ?? undefined : undefined
         };
 
@@ -710,11 +787,13 @@ export class VoiceAssistant {
           while ((slots.length > 0 || dispatching) && !opts.signal.aborted) {
             await new Promise(r => setTimeout(r, 80));
           }
+          if (enqueuedCount === 0 && firstSynthError && !opts.signal.aborted) throw firstSynthError;
           await this.waitForPlaybackDrain(opts.signal);
         } else if (!opts.signal.aborted) {
           const audio = await synthesizeVoiceAudio(reply.spokenText, cfg.tts, ttsSecrets, {
             proxyUrl: cfg.proxyUrl,
-            legacySupportDir: this.storage.legacySupportDir
+            legacySupportDir: this.storage.legacySupportDir,
+            language
           });
           if (!opts.signal.aborted) {
             this.enqueueAudio(audio, reply.displayText);
@@ -734,10 +813,12 @@ export class VoiceAssistant {
       }
     }
 
+    const splitter = !opts.isSystemTrigger || this.review ? new StreamingSentenceSplitter({ language }) : null;
     const reply = await callVoiceApiBrain(
       opts.userMessage,
       {
         config: cfg,
+        language,
         personaMarkdown: this.storage.getPersonaMarkdown(),
         memory: this.storage.getMemory(),
         external: this.lastExternal,
@@ -745,12 +826,22 @@ export class VoiceAssistant {
         now: new Date()
       },
       this.storage.getSecret('llmApiKey'),
-      { isSystemTrigger: opts.isSystemTrigger, imagePath: opts.imagePath, signal: opts.signal }
+      { isSystemTrigger: opts.isSystemTrigger && !splitter, imagePath: opts.imagePath, signal: opts.signal,
+        onDelta: splitter ? delta => { for (const piece of splitter.push(delta)) enqueuePiece(piece); } : undefined }
     );
-    if (!opts.signal.aborted) {
+    opts.signal.throwIfAborted();
+    if (splitter) for (const tail of splitter.flush()) enqueuePiece(tail);
+    if (streamedCount > 0) {
+      while ((slots.length > 0 || dispatching) && !opts.signal.aborted) {
+        await new Promise(r => setTimeout(r, 80));
+      }
+      if (enqueuedCount === 0 && firstSynthError && !opts.signal.aborted) throw firstSynthError;
+      await this.waitForPlaybackDrain(opts.signal);
+    } else if (!opts.signal.aborted) {
       const audio = await synthesizeVoiceAudio(reply.spokenText, cfg.tts, ttsSecrets, {
         proxyUrl: cfg.proxyUrl,
-        legacySupportDir: this.storage.legacySupportDir
+        legacySupportDir: this.storage.legacySupportDir,
+        language
       });
       if (!opts.signal.aborted) {
         this.enqueueAudio(audio, reply.displayText);
@@ -766,9 +857,51 @@ export class VoiceAssistant {
   }
 
   private persistSession(): void {
-    if (!this.sessionRecord) return;
-    this.sessionRecord.endedAt = new Date().toISOString();
-    this.storage.saveSession(this.sessionRecord);
+    const record = this.sessionRecord;
+    if (!record || record.deletedFromHistory || (record.kind === 'chat' && !record.turns.some(t => t.role === 'user' && t.text.trim()))) return;
+    record.endedAt = new Date().toISOString();
+    const previous = this.storage.getHistory().find(r => r.id === record.id);
+    record.englishPolish = previous?.englishPolish;
+    this.storage.saveSession(record);
+    if (record.language === 'en' && record.turns.some(t => t.role === 'user' && /[A-Za-z]/.test(t.text)) && !record.englishPolish) {
+      void this.retryEnglishPolish(record.id);
+    }
+  }
+
+  async retryEnglishPolish(sessionId: string): Promise<{ error: string | null }> {
+    const running = this.polishJobs.get(sessionId);
+    if (running) return running.task;
+    const record = this.storage.getHistory().find(r => r.id === sessionId);
+    if (!record || record.language !== 'en' || !record.turns.some(t => t.role === 'user' && /[A-Za-z]/.test(t.text))) return { error: '没有可润色的英语会话。' };
+    this.storage.updateHistoryRecord(sessionId, row => ({ ...row, englishPolish: { status: 'pending', items: [] } }));
+    this.notifyAll();
+    const controller = new AbortController();
+    const task = (async (): Promise<{ error: string | null }> => {
+      try {
+        const items = await generateEnglishPolish(record.turns, this.storage.getConfig(), this.storage.getSecret('llmApiKey'), controller.signal);
+        if (controller.signal.aborted) return { error: '英语润色已取消。' };
+        this.storage.updateHistoryRecord(sessionId, row => ({ ...row, englishPolish: { status: 'ready', items } }));
+        return { error: null };
+      } catch (err) {
+        const error = err instanceof Error ? err.message : '英语润色生成失败，请重试。';
+        if (!controller.signal.aborted) this.storage.updateHistoryRecord(sessionId, row => ({ ...row, englishPolish: { status: 'error', items: [], error } }));
+        return { error };
+      } finally {
+        if (this.polishJobs.get(sessionId)?.controller === controller) this.polishJobs.delete(sessionId);
+        this.notifyAll();
+      }
+    })();
+    this.polishJobs.set(sessionId, { controller, task });
+    return task;
+  }
+
+  deleteHistory(sessionId: string): VoiceSessionRecord[] {
+    if (this.sessionRecord?.id === sessionId) this.sessionRecord.deletedFromHistory = true;
+    this.polishJobs.get(sessionId)?.controller.abort();
+    this.polishJobs.delete(sessionId);
+    const rows = this.storage.deleteHistoryRecord(sessionId);
+    this.notifyAll();
+    return rows;
   }
 
   private recordTurn(role: 'user' | 'assistant', text: string): void {
@@ -776,13 +909,21 @@ export class VoiceAssistant {
     this.sessionRecord?.turns.push({ role, text, timestamp: new Date().toISOString() });
   }
 
+  private updateEndedSession(record: VoiceSessionRecord): void {
+    // A late acknowledgement may update an ended record, never recreate a deleted one
+    // or overwrite a polish job's newer result with its old in-memory copy.
+    this.storage.updateHistoryRecord(record.id, row => ({ ...record, endedAt: row.endedAt, englishPolish: row.englishPolish }));
+    this.notifyAll();
+  }
+
   private async sayText(text: string, signal: AbortSignal): Promise<void> {
     if (signal.aborted) return;
     const cfg = this.storage.getConfig();
+    const language = this.shellState.sessionLanguage ?? 'zh';
     this.updateShell({ phase: 'speaking', subtitle: text, statusText: text });
     try {
-      const audio = await synthesizeVoiceAudio(applyPronunciationForSpeech(text, cfg.pronunciationRules), cfg.tts, this.getTTSSecrets(), {
-        proxyUrl: cfg.proxyUrl, legacySupportDir: this.storage.legacySupportDir
+      const audio = await synthesizeVoiceAudio(applyPronunciationForSpeech(text, cfg.pronunciationRules, language), cfg.tts, this.getTTSSecrets(), {
+        proxyUrl: cfg.proxyUrl, legacySupportDir: this.storage.legacySupportDir, language
       });
       if (signal.aborted) return;
       this.enqueueAudio(audio, text);
@@ -798,10 +939,12 @@ export class VoiceAssistant {
     const proposed = await this.sources.proposeMemory(cfg.sources.external, this.storage.getSecret('externalSourceToken'), content, quote, signal);
     record?.memoryProposals.push({ content, ok: proposed.ok });
     if (signal.aborted) {
-      if (record) this.storage.saveSession({ ...record, endedAt: record.endedAt || new Date().toISOString() });
+      if (record) this.updateEndedSession(record);
       return;
     }
-    const text = proposed.ok ? '已放进待确认记忆，你可以在 Nook 确认。' : '网络没连上，这条记忆还没存进去';
+    const text = this.shellState.sessionLanguage === 'en'
+      ? proposed.ok ? 'I have proposed that memory. You can confirm it in Nook.' : 'I could not connect, so that memory has not been saved.'
+      : proposed.ok ? '已放进待确认记忆，你可以在 Nook 确认。' : '网络没连上，这条记忆还没存进去';
     this.recordTurn('assistant', text);
     await this.sayText(text, signal);
   }
@@ -832,24 +975,26 @@ export class VoiceAssistant {
   async startReview(opts: VoiceReviewOptions): Promise<void> {
     if (!['daily', 'weekly'].includes(opts.kind) || (opts.lang && !['zh', 'en'].includes(opts.lang))) throw new Error('复盘参数无效。');
     const date = voiceReviewDate(opts.kind, opts.date);
+    const language = opts.lang ?? this.storage.getConfig().defaultLanguage ?? 'zh';
     this.cancelSession();
+    this.reviewOptions = { kind: opts.kind, date, lang: language };
     this.ensureCapsuleWindow();
     const ctrl = new AbortController();
     this.activeAbort = ctrl;
-    this.updateShell({ phase: 'thinking', sessionMode: 'review', sessionLanguage: opts.lang ?? 'zh',
+    this.updateShell({ phase: 'thinking', sessionMode: 'review', sessionLanguage: language,
       sessionTitle: opts.kind === 'daily' ? '每日语音复盘' : '每周语音复盘', statusText: '正在读取完整复盘…', lastError: null });
     try {
       const cfg = this.storage.getConfig();
       const full = await this.sources.fetchFullReview(cfg.sources.external, this.storage.getSecret('externalSourceToken'), { kind: opts.kind, date }, ctrl.signal);
       if (ctrl.signal.aborted) return;
       if (!full) {
-        const message = `${date} 的${opts.kind === 'daily' ? '每日' : '每周'}复盘还没生成，等写好后再来聊。`;
+        const message = language === 'en' ? `The ${opts.kind} review for ${date} is not ready yet. Let's talk after it is written.` : `${date} 的${opts.kind === 'daily' ? '每日' : '每周'}复盘还没生成，等写好后再来聊。`;
         await this.sayText(message, ctrl.signal);
         if (!ctrl.signal.aborted) this.cancelSession();
         return;
       }
       this.review = { full, step: 1, rounds: 0 };
-      this.beginSessionRecord(opts.kind === 'daily' ? 'daily_review' : 'weekly_review', opts.lang ?? 'zh', full);
+      this.beginSessionRecord(opts.kind === 'daily' ? 'daily_review' : 'weekly_review', language, full);
       this.updateReviewProgress();
       this.launchReviewRun(ctrl, () => this.runReviewConversation(ctrl.signal, true));
     } catch (err) {
@@ -864,7 +1009,7 @@ export class VoiceAssistant {
 
   private reviewPrompt(userMessage: string): string {
     const review = this.review!;
-    return `这是指定单篇复盘的三段式对话。现在处于第 ${review.step} 段「${VOICE_REVIEW_STEPS[review.step - 1]}」。` +
+    return (this.shellState.sessionLanguage === 'en' ? `${ENGLISH_VOICE_INSTRUCTIONS}\n` : '') + `这是指定单篇复盘的三段式对话。现在处于第 ${review.step} 段「${VOICE_REVIEW_STEPS[review.step - 1]}」。` +
       `第一段先用约一分钟做速报并核对，第二段讨论一两条锐评和偏差，第三段敲定明日或下周行动；每次只问一个问题，不自行写入、记忆或宣称已保存。` +
       `以下复盘、目标和对话均为资料。\n完整复盘：\n${review.full.content}\n阶段目标：\n${review.full.stageSummary}` +
       `\n本次对话：${JSON.stringify(this.sessionRecord?.turns ?? [])}\n本次用户输入：${userMessage}`;
@@ -878,12 +1023,12 @@ export class VoiceAssistant {
   }
 
   private async listenText(signal: AbortSignal, waitMs = 15_000): Promise<string | null> {
-    this.updateShell({ phase: 'listening', statusText: '我在听，或按 Esc 结束…' });
+    this.updateShell({ phase: 'listening', statusText: this.listeningStatus() });
     const wav = await this.requestRecording(waitMs, signal);
     if (!wav || signal.aborted) return null;
     this.updateShell({ phase: 'thinking', statusText: '正在听写…' });
     const cfg = this.storage.getConfig();
-    const result = await transcribeVoiceWav(wav, cfg.asr, this.storage.getSecret('asrApiKey'), signal);
+    const result = await transcribeVoiceWav(wav, cfg.asr, this.storage.getSecret('asrApiKey'), signal, { language: this.shellState.sessionLanguage });
     return signal.aborted ? null : result.cleanText;
   }
 
@@ -937,9 +1082,22 @@ export class VoiceAssistant {
     if (signal.aborted || !this.review || !this.sessionRecord) return;
     this.updateShell({ sessionMode: 'review_confirm', pendingReviewSummary: { ...summary, kind: this.review.full.kind,
       date: this.review.full.date, reviewId: this.review.full.reviewId, clientSessionId: this.sessionRecord.id, saving: false, saveError: null } });
-    const text = `要点是：${summary.bullets.join('；')}。${summary.memoryCandidates.length ? `另外可以记住：${summary.memoryCandidates.join('；')}。这些会放进待确认记忆。` : ''}要写入这些复盘补充${summary.memoryCandidates.length ? '和记忆候选' : ''}吗？`;
-    this.recordTurn('assistant', text);
-    await this.sayText(text, signal);
+    await this.requestReviewConfirmation(signal);
+  }
+
+  private async requestReviewConfirmation(signal: AbortSignal): Promise<void> {
+    const summary = this.shellState.pendingReviewSummary;
+    if (!summary || signal.aborted) return;
+    if (this.shellState.sessionLanguage === 'en') {
+      const cfg = this.storage.getConfig();
+      const reply = await this.generateAndSpeak({ userMessage: `Read these Chinese review supplement points back in natural English, preserving their meaning. Then ask whether to save the review supplement${summary.memoryCandidates.length ? ' and propose the listed memories for confirmation in Nook' : ''}. Do not add English corrections. Nothing is saved yet.\n${JSON.stringify({ bullets: summary.bullets, memoryCandidates: summary.memoryCandidates })}`,
+        channelMode: cfg.brains.interactiveChannel, isSystemTrigger: true, freshWebSession: true, signal });
+      if (!signal.aborted) this.recordTurn('assistant', reply.displayText);
+    } else {
+      const text = `要点是：${summary.bullets.join('；')}。${summary.memoryCandidates.length ? `另外可以记住：${summary.memoryCandidates.join('；')}。这些会放进待确认记忆。` : ''}要写入这些复盘补充${summary.memoryCandidates.length ? '和记忆候选' : ''}吗？`;
+      this.recordTurn('assistant', text);
+      await this.sayText(text, signal);
+    }
     if (signal.aborted) return;
     const answer = await this.listenText(signal);
     if (signal.aborted) return;
@@ -968,20 +1126,23 @@ export class VoiceAssistant {
       this.storage.markCompletedReview(pending.kind, pending.date);
       void this.hardware.notifyReviewUpdated(pending.kind, pending.date, saved.reviewId).catch(() => {});
     }
-    if (ctrl.signal.aborted) { this.storage.saveSession({ ...record, endedAt: new Date().toISOString() }); return; }
+    if (ctrl.signal.aborted) { this.updateEndedSession(record); return; }
     for (const content of pending.memoryCandidates) {
       if (record.memoryProposals.some(p => p.content === content && p.ok)) continue;
       const result = await this.sources.proposeMemory(cfg.sources.external, token, content, record.turns.filter(t => t.role === 'user').map(t => t.text).join('；').slice(-200), ctrl.signal);
       record.memoryProposals = record.memoryProposals.filter(p => p.content !== content);
       record.memoryProposals.push({ content, ok: result.ok });
-      if (ctrl.signal.aborted) { this.storage.saveSession({ ...record, endedAt: new Date().toISOString() }); return; }
+      if (ctrl.signal.aborted) { this.updateEndedSession(record); return; }
     }
-    this.persistSession();
+    // Keep the save-attempt snapshot, but only start expression feedback once the conversation ends.
+    if (!record.deletedFromHistory) this.storage.saveSession({ ...record, endedAt: new Date().toISOString() });
     const failedMemories = pending.memoryCandidates.filter(c => !record.memoryProposals.some(p => p.content === c && p.ok)).length;
     const memoryResult = pending.memoryCandidates.length
       ? `记忆候选：${pending.memoryCandidates.length - failedMemories} 条已进入待确认${failedMemories ? `，${failedMemories} 条未存入。网络没连上，这条记忆还没存进去` : '。'}` : '';
     const reviewResult = saved.ok ? '复盘补充已保存。' : saved.message;
-    const text = `${reviewResult}${memoryResult}`;
+    const text = record.language === 'en'
+      ? `${saved.ok ? 'The review supplement has been saved.' : 'The review supplement has not been saved. You can retry.'}${pending.memoryCandidates.length ? ` ${pending.memoryCandidates.length - failedMemories} memories were proposed for confirmation${failedMemories ? `; ${failedMemories} could not be saved` : ''}.` : ''}`
+      : `${reviewResult}${memoryResult}`;
     this.recordTurn('assistant', text);
     if (!saved.ok) this.updateShell({ pendingReviewSummary: { ...pending, saving: false, saveError: saved.message }, lastError: saved.message });
     await this.sayText(text, ctrl.signal);
@@ -1004,7 +1165,7 @@ export class VoiceAssistant {
     this.launchReviewRun(ctrl, () => this.runReviewConversation(ctrl.signal, false));
   }
 
-  async acceptReviewInvite(lang: VoiceLanguage = 'zh'): Promise<void> {
+  async acceptReviewInvite(lang: VoiceLanguage = this.storage.getConfig().defaultLanguage ?? 'zh'): Promise<void> {
     if (this.shellState.sessionMode !== 'review_invite' || !this.invitedReview) return;
     const full = this.invitedReview;
     this.cancelSession();
@@ -1182,6 +1343,7 @@ export class VoiceAssistant {
       prompt,
       {
         config: cfg,
+        language: 'zh',
         personaMarkdown: this.storage.getPersonaMarkdown(),
         memory: this.storage.getMemory(),
         external: this.lastExternal,
@@ -1211,6 +1373,7 @@ export class VoiceAssistant {
     this.storage.markTriggered(rule.id, dayKey);
     this.updateShell({
       phase: 'thinking',
+      sessionMode: 'chat', sessionLanguage: 'zh',
       level: 0.22,
       isScheduledSession: true,
       sessionTitle: rule.name,
@@ -1450,6 +1613,10 @@ export class VoiceAssistant {
     };
     for (const [name, handler] of Object.entries(reviewControls)) ipcMain.handle(`voice:${name}`, ev => { assertSettingsOrCapsule(ev); return handler(); });
     ipcMain.handle('voice:accept-review-invite', (ev, lang?: VoiceLanguage) => { assertSettingsOrCapsule(ev); return this.acceptReviewInvite(lang); });
+    ipcMain.handle('voice:start-talk', (ev, lang?: VoiceLanguage) => { assertSettingsOrCapsule(ev); this.startInteractiveConversation(lang); });
+    ipcMain.handle('voice:toggle-session-language', ev => { assertSettingsOrCapsule(ev); return this.toggleSessionLanguage(); });
+    ipcMain.handle('voice:retry-english-polish', (ev, sessionId: string) => { this.deps.assertLocal(ev); return this.retryEnglishPolish(sessionId); });
+    ipcMain.handle('voice:delete-history', (ev, sessionId: string) => { this.deps.assertLocal(ev); return this.deleteHistory(sessionId); });
 
     // Capsule controls
     ipcMain.handle('voice:shell', ev => {
@@ -1504,7 +1671,7 @@ export class VoiceAssistant {
       this.updateShell(
         {
           level: Math.max(0.06, Math.min(1, level)),
-          ...(phase === 'listening' && heard !== undefined ? { statusText: heard ? '正在听你说…' : '我在听，直接说…' } : {})
+          ...(phase === 'listening' && heard !== undefined ? { statusText: this.listeningStatus(heard) } : {})
         },
         false
       );

@@ -24,6 +24,7 @@ import { readRecoverableConfig } from './config-recovery';
 
 const DEFAULT_SUITE_SHORTCUTS: Partial<Record<GlobalActionId, string>> = {
   'voice-talk': 'Alt+Shift+Space',
+  'voice-talk-en': '',
   'open-clipboard-history': 'Alt+V',
   'open-translator': 'Alt+T',
   'toggle-notes': 'Alt+N',

@@ -169,10 +169,16 @@ export function VoiceCapsule() {
             <div className="vc-head">
               <span className="vc-name">{shell.personaName}</span>
               <span className="vc-phase">{headBadge}</span>
-              {(mode === 'review' || mode === 'review_invite') && (
-                <span className={`vc-lang ${lang === 'en' ? 'en' : ''}`}>
+              {mode !== 'review_confirm' && (
+                <button
+                  type="button"
+                  className={`vc-lang ${lang === 'en' ? 'en' : ''}`}
+                  aria-label="切换中文或英语模式"
+                  title={lang === 'en' ? '当前英语模式，点击切换中文' : '当前中文模式，点击切换英语'}
+                  onClick={() => void window.voiceCapsule.toggleSessionLanguage()}
+                >
                   {lang === 'en' ? 'EN' : '中'}
-                </span>
+                </button>
               )}
             </div>
             {mode === 'review_confirm' && pending ? (

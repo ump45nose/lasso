@@ -1613,6 +1613,140 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
         if (overflow) throw Error(`${shotName}: horizontal overflow in standalone Settings`);
         names.push(await save(sw, shotName));
 
+        if (shotName === 'v4-b9-9-voice') {
+          const baseVoiceSnap = await page(sw, `window.desktop.voiceSnapshot()`);
+          await page(
+            sw,
+            `[...document.querySelectorAll('.l-set-subnav button')].find(b => b.textContent.trim() === '复盘与记录')?.click()`
+          );
+          await wait(300);
+
+          sw.webContents.send('voice:snapshot-changed', {
+            ...baseVoiceSnap,
+            config: { ...baseVoiceSnap.config, defaultLanguage: 'zh' },
+            history: []
+          });
+          await wait(250);
+          const emptyOk = await page(
+            sw,
+            `document.body.textContent.includes('暂无复盘或英语对话记录；点上方按钮即可开始。') && document.documentElement.scrollWidth <= innerWidth`
+          );
+          if (!emptyOk) throw Error('v4-voice-review-history-empty: missing empty state or horizontal overflow');
+          names.push(await save(sw, 'v4-voice-review-history-empty'));
+
+          const syntheticHistory = [
+            {
+              id: 'hist-en-ready',
+              kind: 'daily_review',
+              language: 'en',
+              reviewDate: '2026-12-14',
+              reviewId: 'rev-2026-12-14',
+              startedAt: '2026-12-14T22:30:00.000+08:00',
+              endedAt: '2026-12-14T22:36:00.000+08:00',
+              turns: [
+                { role: 'assistant', text: 'You spent two hours on infra cleanup—was that planned, or did you get pulled off track?', timestamp: '2026-12-14T22:31:00.000+08:00' },
+                { role: 'user', text: 'I used two hours to fix the build problem, it is not waste time.', timestamp: '2026-12-14T22:32:00.000+08:00' },
+                { role: 'assistant', text: 'Makes sense. What is your top priority for tomorrow morning?', timestamp: '2026-12-14T22:33:00.000+08:00' },
+                { role: 'user', text: 'Tomorrow I want to first finish the main link then look UI.', timestamp: '2026-12-14T22:34:00.000+08:00' }
+              ],
+              savedToReview: true,
+              savedBullets: [
+                '回应锐评：下午排查构建问题属于必要的环境债务清理，不算跑偏。',
+                '明日优先：上午先跑通跨端协议测试，下午再推进界面样式微调。'
+              ],
+              memoryProposals: [],
+              englishPolish: {
+                status: 'ready',
+                items: [
+                  {
+                    original: 'I used two hours to fix the build problem, it is not waste time.',
+                    better: "I spent two hours fixing the build issue—it wasn't wasted time.",
+                    reason: '花费时间习惯用 spend + doing；“不算浪费时间”用 wasn’t wasted time 更自然。'
+                  },
+                  {
+                    original: 'Tomorrow I want to first finish the main link then look UI.',
+                    better: "Tomorrow I'll wrap up the core flow first, then polish the UI.",
+                    reason: '口语里收尾任务常用 wrap up，微调界面用 polish the UI 比 look UI 地道。'
+                  }
+                ]
+              }
+            },
+            {
+              id: 'hist-en-pending',
+              kind: 'chat',
+              language: 'en',
+              startedAt: '2026-12-14T21:10:00.000+08:00',
+              endedAt: '2026-12-14T21:14:00.000+08:00',
+              turns: [
+                { role: 'user', text: 'Can we practice a quick standup update for tomorrow?', timestamp: '2026-12-14T21:10:30.000+08:00' },
+                { role: 'assistant', text: 'Sure, go ahead and give me the one-minute version.', timestamp: '2026-12-14T21:11:00.000+08:00' }
+              ],
+              savedToReview: false,
+              savedBullets: [],
+              memoryProposals: [],
+              englishPolish: {
+                status: 'pending',
+                items: []
+              }
+            },
+            {
+              id: 'hist-en-error',
+              kind: 'daily_review',
+              language: 'en',
+              reviewDate: '2026-12-13',
+              reviewId: 'rev-2026-12-13',
+              startedAt: '2026-12-13T22:40:00.000+08:00',
+              endedAt: '2026-12-13T22:44:00.000+08:00',
+              turns: [
+                { role: 'user', text: 'Today was mostly reading docs and testing audio.', timestamp: '2026-12-13T22:41:00.000+08:00' },
+                { role: 'assistant', text: 'Got it, sounds like a solid prep day.', timestamp: '2026-12-13T22:42:00.000+08:00' }
+              ],
+              savedToReview: false,
+              savedBullets: [],
+              memoryProposals: [],
+              englishPolish: {
+                status: 'error',
+                items: [],
+                error: '模型接口超时，原文已保存'
+              }
+            }
+          ];
+
+          sw.setSize(760, 1060);
+          sw.webContents.send('voice:snapshot-changed', {
+            ...baseVoiceSnap,
+            config: { ...baseVoiceSnap.config, defaultLanguage: 'en' },
+            history: syntheticHistory
+          });
+          await wait(300);
+          const historyOk = await page(
+            sw,
+            `(() => {
+              const txt = document.body.textContent || '';
+              return (
+                document.documentElement.scrollWidth <= innerWidth &&
+                txt.includes('每日复盘 · 2026-12-14') &&
+                txt.includes('已写入复盘补充') &&
+                txt.includes('英语表达润色') &&
+                txt.includes('正在用模型接口整理') &&
+                txt.includes('模型接口超时，原文已保存') &&
+                txt.includes('重试') &&
+                txt.includes('完整对话记录')
+              );
+            })()`
+          );
+          if (!historyOk) throw Error('v4-voice-review-history: missing expected history cards, polish states, or overflowed');
+          names.push(await save(sw, 'v4-voice-review-history'));
+
+          sw.setSize(760, 560);
+          sw.webContents.send('voice:snapshot-changed', baseVoiceSnap);
+          await page(
+            sw,
+            `[...document.querySelectorAll('.l-set-subnav button')].find(b => b.textContent.trim() === '网页与渠道')?.click()`
+          );
+          await wait(200);
+        }
+
         if (shotName === 'v4-b9-3-presets') {
           await page(sw, `document.querySelector('.l-set-row.clickable')?.click()`);
           await wait(250);
@@ -1680,6 +1814,8 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
         }
 
         if (shotName === 'v4-b9-8-shortcuts') {
+          const voiceEnShortcutOk = await page(sw, `Boolean(document.getElementById('shortcut-voice-talk-en'))`);
+          if (!voiceEnShortcutOk) throw Error('B9 shortcuts pane missing voice-talk-en shortcut row');
           await page(sw, `[...document.querySelectorAll('.l-set-lbl')].find(el => el.textContent.includes('触控板手势'))?.scrollIntoView({ block: 'center' })`);
           await wait(250);
           const gesturesOK = await page(
@@ -1871,7 +2007,8 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
           cap,
           `(() => {
             const txt = document.body.textContent || '';
-            return txt.includes('每日复盘 · 2/3 锐评对账') && txt.includes('EN') && txt.includes('跳过此项') && txt.includes('立刻收尾') && txt.includes('结束');
+            const langBtn = document.querySelector('button.vc-lang[aria-label="切换中文或英语模式"]');
+            return Boolean(langBtn) && txt.includes('每日复盘 · 2/3 锐评对账') && txt.includes('EN') && txt.includes('跳过此项') && txt.includes('立刻收尾') && txt.includes('结束');
           })()`
         );
         if (!reviewOk) throw Error('Voice capsule review state missing expected controls or badges');

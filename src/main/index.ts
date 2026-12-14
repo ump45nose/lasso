@@ -504,7 +504,9 @@ function updateTray() {
     Menu.buildFromTemplate([
       { label: '打开 AI 对话窗', accelerator: shortcuts['open-launcher'] || undefined, click: showWindow },
       { label: '语音对话', accelerator: shortcuts['voice-talk'] || undefined, click: () => voiceAssistant?.handleHotkeyTrigger() },
+      { label: '英语语音对话', accelerator: shortcuts['voice-talk-en'] || undefined, click: () => voiceAssistant?.handleHotkeyTrigger('en') },
       { label: '语音过今日复盘', click: () => void voiceAssistant?.startReview({ kind: 'daily' }).catch(() => {}) },
+      { label: '英语过今日复盘', click: () => void voiceAssistant?.startReview({ kind: 'daily', lang: 'en' }).catch(() => {}) },
       { label: '语音过本周复盘', click: () => void voiceAssistant?.startReview({ kind: 'weekly' }).catch(() => {}) },
       { label: '输入翻译', accelerator: shortcuts['open-translator'] || undefined, click: () => island?.translator.open() },
       { label: '剪贴板历史', accelerator: shortcuts['open-clipboard-history'] || undefined, click: () => island?.clipboardHistory.open() },
@@ -652,6 +654,8 @@ async function runGlobalAction(action: GlobalActionId) {
     if (lastSelection) await openPalette('all');
   } else if (action === 'voice-talk') {
     voiceAssistant?.handleHotkeyTrigger();
+  } else if (action === 'voice-talk-en') {
+    voiceAssistant?.handleHotkeyTrigger('en');
   } else if (action === 'repeat-last') {
     await startScreenshot('repeat');
   } else if (action === 'scroll-capture') {

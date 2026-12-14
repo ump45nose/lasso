@@ -47,6 +47,7 @@ export interface VoiceScheduleRule {
 export interface VoiceConfig {
   schemaVersion: 2;
   enabled: boolean;
+  defaultLanguage?: VoiceLanguage;
   personaName: string;
   userName: string;
   proxyUrl: string;
@@ -71,10 +72,13 @@ export interface VoiceConfig {
   asr: {
     baseUrl: string;
     model: string;
+    englishModel?: string;
+    englishLanguageHint?: string;
   };
   tts: {
     activePresetId: string;
     styleInstruction: string;
+    englishStyleInstruction?: string;
     fishBaseUrl: string;
     openaiBaseUrl: string;
     colabStudioBaseUrl: string;
@@ -218,6 +222,7 @@ export interface VoiceNewsSnapshot {
 
 export interface VoiceSnapshot {
   config: VoiceConfig;
+  history: VoiceSessionRecord[];
   personaMarkdown: string;
   memory: VoiceMemory;
   secretStatus: VoiceSecretStatus;
@@ -253,6 +258,7 @@ export interface VoiceBrainReply {
 export interface VoiceCapsuleAPI {
   getShell(): Promise<VoiceShellState>;
   triggerTalk(): Promise<void>;
+  toggleSessionLanguage(): Promise<void>;
   cancel(): Promise<void>;
   skipReviewTopic(): Promise<void>;
   finishReviewNow(): Promise<void>;
@@ -364,6 +370,7 @@ export function defaultVoiceConfig(): VoiceConfig {
   return {
     schemaVersion: 2,
     enabled: true,
+    defaultLanguage: 'zh',
     personaName: '小伴',
     userName: '朋友',
     proxyUrl: '',
@@ -387,12 +394,15 @@ export function defaultVoiceConfig(): VoiceConfig {
     },
     asr: {
       baseUrl: 'https://api.siliconflow.cn/v1',
-      model: 'FunAudioLLM/SenseVoiceSmall'
+      model: 'FunAudioLLM/SenseVoiceSmall',
+      englishModel: '',
+      englishLanguageHint: 'en'
     },
     tts: {
       activePresetId: 'gemini-38-leda',
       styleInstruction:
         'close-mic, warm, soft, relaxed natural conversational voice, unhurried cadence, never news-anchor or robotic',
+      englishStyleInstruction: 'close-mic, warm, natural conversational English, clear relaxed pace, never robotic',
       fishBaseUrl: 'https://api.fish.audio',
       openaiBaseUrl: 'https://api.openai.com/v1',
       colabStudioBaseUrl: '',
@@ -431,15 +441,21 @@ export function normalizeVoiceConfig(raw: unknown): VoiceConfig {
       ...incoming,
       schemaVersion: 2,
       enabled: typeof incoming.enabled === 'boolean' ? incoming.enabled : true,
+      defaultLanguage: incoming.defaultLanguage === 'en' ? 'en' : 'zh',
       brains: {
         interactiveChannel: incoming.brains?.interactiveChannel ?? base.brains.interactiveChannel,
         geminiWeb: { ...base.brains.geminiWeb, ...(incoming.brains?.geminiWeb ?? {}) },
         api: { ...base.brains.api, ...(incoming.brains?.api ?? {}) }
       },
-      asr: { ...base.asr, ...(incoming.asr ?? {}) },
+      asr: {
+        ...base.asr, ...(incoming.asr ?? {}),
+        englishModel: typeof incoming.asr?.englishModel === 'string' ? incoming.asr.englishModel : base.asr.englishModel,
+        englishLanguageHint: typeof incoming.asr?.englishLanguageHint === 'string' ? incoming.asr.englishLanguageHint : base.asr.englishLanguageHint
+      },
       tts: {
         ...base.tts,
         ...(incoming.tts ?? {}),
+        englishStyleInstruction: typeof incoming.tts?.englishStyleInstruction === 'string' ? incoming.tts.englishStyleInstruction : base.tts.englishStyleInstruction,
         presets: incoming.tts?.presets?.length ? incoming.tts.presets : base.tts.presets
       },
       pronunciationRules: Array.isArray(incoming.pronunciationRules) ? incoming.pronunciationRules : [],
@@ -523,6 +539,7 @@ export function normalizeVoiceConfig(raw: unknown): VoiceConfig {
       }
     },
     asr: {
+      ...base.asr,
       baseUrl: v1.asr?.baseURL || base.asr.baseUrl,
       model: v1.asr?.model || base.asr.model
     },
@@ -600,8 +617,9 @@ export function stripAcousticEmoji(text: string): string {
     .trim();
 }
 
-export function applyPronunciationForSpeech(text: string, rules: VoicePronunciationRule[]): string {
+export function applyPronunciationForSpeech(text: string, rules: VoicePronunciationRule[], language: VoiceLanguage = 'zh'): string {
   let out = stripSpeechArtifacts(text);
+  if (language === 'en') return out;
   const active = rules
     .filter(r => r.enabled && r.display.trim() && r.spoken.trim() && r.display !== r.spoken)
     .sort((a, b) => b.display.length - a.display.length);
@@ -611,8 +629,9 @@ export function applyPronunciationForSpeech(text: string, rules: VoicePronunciat
   return out;
 }
 
-export function applyPronunciationForDisplay(text: string, rules: VoicePronunciationRule[]): string {
+export function applyPronunciationForDisplay(text: string, rules: VoicePronunciationRule[], language: VoiceLanguage = 'zh'): string {
   let out = stripSpeechArtifacts(text);
+  if (language === 'en') return out;
   const active = rules
     .filter(r => r.enabled && r.display.trim() && r.spoken.trim() && r.display !== r.spoken)
     .sort((a, b) => b.spoken.length - a.spoken.length);
@@ -626,6 +645,7 @@ export function inferIntentFromPlainText(text: string): VoiceBrainReply['intent'
   const trimmed = text.trim();
   if (/再(?:睡|眯|宽限).{0,6}分钟|过会儿再叫你|晚点再提醒/i.test(trimmed)) return 'snooze';
   if (/(?:晚安|拜拜|先挂了|挂啦|去忙吧|回聊|早点睡[哦吧呀啊]?)[，,。.！!~～]{0,8}$/i.test(trimmed)) return 'end';
+  if (/\b(?:bye|good\s*night|that['’]s all|wrap up|let['’]s end here)[.!\s]*$/i.test(trimmed)) return 'end';
   return 'continue';
 }
 
@@ -640,7 +660,7 @@ export function inferSnoozeMinutesFromUserSpeech(text: string): number | null {
   return map[m[1]] ?? 10;
 }
 
-export function parseVoiceBrainReply(rawContent: string, rules: VoicePronunciationRule[] = []): VoiceBrainReply {
+export function parseVoiceBrainReply(rawContent: string, rules: VoicePronunciationRule[] = [], language: VoiceLanguage = 'zh'): VoiceBrainReply {
   const cleaned = rawContent
     .replace(/^```json\s*/i, '')
     .replace(/^```\s*/i, '')
@@ -665,8 +685,8 @@ export function parseVoiceBrainReply(rawContent: string, rules: VoicePronunciati
           ? parsed.remember.filter((item): item is string => typeof item === 'string' && item.trim().length >= 3)
           : undefined;
         return {
-          spokenText: applyPronunciationForSpeech(rawSpoken, rules),
-          displayText: applyPronunciationForDisplay(rawDisplay, rules),
+          spokenText: applyPronunciationForSpeech(rawSpoken, rules, language),
+          displayText: applyPronunciationForDisplay(rawDisplay, rules, language),
           intent,
           snoozeMinutes,
           remember
@@ -677,15 +697,18 @@ export function parseVoiceBrainReply(rawContent: string, rules: VoicePronunciati
     // Plain-text fallback
   }
   return {
-    spokenText: applyPronunciationForSpeech(cleaned, rules),
-    displayText: applyPronunciationForDisplay(cleaned, rules),
+    spokenText: applyPronunciationForSpeech(cleaned, rules, language),
+    displayText: applyPronunciationForDisplay(cleaned, rules, language),
     intent: inferIntentFromPlainText(cleaned)
   };
 }
 
+const ENGLISH_ABBREVIATIONS = new Set(['mr.', 'mrs.', 'ms.', 'dr.', 'prof.', 'sr.', 'jr.', 'st.', 'vs.', 'etc.', 'e.g.', 'i.e.', 'a.m.', 'p.m.', 'u.s.', 'no.', 'e.', 'i.', 'a.', 'p.', 'u.']);
+
 export class StreamingSentenceSplitter {
   private buffer = '';
   private emittedCount = 0;
+  constructor(private readonly options: { language?: VoiceLanguage } = {}) {}
 
   push(delta: string): string[] {
     if (!delta) return [];
@@ -714,6 +737,18 @@ export class StreamingSentenceSplitter {
   private findNextBoundary(text: string, minLen: number): number {
     for (let i = 0; i < text.length; i++) {
       const ch = text[i];
+      // A chunk ending in a numeric dot or dotted-abbreviation prefix is ambiguous
+      // ("3." + "5", "e." + "g."). Keep it until lookahead or the final flush.
+      if (ch === '.' && (i + 1 === text.length || /\s/.test(text[i + 1]))) {
+        const token = text.slice(0, i + 1).match(/([a-z]+(?:\.[a-z]+)*\.)$/i)?.[1]?.toLowerCase();
+        const abbreviation = token && ENGLISH_ABBREVIATIONS.has(token);
+        if (!abbreviation && !(i + 1 === text.length && /\d/.test(text[i - 1] ?? ''))) return i + 1;
+      }
+      if (ch === '\n' && this.options.language === 'en') {
+        const previous = text.slice(0, i).trimEnd().match(/([a-z]+(?:\.[a-z]+)*\.)$/i)?.[1]?.toLowerCase();
+        if (previous && ENGLISH_ABBREVIATIONS.has(previous)) continue;
+      }
+      if (this.options.language === 'en' && '!?'.includes(ch)) return i + 1;
       if ('。！？!?…\n'.includes(ch) && i + 1 >= minLen) return i + 1;
       if ('，,；;：:'.includes(ch) && ((this.emittedCount === 0 && i + 1 >= 18) || i + 1 >= 46)) {
         return i + 1;
@@ -827,9 +862,9 @@ export function extractRememberCommand(text: string): string | null {
 }
 
 export function voiceReviewCommand(text: string): 'skip' | 'finish' | 'accept' | 'reject' | 'continue' | null {
-  const clean = text.trim().replace(/[，。！？、,.!?\s]/g, '').toLowerCase();
-  if (/^(跳过(?:此项|这项|这个话题)?|下一项|skip)$/.test(clean)) return 'skip';
-  if (/^(立刻收尾|现在收尾|收尾|结束复盘|finish)$/.test(clean)) return 'finish';
+  const clean = text.trim().replace(/[，。！？、,.!?\s'’]/g, '').toLowerCase();
+  if (/^(跳过(?:此项|这项|这个话题)?|下一项|skip|nexttopic)$/.test(clean)) return 'skip';
+  if (/^(立刻收尾|现在收尾|收尾|结束复盘|finish|bye|goodbye|goodnight|thatsall|wrapup|letsendhere)$/.test(clean)) return 'finish';
   if (/^(不用(?:记|存|保存|写入)?|不要(?:记|存|保存|写入)?|不写入|不保存|取消|明天(?:吧|再说)?|算了|no|cancel)$/.test(clean)) return 'reject';
   if (/^(继续(?:聊|补充)?|再补充|continue)$/.test(clean)) return 'continue';
   if (/^(好(?:的|啊|呀)?|可以(?:保存|写入)?|同意|确认(?:保存|写入)?|保存|写入|开始(?:聊聊)?|yes|ok|okay)$/.test(clean)) return 'accept';

@@ -99,15 +99,30 @@ html.voice-capsule-page #root {
   padding: 1px 6px;
   border-radius: 6px;
   border: 1px solid var(--on-ink-line);
+  background: transparent;
   color: var(--on-ink-2);
   margin-left: auto;
   flex-shrink: 0;
+  -webkit-app-region: no-drag;
+  transition: background var(--t-fast), color var(--t-fast), border-color var(--t-fast), transform var(--t-fast);
 }
 
 .vc-lang.en {
   border-color: var(--clay);
   color: var(--clay);
   background: var(--on-ink-wash);
+}
+
+.vc-lang:hover:not(:disabled) {
+  background: var(--clay);
+  border-color: var(--clay);
+  color: var(--on-ink);
+}
+
+.vc-lang:active:not(:disabled) {
+  background: var(--clay-press);
+  border-color: var(--clay-press);
+  transform: scale(0.96);
 }
 
 .vc-sub {
@@ -370,6 +385,254 @@ html.voice-capsule-page #root {
 .vs-badge.warn {
   color: var(--clay-ink);
   background: var(--clay-wash);
+}
+
+.vs-badge.en {
+  color: var(--clay-ink);
+  background: var(--clay-wash);
+  font-family: var(--font-mono);
+}
+
+.vs-lang-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.vs-lang-lbl {
+  font-size: 12px;
+  color: var(--ink-4);
+  white-space: nowrap;
+}
+
+/* Review & History sub-pane */
+.vs-quick-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--sunken);
+  border: 1px solid var(--line);
+}
+
+.vs-quick-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.vs-quick-hint {
+  font-size: 11.5px;
+  color: var(--ink-4);
+}
+
+.vs-empty-state {
+  padding: 28px 16px;
+  border-radius: 12px;
+  border: 1px dashed var(--line-strong);
+  background: var(--surface);
+  color: var(--ink-4);
+  font-size: 13px;
+  text-align: center;
+}
+
+.vs-hist-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.vs-hist-card {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 14px 16px;
+  background: var(--surface);
+  box-shadow: var(--shadow-tab);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.vs-hist-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+
+.vs-hist-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.vs-hist-time {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--ink-4);
+  white-space: nowrap;
+}
+
+.vs-summary-box {
+  background: var(--sunken);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+
+.vs-box-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-3);
+  margin: 0 0 6px;
+}
+
+.vs-summary-box ul {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--ink-2);
+}
+
+.vs-summary-box li + li {
+  margin-top: 3px;
+}
+
+.vs-polish-section {
+  display: flex;
+  flex-direction: column;
+}
+
+.vs-polish-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.vs-polish-item {
+  border-left: 2px solid var(--clay);
+  padding: 6px 10px;
+  background: var(--bg);
+  border-radius: 0 7px 7px 0;
+}
+
+.vs-polish-orig {
+  font-size: 12px;
+  color: var(--ink-4);
+  text-decoration: line-through;
+  line-height: 1.45;
+}
+
+.vs-polish-better {
+  font-size: 13px;
+  color: var(--ink);
+  font-weight: 500;
+  margin-top: 2px;
+  line-height: 1.45;
+}
+
+.vs-polish-why {
+  font-size: 11.5px;
+  color: var(--ink-3);
+  margin-top: 2px;
+  line-height: 1.45;
+}
+
+.vs-polish-state {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px dashed var(--line-strong);
+  background: var(--bg);
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+.vs-polish-state.err {
+  border-color: var(--danger);
+  background: var(--danger-wash);
+  color: var(--danger);
+}
+
+.vs-polish-err-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.vs-transcript-wrap {
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.vs-transcript-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  font-size: 12px;
+  color: var(--ink-3);
+  transition: color var(--t-fast);
+}
+
+.vs-transcript-toggle:hover {
+  color: var(--clay-ink);
+}
+
+.vs-transcript-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--clay-ink);
+}
+
+.vs-transcript-body {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.vs-turn {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-2);
+}
+
+.vs-turn-role {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-4);
+  min-width: 28px;
+}
+
+.vs-turn.assistant .vs-turn-role {
+  color: var(--clay-ink);
+}
+
+.vs-turn-text {
+  min-width: 0;
+  word-break: break-word;
 }
 
 .vs-notice {
