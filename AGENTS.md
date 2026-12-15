@@ -4,7 +4,7 @@ Lasso 是一个 macOS 菜单栏工具，用 Electron 45、React 19 和 TypeScrip
 
 ## 结构
 
-- `src/main`：主进程，包括窗口、任务、截图（`capture/`）、动作条（`action-bar.ts`）和贴图（`capture/pins.ts`）。
+- `src/main`：主进程，包括窗口、任务、截图（`capture/`）、动作条（`action-bar.ts`）、贴图（`capture/pins.ts`）与内置语音助手（`voice/`，支持三段式日/周复盘会话、晚间复盘邀约、通用中/英语言模式与会话后异步润色卡、本地历史 `voice/history.json`、`lasso://voice-review` URL 协议唤起，以及写入复盘补充后经 `voice-audio-router notify` 发送 `com.yuwk.nook.reviewUpdated` 本机分布式通知）。
 - `src/preload`：各窗口的 contextBridge API；类型在 `src/shared/contracts.ts` 和 `src/shared/capture.ts`。
 - `src/renderer`：一个渲染入口，通过 `?surface=` 区分 screenshot / action-bar / pin / 主窗口。
 - `native/`：Objective-C++ 原生模块（AX、窗口列表、Vision OCR），由 `scripts/build-capture.mjs` 编译。
