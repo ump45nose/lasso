@@ -21,7 +21,14 @@ function headerInputs(directory) {
   });
 }
 const command = args => execFileSync('/usr/bin/xcrun', args, { encoding: 'utf8' }).trim();
-const sdk = process.env.SDKROOT || command(['--show-sdk-path']);
+let sdk = process.env.SDKROOT || '';
+if (sdk) {
+  try { command(['--show-sdk-version']); } catch { delete process.env.SDKROOT; sdk = ''; }
+}
+if (!sdk) {
+  sdk = command(['--sdk', 'macosx', '--show-sdk-path']);
+  process.env.SDKROOT = sdk;
+}
 const toolchain = {
   compiler: command(['clang++', '--version']), sdk, sdkVersion: command(['--show-sdk-version']),
   developerDir: process.env.DEVELOPER_DIR || '', arch: process.arch, node: process.version,
