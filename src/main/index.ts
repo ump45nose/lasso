@@ -1991,6 +1991,8 @@ async function boot() {
     }
   );
 
+  setImmediate(() => screenshots.warmEditor());
+
   let recordingTrayState: string | undefined;
   recording = new RecordingManager({
     settings: () => state.settings.screenshot.recording,

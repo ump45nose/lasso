@@ -38,7 +38,12 @@ export class AnnotationEditor {
   private restoring = false;
   private disposed = false;
   private start: { x: number; y: number } | null = null;
-  private draft: Mark | null = null;
+  private readonly inputHost = document.createElement('div');
+  private displayScale = 1;
+  private readonly accent = getComputedStyle(document.documentElement).getPropertyValue('--clay').trim();
+  private dragBase: HTMLCanvasElement | null = null;
+  private gestureChanged = false;
+  private textBeforeEdit = '';
   private cropDraft: CaptureRect | null = null;
   private number = 1;
   private objectClipboard: Record<string, unknown>[] | null = null;
@@ -65,10 +70,12 @@ export class AnnotationEditor {
     return [a,b,k,d,r.x+this.outputSize.width/2-a*(r.x+r.width/2)-k*(r.y+r.height/2),r.y+this.outputSize.height/2-b*(r.x+r.width/2)-d*(r.y+r.height/2)];
   }
   get viewSize(){return {width:Math.max(this.source.width,this.displayCrop.x+this.displayCrop.width),height:Math.max(this.source.height,this.displayCrop.y+this.displayCrop.height)};}
-  get filter(){return `grayscale(${this.effects.grayscale?1:0}) brightness(${this.effects.brightness}%)`;}
+  get filter(){return !this.effects.grayscale&&this.effects.brightness===100?'':`grayscale(${this.effects.grayscale?1:0}) brightness(${this.effects.brightness}%)`;}
   adjust(patch:Partial<typeof this.effects>){this.invalidate();this.effects={...this.effects,...patch};this.syncView();this.commit();}
   private syncView(){
-    this.canvas.setDimensions(this.viewSize);this.canvas.setViewportTransform(this.matrix);
+    const size=this.viewSize;
+    if(this.canvas.width!==size.width||this.canvas.height!==size.height)this.canvas.setDimensions(size);
+    this.canvas.setViewportTransform(this.matrix);
     this.source.style.width=`${this.source.width}px`;this.source.style.height=`${this.source.height}px`;this.source.style.transformOrigin='0 0';this.source.style.transform=`matrix(${this.matrix.join(',')})`;this.source.style.filter=this.filter;
     this.canvas.wrapperEl.style.filter=this.filter;
     const path=(points:{x:number;y:number}[][])=>`path('${points.map(p=>'M '+p.map(v=>`${v.x} ${v.y}`).join(' L ')+' Z').join(' ')}')`;
@@ -92,23 +99,67 @@ export class AnnotationEditor {
     wrapper.style.position='absolute';wrapper.style.left='0';wrapper.style.top='0';
     source.classList.add('editor-source');source.setAttribute('aria-hidden','true');
     wrapper.parentElement?.insertBefore(source,wrapper);
-    this.canvas.on('mouse:down',e=>{if(!('button' in e.e)||e.e.button===0)this.down(e.scenePoint,e.target);});
+    this.inputHost.className='ed-text-input-host';
+    document.body.appendChild(this.inputHost);
+    const upper=this.canvas.upperCanvasEl;
+    upper.addEventListener('mousedown',e=>{
+      // Prevent Blink's native drag/selection hit-test from reading back 3.5K canvases on first mousemove.
+      e.preventDefault();
+      const active=document.activeElement;
+      if(active instanceof HTMLElement&&active!==(this.canvas.getActiveObject() as IText|null)?.hiddenTextarea)active.blur();
+    },{capture:true});
+    upper.addEventListener('dragstart',e=>e.preventDefault());
+    if(this.canvas.contextTop)this.canvas.clearContext(this.canvas.contextTop);
+    let wasEditing=false;
+    this.canvas.on('mouse:down:before',e=>{
+      // Fabric deselects (and exits IText) before dispatching mouse:down.
+      wasEditing=this.isEditingText;
+      if(this.tool==='pen')this.canvas.isDrawingMode=!e.target&&!wasEditing;
+    });
+    this.canvas.on('mouse:down',e=>{
+      if(!wasEditing&&!e.target&&(!('button' in e.e)||e.e.button===0))this.down(e.scenePoint);
+    });
     this.canvas.on('mouse:move',e=>{this.shift=e.e.shiftKey;this.move(e.scenePoint);});
     this.canvas.on('mouse:up',()=>this.up());
     this.canvas.on('after:render',()=>{if(this.tool==='crop'&&this.selectionShape==='multi-rect'&&this.cropPolygons.length){const ctx=this.canvas.contextTop;ctx.save();ctx.transform(...this.matrix);ctx.strokeStyle=this.style.color;ctx.lineWidth=2;for(const polygon of this.cropPolygons){ctx.beginPath();polygon.forEach((p,i)=>i?ctx.lineTo(p.x,p.y):ctx.moveTo(p.x,p.y));ctx.closePath();ctx.stroke();}ctx.restore();}});
     this.canvas.on('mouse:dblclick',()=>{if(this.tool==='crop'&&this.selectionShape==='polygon')this.finishPolygon();});
-    this.canvas.on('path:created',({path})=>{(path as Mark).lassoTool=this.tool;this.commit();});
-    this.canvas.on('object:modified',()=>this.commit());
-    this.canvas.on('object:scaling',e=>this.constrainTransform(e));
-    this.canvas.on('object:rotating',e=>this.constrainTransform(e));
-    this.canvas.on('text:changed',()=>this.invalidate());
-    this.canvas.on('text:editing:exited',()=>this.commit());
+    this.canvas.on('path:created',({path})=>{this.decorate(path,'pen');path.setCoords();this.commit();});
+    this.canvas.on('object:modified',({target})=>{
+      if(target instanceof IText&&!target.text.trim())this.removeEmptyText(target);
+      this.commit();
+    });
+    this.canvas.on('object:moving',()=>this.beginChange());
+    for(const event of ['object:scaling','object:rotating'] as const)
+      this.canvas.on(event,e=>{this.beginChange();this.constrainTransform(e);});
+    this.canvas.on('text:editing:entered',({target})=>{this.textBeforeEdit=target.text;});
+    this.canvas.on('text:changed',()=>this.beginChange());
+    this.canvas.on('text:editing:exited',({target})=>{
+      // For changed text Fabric fires object:modified next, using target.canvas.
+      // Leave the object attached until then, even when deleting the last glyph.
+      if(target.text!==this.textBeforeEdit)return;
+      if(!target.text.trim())this.removeEmptyText(target);
+      if(this.gestureChanged)this.commit();
+    });
     if(selected)for(const event of ['selection:created','selection:updated','selection:cleared'] as const)this.canvas.on(event,selected);
     this.save(); this.setTool(this.tool); this.canvas.requestRenderAll();
   }
+  private removeEmptyText(text:IText){
+    this.canvas.remove(text);
+    this.canvas.requestRenderAll();
+  }
+  private beginChange(){
+    if(this.gestureChanged)return;
+    this.gestureChanged=true;
+    this.invalidate();
+  }
+  private cancelChange(){
+    if(!this.gestureChanged)return;
+    this.gestureChanged=false;
+    this.changed();
+  }
   get canUndo(){return this.cursor>0&&!this.restoring;}
   get canRedo(){return this.cursor<this.history.length-1&&!this.restoring;}
-  get canSuspend(){return !this.restoring&&!this.start&&!this.draft&&!this.cropDraft&&!this.isEditingText;}
+  get canSuspend(){return !this.restoring&&!this.gestureChanged&&!this.start&&!this.cropDraft&&!this.isEditingText;}
   get count(){return this.canvas.getObjects().length;}
   get hasSelection(){return this.canvas.getActiveObjects().length>0;}
   get hasCopiedObjects(){return Boolean(this.objectClipboard);}
@@ -122,20 +173,22 @@ export class AnnotationEditor {
       this.setTool(this.tool);this.save();this.canvas.requestRenderAll();
     }finally{this.restoring=false;}
   }
-  checkpoint(): Pick<EditorCheckpoint, 'history' | 'cursor' | 'tool' | 'style' | 'objectClipboard'> {
-    return { history: [...this.history], cursor: this.cursor, tool: this.tool, style: {...this.style}, objectClipboard: this.objectClipboard };
+  checkpoint(): Pick<EditorCheckpoint, 'history' | 'cursor' | 'tool' | 'style' | 'objectClipboard' | 'selectionShape' | 'multiBounds'> {
+    return { history: [...this.history], cursor: this.cursor, tool: this.tool, style: {...this.style}, objectClipboard: this.objectClipboard, selectionShape: this.selectionShape, multiBounds: this.multiBounds ? {...this.multiBounds} : null };
   }
   async restoreCheckpoint(checkpoint: EditorCheckpoint) {
     await this.load(JSON.parse(checkpoint.history[checkpoint.cursor]) as Snapshot);
     this.history = [...checkpoint.history]; this.cursor = checkpoint.cursor;
     this.style = {...this.style,...checkpoint.style}; this.objectClipboard = checkpoint.objectClipboard;
+    if (checkpoint.selectionShape) this.selectionShape = checkpoint.selectionShape;
+    this.multiBounds = checkpoint.multiBounds ? {...checkpoint.multiBounds} : null;
     this.setTool(checkpoint.tool as Tool);
   }
   get isEditingText(){return this.canvas.getActiveObject() instanceof IText && (this.canvas.getActiveObject() as IText).isEditing;}
   get selectedTextBackground(){const text=this.canvas.getActiveObjects().find(o=>o instanceof IText);return text?Boolean(text.backgroundColor):null;}
   get privacy(){return this.canvas.getObjects().filter(o=>['redact','mosaic','blur','inpaint'].includes((o as Mark).lassoTool||'')).map(o=>{const r=o.getBoundingRect();return {x:r.left,y:r.top,width:r.width,height:r.height};});}
   /** Warm the flattened pixels after the tool changes, so the first loupe move does not composite. */
-  prepareSample(){if(this.disposed||this.sampled)return;const raw=this.compose(),canvas=document.createElement('canvas');canvas.width=raw.width;canvas.height=raw.height;const ctx=canvas.getContext('2d')!;ctx.filter=this.filter;ctx.drawImage(raw,0,0);this.sampled=canvas;}
+  prepareSample(){if(this.disposed||this.sampled)return;const raw=this.compose(),canvas=document.createElement('canvas');canvas.width=raw.width;canvas.height=raw.height;const ctx=canvas.getContext('2d')!;ctx.filter=this.filter||'none';ctx.drawImage(raw,0,0);this.sampled=canvas;}
   sample(x:number,y:number,magnification=8){
     const point=util.transformPoint({x,y},util.invertTransform(this.matrix));x=Math.floor(point.x);y=Math.floor(point.y);if(x<this.crop.x||y<this.crop.y||x>=this.crop.x+this.crop.width||y>=this.crop.y+this.crop.height)return null;
     this.prepareSample();const flat=this.sampled!,sx=x-this.crop.x,sy=y-this.crop.y,pixel=flat.getContext('2d')!.getImageData(sx,sy,1,1).data,side=Math.round(120/magnification);
@@ -144,16 +197,46 @@ export class AnnotationEditor {
     const [r,g,b]=[pixel[0],pixel[1],pixel[2]].map(v=>v/255),max=Math.max(r,g,b),min=Math.min(r,g,b),d=max-min,l=(max+min)/2,h=d?((max===r?(g-b)/d+(g<b?6:0):max===g?(b-r)/d+2:(r-g)/d+4)*60):0,s=d?d/(1-Math.abs(2*l-1)):0;
     return {color:'#'+[pixel[0],pixel[1],pixel[2]].map(v=>v.toString(16).padStart(2,'0')).join(''),rgb:`rgb(${pixel[0]}, ${pixel[1]}, ${pixel[2]})`,hsl:`hsl(${Math.round(h)}, ${Math.round(s*100)}%, ${Math.round(l*100)}%)`,image:loupe,x,y};
   }
-  private decorate(o: Mark, tool: Tool | undefined){o.lassoTool=tool;o.set({borderColor:'#bd7658',cornerColor:'#bd7658',cornerStrokeColor:'#fff',transparentCorners:false,cornerSize:10});return o;}
+  private sizeControls(o:FabricObject){
+    const unit=1/this.displayScale;
+    o.set({cornerSize:10*unit,touchCornerSize:24*unit,padding:8*unit,borderScaleFactor:unit});
+    o.setCoords();
+  }
+  setDisplayScale(scale:number){
+    this.displayScale=scale;
+    this.canvas.setTargetFindTolerance(Math.round(8/scale));
+    for(const o of this.canvas.getObjects())this.sizeControls(o);
+    this.canvas.requestRenderAll();
+  }
+  private decorate(o: Mark, tool: Tool | undefined){
+    o.lassoTool=tool;
+    const interactive=!this.canvas.skipTargetFind;
+    o.set({borderColor:this.accent,cornerColor:this.accent,cornerStrokeColor:'#fff',transparentCorners:false,
+      selectable:interactive,evented:interactive,perPixelTargetFind:['rectangle','ellipse','arrow','line','spotlight','pen'].includes(tool??'')});
+    this.sizeControls(o);
+    if(o instanceof IText){
+      o.hiddenTextareaContainer=this.inputHost;
+      // Fabric includes the page offset, but misses the CSS scale on .editor-pixels.
+      const position=o._calcTextareaPosition.bind(o);
+      o._calcTextareaPosition=()=>{
+        const p=position(),upper=this.canvas.upperCanvasEl,rect=upper.getBoundingClientRect();
+        const offset=this.canvas._offset;
+        const left=rect.left+(parseFloat(p.left)-offset.left)*rect.width/upper.clientWidth;
+        const top=rect.top+(parseFloat(p.top)-offset.top)*rect.height/upper.clientHeight;
+        return {...p,left:Math.max(0,Math.min(innerWidth-2,left))+'px',top:Math.max(0,Math.min(innerHeight-2,top))+'px'};
+      };
+    }
+    return o;
+  }
   setTool(tool: Tool){
     if(this.tool==='crop'&&this.selectionShape==='polygon'&&this.vertices.length)this.finishPolygon();
     if(this.start)this.up();
-    this.clearPreview();
+    this.clearPreview();this.dragBase=null;
     if(this.isEditingText)(this.canvas.getActiveObject() as IText).exitEditing();
-    this.tool=tool;this.canvas.discardActiveObject();this.canvas.selection=tool==='select';this.canvas.skipTargetFind=tool!=='select';
+    this.tool=tool;this.canvas.discardActiveObject();this.canvas.selection=tool==='select';this.canvas.skipTargetFind=['text-select','crop','picker'].includes(tool);
     this.canvas.isDrawingMode=tool==='pen';
     if(this.canvas.isDrawingMode){const brush=new PencilBrush(this.canvas);brush.color=this.style.color;brush.width=this.style.width;this.canvas.freeDrawingBrush=brush;}
-    for(const o of this.canvas.getObjects())o.set({selectable:tool==='select',evented:tool==='select'});
+    for(const o of this.canvas.getObjects())o.set({selectable:!this.canvas.skipTargetFind,evented:!this.canvas.skipTargetFind});
     this.canvas.defaultCursor=tool==='select'?'default':'crosshair';this.syncView();
   }
   setStyle(style: Style, properties: (keyof Style)[]=Object.keys(style) as (keyof Style)[]){
@@ -172,25 +255,33 @@ export class AnnotationEditor {
       else {if(properties.includes('color'))o.set({stroke:style.color});if(properties.includes('width'))o.set({strokeWidth:style.width});}
       o.setCoords();
     };
-    if(active.length){this.invalidate();active.forEach(o=>paint(o));this.canvas.requestRenderAll();this.commit();}
+    if(active.length){
+      active.forEach(paint);
+      this.canvas.requestRenderAll();
+      if(this.isEditingText){
+        // A style change belongs to the same edit, never save an empty draft.
+        this.beginChange();
+        return;
+      }
+      this.invalidate();this.commit();
+    }
   }
   private point(p:{x:number;y:number}){const r=this.tool==='crop'&&this.selectionShape==='multi-rect'&&this.multiBounds?this.multiBounds:this.crop;return {x:Math.max(r.x,Math.min(r.x+r.width,p.x)),y:Math.max(r.y,Math.min(r.y+r.height,p.y))};}
-  private down(p:{x:number;y:number},target?: FabricObject){
-    if(this.restoring)return;
-    if(this.tool==='select'){if(target)this.invalidate();return;}
-    if(this.tool==='text-select'||this.tool==='picker'||this.tool==='watermark'||this.tool==='auto-mosaic')return;
-    const point=this.point(p);this.invalidate();
-    if(this.tool==='pen')return;
+  private down(p:{x:number;y:number}){
+    if(this.restoring||['select','text-select','picker','watermark','auto-mosaic'].includes(this.tool))return;
+    const point=this.point(p);
+    if(this.tool==='pen'){this.beginChange();return;}
     if(this.tool==='text'){
-      const text=new IText('输入文字',{left:point.x,top:point.y,originX:'left',originY:'top',fill:this.style.color,fontSize:this.style.fontSize,backgroundColor:textBackground(this.style),fontFamily:'-apple-system, PingFang SC, sans-serif'});
-      this.canvas.add(this.decorate(text,'text'));this.setTool('select');this.canvas.setActiveObject(text);text.enterEditing();text.selectAll();this.canvas.requestRenderAll();return;
+      const text=new IText('',{left:point.x,top:point.y,originX:'left',originY:'top',fill:this.style.color,fontSize:this.style.fontSize,backgroundColor:textBackground(this.style),fontFamily:getComputedStyle(this.source).fontFamily});
+      this.canvas.add(this.decorate(text,'text'));this.canvas.setActiveObject(text);text.enterEditing();this.canvas.requestRenderAll();return;
     }
     if(this.tool==='number'){
+      this.beginChange();
       const radius=this.style.fontSize*.7;
       const circle=this.decorate(new Circle({radius,fill:this.style.color,originX:'center',originY:'center'}),'number');
       const text=new FabricText(String(this.number++),{fontSize:this.style.fontSize,fill:'#fff',fontFamily:'sans-serif',originX:'center',originY:'center'});
       const group=new Group([circle,text],{left:point.x,top:point.y,originX:'center',originY:'center'});
-      this.canvas.add(this.decorate(group,'number'));this.commit();this.canvas.requestRenderAll();return;
+      this.canvas.add(this.decorate(group,'number'));this.canvas.setActiveObject(group);this.commit();this.canvas.requestRenderAll();return;
     }
     if(this.tool==='crop'&&this.selectionShape!=='rect'){if(!this.vertices.length)this.selectionBounds=this.multiBounds??{...this.crop};if(this.selectionShape==='polygon'){this.vertices.push(point);this.start=this.vertices[0];return;}this.vertices=[point];}
     this.start=point;
@@ -201,12 +292,15 @@ export class AnnotationEditor {
     this.pointer=p;
     let end=this.point(p);
     if(this.shift&&['rectangle','ellipse','line','arrow'].includes(this.tool))end=constrainedEnd(this.start,end,this.crop,['line','arrow'].includes(this.tool)?'angle':'square');
+    if(!this.gestureChanged&&Math.hypot(end.x-this.start.x,end.y-this.start.y)<2)return;
     if(this.tool==='crop'){
+      if(this.selectionShape!=='polygon')this.beginChange();
       if(this.selectionShape==='freehand'){this.vertices.push(end);this.previewPolygon();return;}
       if(this.selectionShape==='polygon'){this.previewPolygon(end);return;}
       const r=box(this.start,end);this.cropDraft=r;this.preview(r);return;
     }
     if(!shapeTools.has(this.tool))return;
+    this.beginChange();
     this.gestureEnd=end;
     if(this.previewFrame)return;
     this.previewFrame=requestAnimationFrame(()=>{this.previewFrame=0;if(this.start&&this.gestureEnd)this.paintPreview(this.gestureEnd);});
@@ -234,21 +328,30 @@ export class AnnotationEditor {
   }
   private up(){
     if(this.previewFrame){cancelAnimationFrame(this.previewFrame);this.previewFrame=0;}
-    if(!this.start){if(this.tool==='select'||this.tool==='pen')this.commit();return;}
+    if(!this.start){
+      if(this.tool==='pen'&&this.canvas.isDrawingMode)this.cancelChange();
+      return;
+    }
     if(this.tool==='crop'&&this.selectionShape==='polygon')return;
     const start=this.start,end=this.gestureEnd??this.pointer??start;
     this.start=null;this.pointer=null;this.gestureEnd=null;this.clearPreview();
     if(this.tool==='crop'&&this.selectionShape==='freehand'){this.finishPolygon();return;}
-    if(this.tool==='crop'&&this.selectionShape==='multi-rect'){const r=this.cropDraft;this.cropDraft=null;this.preview(null);if(r&&r.width>=2&&r.height>=2){this.cropPolygons.push([{x:r.x,y:r.y},{x:r.x+r.width,y:r.y},{x:r.x+r.width,y:r.y+r.height},{x:r.x,y:r.y+r.height}]);this.finishMaskedCrop();}else this.changed();return;}
-    if(this.tool==='crop'){this.cropPolygons=[];this.multiBounds=null;const r=this.cropDraft;this.cropDraft=null;this.preview(null);if(r&&r.width>=2&&r.height>=2)this.applyCrop(r);else this.changed();return;}
-    if(!shapeTools.has(this.tool)){this.changed();return;}
-    if(Math.hypot(end.x-start.x,end.y-start.y)<2){this.changed();return;}
-    this.commitShape(start,end);
+    if(this.tool==='crop'&&this.selectionShape==='multi-rect'){const r=this.cropDraft;this.cropDraft=null;this.preview(null);if(r&&r.width>=2&&r.height>=2){this.cropPolygons.push([{x:r.x,y:r.y},{x:r.x+r.width,y:r.y},{x:r.x+r.width,y:r.y+r.height},{x:r.x,y:r.y+r.height}]);this.finishMaskedCrop();}else this.cancelChange();return;}
+    if(this.tool==='crop'){
+      const r=this.cropDraft;this.cropDraft=null;this.preview(null);
+      if(r&&r.width>=2&&r.height>=2){this.cropPolygons=[];this.multiBounds=null;this.applyCrop(r);}
+      else this.cancelChange();
+      return;
+    }
+    try{
+      if(!shapeTools.has(this.tool)||Math.hypot(end.x-start.x,end.y-start.y)<2){this.cancelChange();return;}
+      this.commitShape(start,end);
+    }finally{this.dragBase=null;}
   }
   private commitShape(start:{x:number;y:number},end:{x:number;y:number}){
     const r=box(start,end);
-    if(!['line','arrow'].includes(this.tool)&&(r.width<2||r.height<2)){this.changed();return;}
-    const options={originX:'left' as const,originY:'top' as const,fill:'transparent',stroke:this.style.color,strokeWidth:this.style.width,selectable:false,evented:false};
+    if(!['line','arrow'].includes(this.tool)&&(r.width<2||r.height<2)){this.cancelChange();return;}
+    const options={originX:'left' as const,originY:'top' as const,fill:'transparent',stroke:this.style.color,strokeWidth:this.style.width};
     let o:FabricObject;
     if(this.tool==='line')o=new Line([start.x,start.y,end.x,end.y],options);
     else if(this.tool==='arrow'){
@@ -262,24 +365,28 @@ export class AnnotationEditor {
     else if(this.tool==='redact')o=new Rect({...options,left:r.x,top:r.y,width:r.width,height:r.height,fill:'#171717',strokeWidth:0});
     else o=new Rect({...options,left:r.x,top:r.y,width:r.width,height:r.height});
     this.decorate(o,this.tool);const bounds=o.getBoundingRect();
-    if(bounds.width<2||bounds.height<2){o.dispose();this.changed();return;}
-    this.canvas.add(o);o.setCoords();this.commit();this.canvas.requestRenderAll();
+    if(bounds.width<2||bounds.height<2){o.dispose();this.cancelChange();return;}
+    this.canvas.add(o);o.setCoords();this.canvas.setActiveObject(o);this.commit();this.canvas.requestRenderAll();
   }
   private pixelEffect(region:CaptureRect,tool:'mosaic'|'blur'){
-    const raw=this.compose(region),pixels=document.createElement('canvas');pixels.width=region.width;pixels.height=region.height;const ctx=pixels.getContext('2d')!;
+    const base=this.dragBase??=this.compose();
+    const {width,height}=region,x=region.x-this.crop.x,y=region.y-this.crop.y;
+    const pixels=document.createElement('canvas');pixels.width=region.width;pixels.height=region.height;const ctx=pixels.getContext('2d')!;
     if(tool==='mosaic'){
-      const small=document.createElement('canvas');small.width=Math.max(1,Math.ceil(raw.width/this.style.mosaicSize));small.height=Math.max(1,Math.ceil(raw.height/this.style.mosaicSize));
-      small.getContext('2d')!.drawImage(raw,0,0,small.width,small.height);ctx.imageSmoothingEnabled=false;ctx.drawImage(small,0,0,pixels.width,pixels.height);
+      const small=document.createElement('canvas');small.width=Math.max(1,Math.ceil(width/this.style.mosaicSize));small.height=Math.max(1,Math.ceil(height/this.style.mosaicSize));
+      small.getContext('2d')!.drawImage(base,x,y,width,height,0,0,small.width,small.height);ctx.imageSmoothingEnabled=false;ctx.drawImage(small,0,0,pixels.width,pixels.height);
     }else{
       // Fill the edges before blurring so the mask stays fully opaque.
       const padding=Math.ceil(this.style.blurRadius*1.5);
-      ctx.drawImage(raw,0,0);ctx.filter=`blur(${this.style.blurRadius}px)`;ctx.drawImage(raw,-padding,-padding,raw.width+padding*2,raw.height+padding*2);
+      ctx.drawImage(base,x,y,width,height,0,0,width,height);
+      ctx.filter=`blur(${this.style.blurRadius}px)`;
+      ctx.drawImage(base,x,y,width,height,-padding,-padding,width+padding*2,height+padding*2);
     }
     return pixels;
   }
   private previewPolygon(end?:{x:number;y:number}){const ctx=this.canvas.contextTop;this.canvas.clearContext(ctx);ctx.save();ctx.transform(...this.matrix);ctx.strokeStyle=this.style.color;ctx.lineWidth=2;ctx.beginPath();[...this.vertices,...(end?[end]:[])].forEach((p,i)=>i?ctx.lineTo(p.x,p.y):ctx.moveTo(p.x,p.y));ctx.stroke();ctx.restore();}
-  finishPolygon(){this.start=null;this.pointer=null;this.gestureEnd=null;this.clearPreview();const vertices=this.vertices;this.vertices=[];if(vertices.length<3){this.changed();return;}this.cropPolygons=[vertices];this.finishMaskedCrop();}
-  private finishMaskedCrop(){const points=this.cropPolygons.flat(),xs=points.map(p=>p.x),ys=points.map(p=>p.y);if(Math.max(...xs)-Math.min(...xs)<2||Math.max(...ys)-Math.min(...ys)<2){this.cropPolygons=[];this.changed();return;}this.multiBounds=this.selectionBounds;this.applyCrop({x:Math.floor(Math.min(...xs)),y:Math.floor(Math.min(...ys)),width:Math.ceil(Math.max(...xs))-Math.floor(Math.min(...xs)),height:Math.ceil(Math.max(...ys))-Math.floor(Math.min(...ys))});}
+  finishPolygon(){this.start=null;this.pointer=null;this.gestureEnd=null;this.clearPreview();const vertices=this.vertices;this.vertices=[];if(vertices.length<3){this.cancelChange();return;}this.cropPolygons=[vertices];this.finishMaskedCrop();}
+  private finishMaskedCrop(){const points=this.cropPolygons.flat(),xs=points.map(p=>p.x),ys=points.map(p=>p.y);if(Math.max(...xs)-Math.min(...xs)<2||Math.max(...ys)-Math.min(...ys)<2){this.cropPolygons=[];this.cancelChange();return;}this.multiBounds=this.selectionBounds;this.applyCrop({x:Math.floor(Math.min(...xs)),y:Math.floor(Math.min(...ys)),width:Math.ceil(Math.max(...xs))-Math.floor(Math.min(...xs)),height:Math.ceil(Math.max(...ys))-Math.floor(Math.min(...ys))});}
   setSelectionShape(shape:typeof this.selectionShape){if(this.selectionShape==='polygon')this.finishPolygon();else if(this.start)this.up();this.selectionShape=shape;this.vertices=[];this.multiBounds=null;this.cropPolygons=[];this.syncView();this.commit();}
   watermark(text:string,opacity:number){
     if(!text.trim())return;this.invalidate();const r=this.crop,marks:FabricText[]=[];
@@ -354,7 +461,7 @@ export class AnnotationEditor {
     while(this.history.length>40||(this.history.length>1&&this.history.reduce((n,s)=>n+s.length,0)>16_000_000))this.history.shift();
     this.cursor=this.history.length-1;
   }
-  private commit(){if(this.restoring||this.disposed)return;this.flat=null;this.sampled=null;this.save();this.changed();}
+  private commit(){this.gestureChanged=false;if(this.restoring||this.disposed)return;this.flat=null;this.sampled=null;this.save();this.changed();}
   async restore(delta:number){
     const next=this.cursor+delta;if(this.restoring||next<0||next>=this.history.length)return;
     this.flat=null;this.sampled=null;this.restoring=true;this.invalidate();
@@ -375,17 +482,19 @@ export class AnnotationEditor {
   private composed(){
     if(this.flat)return this.flat;
     const raw=this.compose(),canvas=document.createElement('canvas');Object.assign(canvas,this.outputSize);const ctx=canvas.getContext('2d')!,m=this.matrix;
-    ctx.filter=this.filter;ctx.setTransform(m[0],m[1],m[2],m[3],m[4]-this.crop.x,m[5]-this.crop.y);ctx.drawImage(raw,this.crop.x,this.crop.y);return this.flat=canvas;
+    ctx.filter=this.filter||'none';ctx.setTransform(m[0],m[1],m[2],m[3],m[4]-this.crop.x,m[5]-this.crop.y);ctx.drawImage(raw,this.crop.x,this.crop.y);return this.flat=canvas;
   }
   bitmap(){
     if(this.restoring||this.start||this.isEditingText)throw new Error('请先完成当前编辑。');
     const flat=this.composed();return new Uint8Array(flat.getContext('2d')!.getImageData(0,0,flat.width,flat.height).data);
   }
   async pixels(transformed=true){
-    if(this.restoring||this.start||this.isEditingText)throw new Error('请先完成当前编辑。');
+    // OCR may read the unchanged canvas while a click or an empty text insertion
+    // is pending. The first real change invalidates that request.
+    if(this.restoring||this.gestureChanged||(transformed&&(this.start||this.isEditingText)))throw new Error('请先完成当前编辑。');
     const flat=transformed?this.composed():this.compose();
     const blob=await new Promise<Blob>((resolve,reject)=>flat.toBlob(b=>b?resolve(b):reject(Error('图片合成失败')),'image/png'));
     return new Uint8Array(await blob.arrayBuffer());
   }
-  dispose(){this.disposed=true;this.flat=null;this.sampled=null;this.clearPreview();this.objectClipboard=null;this.source.remove();void this.canvas.dispose().then(()=>{this.source.width=this.source.height=0;});this.history=[];}
+  dispose(){this.disposed=true;this.inputHost.remove();this.dragBase=null;this.flat=null;this.sampled=null;this.clearPreview();this.objectClipboard=null;this.source.remove();void this.canvas.dispose().then(()=>{this.source.width=this.source.height=0;});this.history=[];}
 }

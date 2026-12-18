@@ -1,4 +1,6 @@
 /* B8 Screenshot Editor & Region Controls. Ink capsules + Single Solid Clay CTA ("复制"). Uses tokens.css strictly. */
+html:has(.ed), body:has(.ed) { overflow: hidden; overscroll-behavior: none; }
+.ed-text-input-host { position: fixed; inset: 0; overflow: hidden; pointer-events: none; z-index: -1; }
 .ed { position: fixed; inset: 0; overflow: hidden; user-select: none; color: var(--ink); font-family: var(--font-ui); font-size: 13px; }
 .ed-inline { background: var(--stage); }
 .ed-window { background: var(--desk); }
@@ -138,8 +140,10 @@
 }
 .ed-dock.up .ed-ink-menu, .ed-dock.menu-up .ed-ink-menu { top: auto; bottom: calc(100% + 8px); }
 .ed-ai-menu { min-width: 268px; }
-.ed-recognize-menu { min-width: 248px; }
+.ed-recognize-menu { width: 264px; overflow-y: auto; }
+.ed-recognize-menu > * { flex-shrink: 0; }
 .ed-mh { font-size: 11px; color: rgba(250, 249, 245, 0.5); padding: 6px 9px 3px; white-space: nowrap; }
+.ed-recognize-menu .ed-mh { white-space: normal; }
 .ed-msep { height: 1px; background: rgba(250, 249, 245, 0.1); margin: 4px 6px; }
 .ed-mi {
   width: 100%;
@@ -159,8 +163,8 @@
 }
 .ed-mi svg { color: rgba(250, 249, 245, 0.72); }
 .ed-mi-r { margin-left: auto; font-size: 11.5px; color: rgba(250, 249, 245, 0.5); }
-.ed-mi:hover, .ed-mi.active { background: var(--clay); color: #FFFFFF; }
-.ed-mi:hover svg, .ed-mi:hover .ed-mi-r, .ed-mi.active svg, .ed-mi.active .ed-mi-r { color: #FFFFFF; }
+.ed-mi:hover:not(:disabled), .ed-mi.active { background: var(--clay); color: #FFFFFF; }
+.ed-mi:hover:not(:disabled) svg, .ed-mi:hover:not(:disabled) .ed-mi-r, .ed-mi.active svg, .ed-mi.active .ed-mi-r { color: #FFFFFF; }
 
 .ed-menu-pad { padding: 4px 8px 6px; display: flex; flex-direction: column; gap: 8px; }
 .ed-menu-toggle { display: flex; align-items: center; justify-content: space-between; font-size: 12.5px; color: rgba(250, 249, 245, 0.82); }

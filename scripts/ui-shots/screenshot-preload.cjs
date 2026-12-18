@@ -1,6 +1,7 @@
 // Fixture stand-in for capture-preload: serves component states and fixed OCR locally.
 const { contextBridge, ipcRenderer } = require('electron');
 const done = async () => ({ error: null });
+let checkpoint, copiedText;
 contextBridge.exposeInMainWorld('screenshot', {
   updateRegion: r => ipcRenderer.invoke('ui-shots:region', r),
   lastRegion: async () => null,
@@ -29,7 +30,11 @@ contextBridge.exposeInMainWorld('screenshot', {
     ipcRenderer.on('ui-shots:changed', listener);
     return () => ipcRenderer.removeListener('ui-shots:changed', listener);
   },
-  onSuspend: () => () => {},
+  onSuspend: read => {
+    checkpoint = read;
+    return () => { checkpoint = undefined; };
+  },
+  checkpoint: () => checkpoint?.(),
   action: action => ipcRenderer.invoke('ui-shots:screenshot-action', action),
   scrollAction: request => ipcRenderer.invoke('ui-shots:scroll-action', request),
   analyze: request => ipcRenderer.invoke('ui-shots:analyze', request),
@@ -42,7 +47,8 @@ contextBridge.exposeInMainWorld('screenshot', {
   invalidateOCR: () => {},
   export: (frame, action, format, contentMode, presetId) => ipcRenderer.invoke('ui-shots:export', frame, action, format, contentMode, presetId),
   saveAnnotationMemory: async () => {},
-  copyText: done,
+  copyText: async ({ text }) => { copiedText = text; },
+  copiedText: () => copiedText,
   sendText: done,
   fastText: done,
   translateText: done,

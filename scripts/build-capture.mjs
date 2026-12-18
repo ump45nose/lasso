@@ -37,7 +37,7 @@ const modules = {
   'app-icons': ['Cocoa'],
   'file-services': ['Cocoa'],
   'capture-ax': ['Cocoa', 'ApplicationServices', 'QuartzCore', 'Carbon'],
-  'capture-vision': ['Cocoa', 'Vision', 'ImageIO', 'CoreImage'],
+  'capture-vision': ['Cocoa', 'Vision', 'ImageIO', 'CoreImage', 'CoreML', 'CoreText'],
   'capture-native': ['Cocoa', 'ScreenCaptureKit', 'QuartzCore', 'CoreText', 'CoreImage', 'CoreMedia', 'CoreVideo'],
   'recording-media': ['Cocoa', 'ScreenCaptureKit', 'AVFoundation', 'CoreMedia', 'CoreVideo', 'AudioToolbox'],
 };

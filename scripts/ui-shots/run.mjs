@@ -1200,6 +1200,11 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
         H = 580;
       const sel = { x: 180, y: 68, width: 620, height: 320 };
       const shellSettings = (await page(m, 'window.desktop.getState()')).settings;
+      const shell = find('screenshot');
+      if (Object.values(shellSettings.screenshot.actions).some(action => action.show) &&
+          (!shell || shell.isVisible() || await page(shell, `Boolean(document.querySelector('.ed, canvas'))`))) {
+        throw Error('B8 editor should prewarm a hidden window without retaining pixels');
+      }
       const fullArt = artImage.resize({ width: W, height: H }).toDataURL();
       const shotState = {
         id: 'v4-shot-1',
@@ -1243,7 +1248,9 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
       ipcMain.handle('ui-shots:state', () => shotState);
       ipcMain.removeHandler('ui-shots:pixels');
       ipcMain.handle('ui-shots:pixels', (_e, id) => {
-        const img = global.uiShots.nativeImage.createFromDataURL(id === 'fixture-backdrop' ? shotState.backdrop : shotState.image);
+        const img = id === 'fixture-retina'
+          ? artImage.resize({ width: sel.width * 2, height: sel.height * 2 })
+          : global.uiShots.nativeImage.createFromDataURL(id === 'fixture-backdrop' ? shotState.backdrop : shotState.image);
         const size = img.getSize();
         const data = img.toBitmap();
         for (let i = 0; i < data.length; i += 4) {
@@ -1305,13 +1312,13 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
       await wait(200);
 
       // B8B: Switch to clean confirmed selection (2-row compact editor)
-      sw.webContents.send('ui-shots:changed', { ...shotState, editId: 'v4-edit-2', editableRegion: undefined, imageFrame: 'fixture-image', backdropFrame: 'fixture-backdrop' });
+      sw.webContents.send('ui-shots:changed', { ...shotState, editId: 'v4-edit-2', annotationMemory: { ...shotState.annotationMemory, lastTool: 'rectangle' }, editableRegion: undefined, imageFrame: 'fixture-image', backdropFrame: 'fixture-backdrop' });
       await ready(sw, `Boolean(document.querySelector('.cap-size'))`);
       await wait(350);
       if (!(await page(sw, `(() => {
         const out = document.querySelector('[role="toolbar"][aria-label="输出"]');
         const first = out?.querySelector('button');
-        return Boolean(first?.textContent.includes('复制') && !document.querySelector('[role="toolbar"][aria-label="标注工具"]') && document.querySelector('[aria-label="标注工具"][aria-expanded="false"]'));
+        return Boolean(document.querySelector('.editor-text-layer.enabled') && first?.textContent.includes('复制') && !document.querySelector('[role="toolbar"][aria-label="标注工具"]') && document.querySelector('[aria-label="标注工具"][aria-expanded="false"]'));
       })()`))) throw Error('B8B Editor must lead with 复制 and keep annotation tools folded');
       names.push(await save(sw, 'v4-b8b-editor'));
 
@@ -1331,6 +1338,29 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
       names.push(await save(sw, 'v4-b8c-editor-effects'));
       await page(sw, `[...document.querySelectorAll('.ed-bar button')].find(b => b.textContent.includes('更多特效'))?.click()`);
       await wait(200);
+
+      // Return from a remembered drawing tool through the local OCR menu.
+      await ready(sw, `Boolean(document.querySelector('[aria-label="矩形"][aria-pressed="true"]'))`);
+      await ready(sw, `Boolean(document.querySelector('.editor-text-line'))`);
+      await page(sw, `document.querySelector('[aria-label="文字识别与智能提取"]').click()`);
+      await wait(300);
+      if (!(await page(sw, `(() => {
+        const menu = document.querySelector('.ed-recognize-menu');
+        const bounds = menu.getBoundingClientRect();
+        return bounds.top >= 0 && bounds.bottom <= innerHeight && bounds.left >= 0 && bounds.right <= innerWidth &&
+          ['复制全部文字', '图上拖选文字'].every(label => [...menu.querySelectorAll('button')].some(b => b.textContent === label && !b.disabled));
+      })()`))) throw Error('B8B local OCR actions must be visible and enabled');
+      names.push(await save(sw, 'v4-b8b-editor-recognize'));
+      const localAction = label => page(sw, `[...document.querySelectorAll('.ed-recognize-menu button')].find(b => b.textContent === '${label}').click()`);
+      await localAction('复制全部文字');
+      await ready(sw, `window.screenshot.copiedText() === document.querySelector('.editor-text-line').textContent && !document.querySelector('.ed-recognize-menu') &&
+        document.querySelector('.ed-toast-success')?.textContent === '已复制全部识别文字'`);
+      names.push(await save(sw, 'v4-b8b-editor-copied'));
+      await ready(sw, `!document.querySelector('.ed-toast-success')`);
+      await page(sw, `document.querySelector('[aria-label="文字识别与智能提取"]').click()`);
+      await ready(sw, `Boolean(document.querySelector('.ed-recognize-menu'))`);
+      await localAction('图上拖选文字');
+      await ready(sw, `Boolean(document.querySelector('.editor-text-layer.enabled')) && !document.querySelector('.ed-recognize-menu')`);
 
       // Select OCR text on canvas to verify floating OCR action bar
       await ready(sw, `Boolean(document.querySelector('.editor-text-line'))`);
@@ -1359,6 +1389,75 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
         throw Error('OCR selection must show the recipient before sending');
       }
       names.push(await save(sw, 'v4-b8b-editor-ocr-confirm'));
+      // A 2x canvas near its lower right previously positioned the IME outside the viewport.
+      sw.webContents.send('ui-shots:changed', {
+        ...shotState, editId: 'v4-retina', editableRegion: undefined, imageFrame: 'fixture-retina', backdropFrame: 'fixture-backdrop',
+        imageCrop: { x: 0, y: 0, width: sel.width * 2, height: sel.height * 2 }, pixelScale: { x: 2, y: 2 }
+      });
+      await ready(sw, `window.screenshot.checkpoint()?.zoom === 0.5`);
+      await page(sw, `document.querySelector('button[aria-label="标注工具"]').click()`);
+      await ready(sw, `Boolean(document.querySelector('[aria-label="文字 · 点击添加"]'))`);
+      await page(sw, `document.querySelector('[aria-label="文字 · 点击添加"]').click()`);
+      const clickCanvas = async (x, y) => {
+        for (const type of ['mouseDown', 'mouseUp']) sw.webContents.sendInputEvent({ type, x, y, button: 'left', clickCount: 1 });
+        await wait(120);
+      };
+      const textX = sel.x + sel.width - 32, textY = sel.y + sel.height - 32;
+      await clickCanvas(textX, textY);
+      await ready(sw, `Boolean(document.querySelector('textarea[data-fabric]'))`);
+      if (!(await page(sw, `(() => {
+        const input = document.querySelector('textarea[data-fabric]');
+        const r = input.getBoundingClientRect(), root = document.documentElement;
+        return !input.value && root.scrollWidth <= innerWidth && root.scrollHeight <= innerHeight &&
+          Math.abs(r.x - ${textX}) < 4 && Math.abs(r.y - ${textY}) < 32 && r.x < innerWidth && r.y < innerHeight;
+      })()`))) throw Error('B8B empty text input overflowed the 2x editor');
+      await clickCanvas(sel.x + 100, sel.y + 100);
+      if (!(await page(sw, `(() => {
+        const saved = window.screenshot.checkpoint(), canvas = document.querySelector('.lower-canvas');
+        return !document.querySelector('textarea[data-fabric]') && saved?.history.length === 1 &&
+          JSON.parse(saved.history[saved.cursor]).objects.length === 0 &&
+          !canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data.some(value => value);
+      })()`))) throw Error('B8B empty text left a mark or history entry');
+      await clickCanvas(sel.x + 100, sel.y + 100);
+      await sw.webContents.insertText('标注 Lasso');
+      await clickCanvas(sel.x + 300, sel.y + 100);
+      if (!(await page(sw, `(() => {
+        const saved = window.screenshot.checkpoint();
+        return saved?.cursor === 1 && JSON.parse(saved.history[1]).objects[0]?.text === '标注 Lasso';
+      })()`))) throw Error('B8B text was not committed with one blank click');
+      await page(sw, `document.querySelector('[aria-label="撤销"]').click()`);
+      await ready(sw, `window.screenshot.checkpoint()?.cursor === 0`);
+
+      // Drawing inside a hollow shape creates a second mark. Dragging its edge moves it.
+      const dragCanvas = async (x, y, toX, toY) => {
+        sw.webContents.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: 1 });
+        sw.webContents.sendInputEvent({ type: 'mouseMove', x: toX, y: toY, modifiers: ['leftButtonDown'] });
+        sw.webContents.sendInputEvent({ type: 'mouseUp', x: toX, y: toY, button: 'left', clickCount: 1 });
+        await wait(120);
+      };
+      const marks = async () => {
+        const saved = await page(sw, 'window.screenshot.checkpoint()');
+        return JSON.parse(saved.history[saved.cursor]).objects;
+      };
+      await page(sw, `document.querySelector('[aria-label="矩形"]').click()`);
+      await dragCanvas(260, 120, 610, 290);
+      await dragCanvas(320, 170, 460, 240);
+      const beforeMove = await marks();
+      if (beforeMove.length !== 2) throw Error('B8B hollow rectangle blocked drawing inside it');
+      await dragCanvas(360, 120, 380, 120);
+      const afterMove = await marks();
+      if (afterMove.length !== 2 || afterMove[0].left <= beforeMove[0].left) throw Error('B8B rectangle edge did not move in drawing mode');
+      await ready(sw, `Boolean(document.querySelector('.editor-text-line'))`);
+      const revision = await page(sw, 'window.screenshot.checkpoint().revision');
+      await clickCanvas(360, 170);
+      await clickCanvas(700, 180);
+      if (revision !== await page(sw, 'window.screenshot.checkpoint().revision')) throw Error('B8B selection or blank click invalidated OCR');
+      await page(sw, `document.querySelector('[aria-label="文字识别与智能提取"]').click()`);
+      await ready(sw, `Boolean(document.querySelector('.ed-recognize-menu'))`);
+      await localAction('重新识别文字');
+      await ready(sw, `Boolean(document.querySelector('.editor-text-layer.enabled .editor-text-line'))`);
+      sw.webContents.send('ui-shots:changed', null);
+      await ready(sw, `!document.querySelector('.ed, .ed-text-input-host, canvas')`);
       sw.destroy();
 
       // B8D: Recording Panel (live bar + review)

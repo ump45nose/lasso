@@ -1,6 +1,6 @@
 import { RegionControls } from './RegionControls';
 import { regionPoints, resizeRegion, moveRegion } from '../../shared/region-geometry';
-import { Fragment, forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { Fragment, forwardRef, startTransition, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ArrowDownToLine,
@@ -221,7 +221,7 @@ const ColorLoupe = forwardRef<
 export function Editor({ state, source: given }: { state: ScreenshotState; source?: HTMLCanvasElement }) {
   const memory = useRef<AnnotationStyleMemory>(state.annotationMemory ?? screenshotDefaults().annotationMemory);
   const memorySave = useRef(Promise.resolve());
-  const initialTool = Object.hasOwn(toolKeys, memory.current.lastTool) ? (memory.current.lastTool as Tool) : 'text-select';
+  const initialTool = (state.checkpoint?.tool ?? 'text-select') as Tool;
   const rememberedStyle = (next: Tool): Style => ({
     ...memory.current.defaultStyle,
     ...(memory.current.rememberToolStyles ? memory.current.perTool[next] : {})
@@ -238,9 +238,9 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
 
   const [ready, setReady] = useState(false);
   const [tool, setTool] = useState<Tool>(initialTool);
-  const [annotateOpen, setAnnotateOpen] = useState(initialTool !== 'text-select' && initialTool !== 'select');
+  const [annotateOpen, setAnnotateOpen] = useState(initialTool !== 'text-select');
   useEffect(() => {
-    if (tool !== 'text-select' && tool !== 'select') setAnnotateOpen(true);
+    if (tool !== 'text-select') setAnnotateOpen(true);
   }, [tool]);
   const [style, setStyle] = useState<Style>(() => rememberedStyle(initialTool));
   const [revision, setRevision] = useState(0);
@@ -251,6 +251,12 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
   const [ocrStatus, setOCRStatus] = useState('正在识别文字…');
   const [selectedText, setSelectedText] = useState('');
   const [error, setError] = useState('');
+  const [copyNotice, setCopyNotice] = useState('');
+  useEffect(() => {
+    if (!copyNotice) return;
+    const timer = setTimeout(() => setCopyNotice(''), 1600);
+    return () => clearTimeout(timer);
+  }, [copyNotice]);
   const [busy, setBusy] = useState(false);
   const [retry, setRetry] = useState(0);
   const [format, setFormat] = useState<ScreenshotOutputFormat>(state.saveFormat ?? 'png');
@@ -265,7 +271,7 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
   const [ocrConfirm, setOcrConfirm] = useState<{ id: string; text: string } | null>(null);
   useEffect(() => { if (!ocrAiOpen) setOcrConfirm(null); }, [ocrAiOpen]);
   const [mosaicWord, setMosaicWord] = useState('');
-  const [selectionShape, setSelectionShape] = useState(settings.selectionShape);
+  const [selectionShape, setSelectionShape] = useState(state.checkpoint?.selectionShape ?? settings.selectionShape);
   const [magnifierShape, setMagnifierShape] = useState<'circle' | 'rect'>('circle');
   const [ocrMode, setOCRMode] = useState<OCRMode>('text');
   const [enhance, setEnhance] = useState(false);
@@ -287,6 +293,7 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
   const [regionPanelOpen, setRegionPanelOpen] = useState(false);
   const ocrCache = useRef<{ content: string; mode: OCRMode; enhance: boolean; lines: OCRLine[]; barcodes: BarcodeItem[] } | null>(null);
   const forceOCR = useRef(false);
+  const initialOCR = useRef(true);
   const version = useRef(state.checkpoint?.revision ?? 0);
   const mutating = useRef(false);
   const exporting = useRef(false);
@@ -313,10 +320,17 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
   const invalidate = () => {
     if (!alive.current) return;
     mutating.current = true;
-    version.current++;
+    const rev = ++version.current;
     notifyOCR();
-    clearText();
-    setOCRStatus('编辑完成后识别文字');
+    if (selection.current) clearSelection();
+    startTransition(() => {
+      if (!alive.current || version.current !== rev) return;
+      setLines(prev => (prev.length ? [] : prev));
+      setBarcodes(prev => (prev.length ? [] : prev));
+      setIntelligence(prev => (prev ? null : prev));
+      setTranslations(prev => (prev.length ? [] : prev));
+      setOCRStatus('编辑完成后识别文字');
+    });
   };
   const changed = () => {
     if (!alive.current) return;
@@ -366,7 +380,10 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
         cropWidth = given.width;
       } else {
         if (!state.imageFrame) throw Error('截图图片已失效');
-        const input = await captureCanvas(state, state.imageFrame);
+        const [input] = await Promise.all([
+          captureCanvas(state, state.imageFrame),
+          state.backdropFrame && state.backdropFrame !== state.imageFrame ? captureCanvas(state, state.backdropFrame) : null
+        ]);
         if (canceled || !canvasRef.current) return;
         const r = state.imageCrop ?? pixelRect(state.selection!, state.width, state.height, input.width, input.height);
         const full = Boolean(region) || (r.x === 0 && r.y === 0 && r.width === input.width && r.height === input.height);
@@ -375,7 +392,6 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
         source.height = full ? input.height : r.height;
         if (full) source.getContext('2d')!.drawImage(input, 0, 0);
         else source.getContext('2d')!.drawImage(input, r.x, r.y, r.width, r.height, 0, 0, r.width, r.height);
-        if (state.backdropFrame) await captureCanvas(state, state.backdropFrame);
         inputWidth = input.width;
         cropWidth = r.width;
       }
@@ -410,6 +426,7 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
         setFormat(saved.format);
         setOCRMode(saved.ocrMode);
         setEnhance(saved.enhance);
+        if (saved.selectionShape) setSelectionShape(saved.selectionShape);
         setStyle({ ...editor.style });
         requestAnimationFrame(() => {
           if (!canceled && viewportRef.current) {
@@ -478,6 +495,8 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
     const content = engine.current!.contentKey;
     const force = forceOCR.current;
     forceOCR.current = false;
+    const immediate = force || initialOCR.current;
+    initialOCR.current = false;
     const cached = ocrCache.current;
     if (!force && cached?.content === content && cached.mode === ocrMode && cached.enhance === enhance) {
       showLines(cached.lines, cached.barcodes);
@@ -514,7 +533,7 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
           if (!canceled && current === version.current) setOCRStatus('文字识别未完成，可重试；图片编辑不受影响');
         }
       })();
-    }, 350);
+    }, immediate ? 0 : 350);
     return () => {
       canceled = true;
       clearTimeout(timer);
@@ -533,6 +552,7 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
   }, []);
 
   const remember = (next: Tool, config: Style) => {
+    if (next === 'text-select') return;
     const current = memory.current;
     const value = {
       ...current,
@@ -572,7 +592,7 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
   };
 
   const changeOCR = (mode: OCRMode, small: boolean, force = false) => {
-    if (engine.current?.isEditingText) (engine.current.canvas.getActiveObject() as import('fabric').IText).exitEditing();
+    if (tool !== 'text-select') choose('text-select');
     invalidate();
     mutating.current = false;
     forceOCR.current = force;
@@ -639,11 +659,15 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
     }
   }, [ready, state.copyIntent]);
 
-  async function copyText() {
-    if (!selection.current || mutating.current) return;
+  async function copyText(all = false) {
+    const text = all ? lines.map(line => line.text).join('\n') : selection.current;
+    if (!text || mutating.current) return;
+    if (all) closeMenus();
     try {
-      await window.screenshot.copyText({ id: state.editId, revision: version.current, text: selection.current });
-      setOCRStatus('已复制选中文字');
+      await window.screenshot.copyText({ id: state.editId, revision: version.current, text });
+      const message = all ? '已复制全部识别文字' : '已复制选中文字';
+      setOCRStatus(message);
+      if (all && inline) setCopyNotice(message);
     } catch (e) {
       setError((e as Error).message);
     }
@@ -755,8 +779,8 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
         if (!exporting.current) void engine.current?.restore(e.shiftKey ? 1 : -1).catch(err => setError(err.message));
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
         e.preventDefault();
-        if (tool === 'select' && !exporting.current) engine.current?.remove();
-      } else if (tool === 'select' && editor?.hasSelection && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) {
+        if (!exporting.current) engine.current?.remove();
+      } else if (editor?.hasSelection && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) {
         e.preventDefault();
         const n = e.shiftKey ? 10 : 1;
         if (!exporting.current) {
@@ -848,6 +872,9 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
   const fit = inline ? Math.min(1, W / nativeRect.width, H / nativeRect.height) : 1;
   const previewZoomX = zoom * fit;
   const previewZoomY = scaleY * fit;
+  useLayoutEffect(() => {
+    editor?.setDisplayScale(previewZoomX);
+  }, [editor, previewZoomX]);
   const sel = inline
     ? {
         x: Math.max(0, Math.min(nativeRect.x, W - nativeRect.width * fit)),
@@ -871,7 +898,13 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
       : Math.max(8, Math.min(H - dockSize.height - 8, sel.y + sel.height - dockSize.height - 8));
   const dockStyle = inline ? { left: Math.max(8, Math.min(dockLeft, W - dockSize.width - 8)), top: dockTop } : undefined;
   const up = !inline || !below;
-  const menuUp = !inline || dockTop + dockSize.height + 300 > H - 8;
+  const menuUp = !inline || (recognizeOpen ? dockTop + dockSize.height - 20 > H / 2 : dockTop + dockSize.height + 300 > H - 8);
+  useLayoutEffect(() => {
+    const menu = dockRef.current?.querySelector<HTMLElement>('.ed-recognize-menu');
+    if (!recognizeOpen || !menu?.parentElement) return;
+    const anchor = menu.parentElement.getBoundingClientRect();
+    menu.style.maxHeight = `${(menuUp || up ? anchor.top : H - anchor.bottom) - 16}px`;
+  }, [recognizeOpen, menuUp, up, dockTop, dockSize, H]);
   const regionTopBar = Boolean(inline && region && sel.y >= 52 && !selectedText);
 
   const [armed, setArmed] = useState<'clear' | 'reselect' | null>(null);
@@ -1403,7 +1436,6 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
                   if (!handle || !editor) return;
                   e.preventDefault();
                   e.stopPropagation();
-                  invalidate();
                   resize.current = { x: e.clientX, y: e.clientY, handle, original: { ...crop }, current: { ...crop } };
                   e.currentTarget.setPointerCapture(e.pointerId);
                 }}
@@ -1423,6 +1455,8 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
                     r.height = g.original.y + g.original.height - r.y;
                   }
                   if (g.handle.includes('s')) r.height = Math.max(2, Math.min(editor.source.height - r.y, r.height + dy));
+                  if (r.width === g.current.width && r.height === g.current.height) return;
+                  if (!mutating.current) invalidate();
                   g.current = r;
                   setPreview(r);
                 }}
@@ -1430,12 +1464,12 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
                   const g = resize.current;
                   resize.current = null;
                   setPreview(null);
-                  if (g) editor?.applyCrop(g.current);
+                  if (g && mutating.current) editor?.applyCrop(g.current);
                 }}
                 onPointerCancel={() => {
                   resize.current = null;
                   setPreview(null);
-                  changed();
+                  if (mutating.current) changed();
                 }}
               >
                 {['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'].map(h => (
@@ -1477,14 +1511,13 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
           tool={tool}
           preview={r => {
             if (r && !mutating.current) invalidate();
-            if (!r) mutating.current = false;
             setPreview(r);
           }}
-          cancelPreview={() => changed()}
+          cancelPreview={() => { if (mutating.current) changed(); }}
           ratio={ratio}
           setRatio={setRatio}
           commit={r => {
-            invalidate();
+            if (!mutating.current && r.x === crop.x && r.y === crop.y && r.width === crop.width && r.height === crop.height) return;
             editor?.applyCrop(r);
           }}
           error={setError}
@@ -1837,6 +1870,16 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
               <AnimatePresence>
                 {recognizeOpen && (
                   <motion.div key="recognize-menu" className="ed-ink-menu ed-recognize-menu" role="menu" {...dropdown(menuUp || up)}>
+                    <div className="ed-mh">{ocrStatus}</div>
+                    <button type="button" role="menuitem" className="ed-mi" disabled={!lines.length || busy} onClick={() => void copyText(true)}>
+                      <Copy />
+                      <span>复制全部文字</span>
+                    </button>
+                    <button type="button" role="menuitem" className="ed-mi" onClick={() => choose('text-select')}>
+                      <TextSelect />
+                      <span>图上拖选文字</span>
+                    </button>
+                    <div className="ed-msep" />
                     <div className="ed-mh">智能提取</div>
                     <button
                       type="button"
@@ -1889,7 +1932,7 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
                       </button>
                     )}
                     <div className="ed-msep" />
-                    <div className="ed-mh">OCR 选项 · {ocrStatus}</div>
+                    <div className="ed-mh">OCR 选项</div>
                     <div className="ed-menu-pad">
                       <Segmented
                         label="文字识别模式"
@@ -1931,7 +1974,11 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
               disabled={!ready || busy}
               onClick={() => {
                 closeMenus();
-                if (annotateOpen && tool !== 'text-select' && tool !== 'select') choose('text-select');
+                if (annotateOpen && tool !== 'text-select') choose('text-select');
+                if (!annotateOpen && tool === 'text-select') {
+                  const last = memory.current.lastTool as Tool;
+                  choose(last !== 'text-select' && Object.hasOwn(toolKeys, last) ? last : 'rectangle');
+                }
                 setAnnotateOpen(open => !open);
               }}
             >
@@ -2039,7 +2086,7 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
       </AnimatePresence>
 
       <AnimatePresence>
-        {(error || state.outputError || state.outputStatus) && (
+        {(error || state.outputError || state.outputStatus || copyNotice) && (
           <motion.div
             className={'ed-toast' + (!error && !state.outputError ? ' ed-toast-success' : '')}
             role={error || state.outputError ? 'alert' : 'status'}
@@ -2048,7 +2095,7 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
             exit={{ opacity: 0, transition: { duration: 0.12 } }}
             transition={spring}
           >
-            {[error, state.outputStatus, state.outputError].filter(Boolean).join('；')}
+            {[error, state.outputStatus, state.outputError, copyNotice].filter(Boolean).join('；')}
             {error && !ready && (
               <button type="button" className="ed-text" onClick={() => void window.screenshot.action('retry')}>
                 重新加载图片

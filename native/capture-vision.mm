@@ -3,6 +3,8 @@
 #import <Vision/Vision.h>
 #import <ImageIO/ImageIO.h>
 #import <CoreImage/CoreImage.h>
+#import <CoreML/CoreML.h>
+#import <CoreText/CoreText.h>
 #include <vector>
 #include <string>
 #include <mutex>
@@ -34,7 +36,17 @@ static napi_value rect(napi_env e,double x,double y,double w,double h){napi_valu
 static void splitWord(std::vector<Glyph>&glyphs,size_t begin,size_t end){
   const auto box=glyphs[begin];if(box.w<=0||box.h<=0)return;
   std::vector<double>weights;double total=0;
-  for(size_t k=begin;k<end;k++){NSString*s=[NSString stringWithUTF8String:glyphs[k].text.c_str()];double w=MAX(1,[s sizeWithAttributes:@{NSFontAttributeName:[NSFont systemFontOfSize:20]}].width);weights.push_back(w);total+=w;}
+  CTFontRef font=CTFontCreateUIFontForLanguage(kCTFontUIFontSystem,20,nullptr);
+  NSDictionary*attributes=@{(__bridge NSString*)kCTFontAttributeName:(__bridge id)font};
+  CFRelease(font);
+  for(size_t k=begin;k<end;k++){
+    NSString*s=[NSString stringWithUTF8String:glyphs[k].text.c_str()];
+    NSAttributedString*string=[[NSAttributedString alloc] initWithString:s attributes:attributes];
+    CTLineRef line=CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)string);
+    double w=std::max(1.0,CTLineGetTypographicBounds(line,nullptr,nullptr,nullptr));
+    CFRelease(line);
+    weights.push_back(w);total+=w;
+  }
   double x=box.x;for(size_t k=begin;k<end;k++){auto&g=glyphs[k];g.x=x;g.w=box.w*weights[k-begin]/total;x+=g.w;}
 }
 static void placeWhitespace(TextLine&line){
@@ -52,6 +64,19 @@ static void placeWhitespace(TextLine&line){
 static bool sharedBox(const Glyph&a,const Glyph&b){return fabs(a.x-b.x)<.5&&fabs(a.y-b.y)<.5&&fabs(a.w-b.w)<.5;}
 static bool hasSharedBoxes(const TextLine&line){for(size_t i=1;i<line.glyphs.size();i++)if(line.glyphs[i].w>0&&sharedBox(line.glyphs[i-1],line.glyphs[i]))return true;return false;}
 static bool perform(OCRWork*q,VNRequest*request,CGImageRef image,NSError**error){
+  // Neural Engine dispatch can stall Vision on a libuv worker. Bind each
+  // stage after configuring the request (including the fast geometry pass).
+  auto stages=[request supportedComputeStageDevicesAndReturnError:error];
+  if(!stages)return false;
+  for(VNComputeStage stage in stages){
+    id<MLComputeDeviceProtocol> selected=nil;
+    for(id<MLComputeDeviceProtocol> device in stages[stage]){
+      if([device isKindOfClass:MLCPUComputeDevice.class]){selected=device;break;}
+      if([device isKindOfClass:MLGPUComputeDevice.class])selected=device;
+    }
+    if(!selected)return false;
+    [request setComputeDevice:selected forComputeStage:stage];
+  }
   {std::lock_guard<std::mutex>lock(q->requestMutex);if(q->canceled)return false;q->request=request;}
   @try{VNImageRequestHandler*handler=[[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];return [handler performRequests:@[request] error:error];}
   @finally{std::lock_guard<std::mutex>lock(q->requestMutex);q->request=nil;}
@@ -145,8 +170,14 @@ static void execute(napi_env,void*data){@autoreleasepool {@try{
   NSArray<VNRecognizedTextObservation*>*geometry=@[];
   if(std::any_of(q->lines.begin(),q->lines.end(),hasSharedBoxes)){
     VNRecognizeTextRequest*fast=[[VNRecognizeTextRequest alloc] init];fast.recognitionLevel=VNRequestTextRecognitionLevelFast;fast.usesLanguageCorrection=NO;
-    NSArray*fastLanguages=[fast supportedRecognitionLanguagesAndReturnError:nil]; for(NSString*language in languages)if(![fastLanguages containsObject:language]){fast.recognitionLevel=VNRequestTextRecognitionLevelAccurate;break;} fast.recognitionLanguages=languages;
-    if(perform(q,fast,image,nil))geometry=fast.results?:@[];
+    NSArray*supportedFast=[fast supportedRecognitionLanguagesAndReturnError:nil];
+    NSMutableArray*fastLanguages=[NSMutableArray array];
+    for(NSString*language in [languages arrayByAddingObject:@"en-US"])
+      if([supportedFast containsObject:language]&&![fastLanguages containsObject:language])[fastLanguages addObject:language];
+    if(fastLanguages.count){
+      fast.recognitionLanguages=fastLanguages;
+      if(perform(q,fast,image,nil))geometry=fast.results?:@[];
+    }
   }
   for(auto&line:q->lines){
     if(q->canceled)return;

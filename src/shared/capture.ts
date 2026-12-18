@@ -16,6 +16,8 @@ export interface AnnotationSnapshot { effects?: { turns:number; flipX:boolean; f
 export interface EditorCheckpoint {
   revision: number;
   regionRatio?: number | null;
+  selectionShape?: 'rect' | 'freehand' | 'polygon' | 'multi-rect';
+  multiBounds?: CaptureRect | null;
   history: string[];
   cursor: number;
   tool: string;
