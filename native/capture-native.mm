@@ -6,6 +6,8 @@
 #include <node_api.h>
 #include <condition_variable>
 #include <memory>
+#include <algorithm>
+#include <cstring>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -29,7 +31,37 @@ static std::unordered_map<std::string,std::shared_ptr<struct Frame>> frames;
 static double now(){return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();}
 static CGColorSpaceRef srgbColorSpace(){static CGColorSpaceRef space=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);return space;}
 static CIContext* sharedCIContext(){static CIContext* ctx=nil;static dispatch_once_t once;dispatch_once(&once,^{ctx=[CIContext contextWithOptions:@{kCIContextCacheIntermediates:@NO}];});return ctx;}
-struct Frame{CGImageRef image=nullptr;CGRect bounds;double scale=1,hostTimeMs=0;~Frame(){if(image)CGImageRelease(image);}};
+using Bitmap=std::shared_ptr<CGContext>;
+static Bitmap rgbaBitmap(size_t width,size_t height){
+ return Bitmap(CGBitmapContextCreate(nullptr,width,height,8,width*4,srgbColorSpace(),
+               kCGImageAlphaPremultipliedLast|kCGBitmapByteOrder32Big),CGContextRelease);
+}
+struct Frame{
+ CGImageRef image=nullptr;
+ CGRect bounds;
+ double scale=1,hostTimeMs=0;
+ bool decoding=false;
+ Bitmap pixels;
+ ~Frame(){if(image)CGImageRelease(image);}
+};
+// Only the main thread publishes/reads the cache. The job retains the source even
+// if the picker closes or switches displays before the conversion finishes.
+static void preparePixels(std::shared_ptr<Frame> frame){
+ if(frame->decoding||frame->pixels)return;
+ frame->decoding=true;
+ dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+  size_t w=CGImageGetWidth(frame->image),h=CGImageGetHeight(frame->image);
+  auto pixels=rgbaBitmap(w,h);
+  if(pixels){
+   CGContextSetBlendMode(pixels.get(),kCGBlendModeCopy);
+   CGContextDrawImage(pixels.get(),CGRectMake(0,0,w,h),frame->image);
+  }
+  dispatch_async(dispatch_get_main_queue(),^{
+   frame->pixels=pixels;
+   frame->decoding=false;
+  });
+ });
+}
 static NSString* text(napi_env e,napi_value v){size_t n=0;napi_get_value_string_utf8(e,v,nullptr,0,&n);std::string s(n+1,'\0');napi_get_value_string_utf8(e,v,s.data(),s.size(),&n);return [NSString stringWithUTF8String:s.c_str()];}
 static napi_value js(napi_env e,NSString*s){napi_value v;napi_create_string_utf8(e,s.UTF8String,NAPI_AUTO_LENGTH,&v);return v;}
 static double num(napi_env e,napi_value o,const char*k,double fallback=0){napi_value v;double n;return napi_get_named_property(e,o,k,&v)==napi_ok&&napi_get_value_double(e,v,&n)==napi_ok?n:fallback;}
@@ -111,7 +143,64 @@ static NSString* colorValue(unsigned r,unsigned g,unsigned b,NSString*format){
 -(BOOL)performKeyEquivalent:(NSEvent*)e{if((e.modifierFlags&NSEventModifierFlagCommand)&&[e.charactersIgnoringModifiers.lowercaseString isEqual:@"w"]){[self cancelOperation:nil];return YES;}return [super performKeyEquivalent:e];}
 -(void)cancelOperation:(id)sender{emit(@{@"type":@"cancel",@"session":[self.contentView valueForKey:@"session"]?:@""});}
 @end
-@interface CaptureView:NSView
+// Reuse the two drawing destinations. The small tile is needed only while the
+// first decode is pending. Both paths address pixels from the top left.
+struct LoupeRaster {
+ Bitmap tile,raster;
+ std::vector<int> offsets;
+ NSInteger step=0;
+ CGFloat scale=0;
+ int lastX=-1,lastY=-1;
+
+ uint32_t sample(Frame& frame,int px,int py,int side,int magnification,CGFloat density,CALayer*picture){
+  int width=(int)CGImageGetWidth(frame.image),height=(int)CGImageGetHeight(frame.image);
+  const uint32_t* source;
+  if(frame.pixels){
+   source=(const uint32_t*)CGBitmapContextGetData(frame.pixels.get());
+  }else{
+   if(!tile||CGBitmapContextGetWidth(tile.get())!=(size_t)side)tile=rgbaBitmap(side,side);
+   int radius=side/2;
+   CGContextClearRect(tile.get(),CGRectMake(0,0,side,side));
+   CGContextDrawImage(tile.get(),CGRectMake(radius-px,py+radius+1-height,width,height),frame.image);
+   source=(const uint32_t*)CGBitmapContextGetData(tile.get());
+   width=height=side;
+   px=py=radius;
+  }
+  int size=(int)llround(136*density);
+  if(!raster||CGBitmapContextGetWidth(raster.get())!=(size_t)size)raster=rgbaBitmap(size,size);
+  if(step!=magnification||scale!=density){
+   step=magnification;scale=density;
+   offsets.resize(size);
+   for(int i=0;i<size;i++)offsets[i]=(int)floor((i+.5-size*.5)/(step*scale)+.5);
+  }
+  // Trigger Core Graphics copy-on-write before touching the storage behind a
+  // previous contents image. Expand each distinct scanline only once.
+  CGContextClearRect(raster.get(),CGRectMake(0,0,size,size));
+  auto* dest=(uint32_t*)CGBitmapContextGetData(raster.get());
+  for(int row=0;row<size;row++,dest+=size){
+   if(row&&offsets[row]==offsets[row-1]){memcpy(dest,dest-size,size*4);continue;}
+   int y=py+offsets[row];
+   if(y<0||y>=height)continue;
+   const auto* line=source+y*width;
+   for(int col=0;col<size;col++){
+    int x=px+offsets[col];
+    if(x>=0&&x<width)dest[col]=line[x];
+   }
+  }
+  CGImageRef zoom=CGBitmapContextCreateImage(raster.get());
+  picture.contents=(__bridge id)zoom;
+  CGImageRelease(zoom);
+  return source[py*width+px];
+ }
+};
+
+@interface CaptureView:NSView {
+ LoupeRaster _raster;
+ CGRect _paintedSelection;
+ NSDictionary *_sizeStyle,*_valueStyle,*_positionStyle;
+ NSFont *_uiFont,*_messageFont;
+ NSColor *_onInk,*_clay,*_guideBackground,*_buttonBackground;
+}
 @property(nonatomic,strong) NSString*session;
 @property(nonatomic,strong) NSString*mode;
 @property(nonatomic,strong) NSDictionary*theme;
@@ -123,9 +212,9 @@ static NSString* colorValue(unsigned r,unsigned g,unsigned b,NSString*format){
 @property(nonatomic,strong) NSString*message;
 @property(nonatomic,strong) NSView*guide;
 @property(nonatomic,strong) CALayer*backdrop;
-@property(nonatomic,strong) CAShapeLayer*shade;
-@property(nonatomic,strong) CAShapeLayer*outline;
-@property(nonatomic,strong) CAShapeLayer*crosshair;
+@property(nonatomic,strong) CALayer*shade;
+@property(nonatomic,strong) CALayer*outline;
+@property(nonatomic,strong) CALayer*crosshair;
 @property(nonatomic,strong) CALayer*loupe;
 @property(nonatomic,strong) CAShapeLayer*loupeGrid;
 @property(nonatomic) CGFloat loupeGridStep;
@@ -143,8 +232,11 @@ static NSString* colorValue(unsigned r,unsigned g,unsigned b,NSString*format){
 @property(nonatomic) BOOL pressed;
 @property(nonatomic) BOOL frozen;
 @property(nonatomic) BOOL firstDraw;
+@property(nonatomic) BOOL needsVisualUpdate;
 @property(nonatomic) double started;
 -(void)update;
+-(void)flushVisualUpdate;
+-(void)applyTheme:(NSDictionary*)theme;
 -(void)buildGuide;
 -(BOOL)showCrosshair;
 -(BOOL)showLoupeGrid;
@@ -156,6 +248,7 @@ static CaptureView* view=nil;
 static id localMouseMonitor=nil;
 static id globalMouseMonitor=nil;
 static uint32_t activeDisplayId=0;
+static NSRect activeScreenFrame=NSZeroRect;
 static BOOL allowDisplaySwitch=NO;
 static void stopDisplayMonitors(){
  if(localMouseMonitor){[NSEvent removeMonitor:localMouseMonitor];localMouseMonitor=nil;}
@@ -164,11 +257,12 @@ static void stopDisplayMonitors(){
 static void checkCursorDisplay(){
  if(!allowDisplaySwitch||!panel||!panel.isVisible||!view||view.frozen||view.pressed||view.dragging||!view.session.length)return;
  NSPoint loc=NSEvent.mouseLocation;
+ if(NSPointInRect(loc,activeScreenFrame))return;
  for(NSScreen*s in NSScreen.screens){
   if(NSPointInRect(loc,s.frame)){
    uint32_t did=[s.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
    if(did&&did!=activeDisplayId){
-    activeDisplayId=did;
+    activeDisplayId=did;activeScreenFrame=s.frame;
     emit(@{@"type":@"display",@"session":view.session,@"displayId":@(did)});
    }
    break;
@@ -184,6 +278,7 @@ static void startDisplayMonitors(){
 @implementation CaptureView
 -(BOOL)isFlipped{return YES;}
 -(BOOL)acceptsFirstResponder{return YES;}
+-(BOOL)acceptsFirstMouse:(NSEvent*)e{return YES;}
 -(BOOL)showCrosshair{return !self.theme[@"showCrosshair"]||[self.theme[@"showCrosshair"] boolValue];}
 -(BOOL)showLoupeGrid{return !self.theme[@"showLoupeGrid"]||[self.theme[@"showLoupeGrid"] boolValue];}
 -(NSInteger)loupeMagnification{NSInteger n=[self.theme[@"loupeMagnification"] integerValue];return n==4||n==12?n:8;}
@@ -193,7 +288,7 @@ static void startDisplayMonitors(){
 -(void)resetCursorRects{[self addCursorRect:self.bounds cursor:[self.mode isEqual:@"window"]||!self.showCrosshair?NSCursor.arrowCursor:NSCursor.crosshairCursor];}
 -(void)button:(NSButton*)b{NSString*a=b.identifier;if(self.frozen&&![a isEqual:@"cancel"]&&![a isEqual:@"retry"])return;if([a isEqual:@"cancel"]){emit(@{@"type":@"cancel",@"session":self.session});return;}if([a isEqual:@"retry"]){emit(@{@"type":@"retry",@"session":self.session});return;}if([a isEqual:@"screen"]){self.frozen=YES;self.selected=self.bounds;[self buildGuide];[self update];emit(@{@"type":@"screen",@"session":self.session});return;}self.mode=a;self.chosen=nil;self.dragging=NO;self.pressed=NO;self.selected=CGRectZero;[self buildGuide];[self update];[self.window invalidateCursorRectsForView:self];emit(@{@"type":@"mode",@"session":self.session,@"mode":a});}
 -(NSButton*)makeButton:(NSString*)title action:(NSString*)action x:(CGFloat)x width:(CGFloat)w{
- NSButton*b=[[NSButton alloc]initWithFrame:NSMakeRect(x,5,w,28)];b.title=title;b.identifier=action;b.bordered=NO;b.target=self;b.action=@selector(button:);b.font=font(self.theme,@"uiFonts",12.5);b.contentTintColor=color(self.theme[@"on-ink"]);b.wantsLayer=YES;b.layer.cornerRadius=10;b.layer.backgroundColor=([self.mode isEqual:action]?color(self.theme[@"clay"]):color(self.theme[@"on-ink"],.08)).CGColor;
+ NSButton*b=[[NSButton alloc]initWithFrame:NSMakeRect(x,5,w,28)];b.title=title;b.identifier=action;b.bordered=NO;b.target=self;b.action=@selector(button:);b.font=_uiFont;b.contentTintColor=_onInk;b.wantsLayer=YES;b.layer.cornerRadius=10;b.layer.backgroundColor=([self.mode isEqual:action]?_clay:_buttonBackground).CGColor;
  NSString*icon=self.theme[@"icons"][action];
  if(icon){
   static NSMutableDictionary<NSString*,NSImage*>* iconCache=nil;
@@ -205,54 +300,180 @@ static void startDisplayMonitors(){
  [b setAccessibilityLabel:title];[self.guide addSubview:b];return b;
 }
 -(void)buildGuide{
- [self.guide removeFromSuperview];self.guide=[[NSView alloc]initWithFrame:NSMakeRect(0,0,1,38)];self.guide.wantsLayer=YES;self.guide.layer.backgroundColor=color(self.theme[@"ink"],.94).CGColor;self.guide.layer.cornerRadius=13;
+ [self.guide removeFromSuperview];self.guide=[[NSView alloc]initWithFrame:NSMakeRect(0,0,1,38)];self.guide.wantsLayer=YES;self.guide.layer.backgroundColor=_guideBackground.CGColor;self.guide.layer.cornerRadius=13;
  CGFloat x=5;BOOL manual=[self.mode isEqual:@"rect"];
  if(!self.frozen){if(!manual){NSArray*items=@[@[@"区域",@"area"],@[@"窗口",@"window"],@[@"滚动",@"scroll"]];for(NSArray*a in items){[self makeButton:a[0] action:a[1] x:x width:68];x+=72;}}
  NSString*help=self.frozen?@"":self.fixedSize.width>0?@"移动定位 · 点击放置":manual?@"拖动框选 · R 上次区域": [self.mode isEqual:@"window"]?@"点击窗口 · ⌥ 阴影 · ↩ 确认": [self.mode isEqual:@"scroll"]?@"框选后手动滚动":@"悬停识别 · 滚轮选层 · 拖动框选";
- CATextLayer*l=label(help,CGRectMake(x+8,11,manual?220:260,22),color(self.theme[@"on-ink"]),font(self.theme,@"uiFonts",12.5));[self.guide.layer addSublayer:l];x+=manual?236:276;[self makeButton:@"F 全屏" action:@"screen" x:x width:72];x+=76;
- }else if(self.message.length){CATextLayer*l=label(self.message,CGRectMake(x+8,11,380,22),color(self.theme[@"on-ink"]),font(self.theme,@"uiFonts",12));[self.guide.layer addSublayer:l];x+=396;[self makeButton:@"重试" action:@"retry" x:x width:64];x+=68;}
+ CATextLayer*l=label(help,CGRectMake(x+8,11,manual?220:260,22),_onInk,_uiFont);[self.guide.layer addSublayer:l];x+=manual?236:276;[self makeButton:@"F 全屏" action:@"screen" x:x width:72];x+=76;
+ }else if(self.message.length){CATextLayer*l=label(self.message,CGRectMake(x+8,11,380,22),_onInk,_messageFont);[self.guide.layer addSublayer:l];x+=396;[self makeButton:@"重试" action:@"retry" x:x width:64];x+=68;}
  [self makeButton:@"Esc 取消" action:@"cancel" x:x width:86];x+=91;CGFloat w=MIN(x,self.bounds.size.width-16);self.guide.frame=NSMakeRect((self.bounds.size.width-w)/2,self.bounds.size.height-64,w,38);[self addSubview:self.guide];
 }
+-(void)setImageFrame:(std::shared_ptr<Frame>)frame{
+ _imageFrame=frame;_raster.lastX=-1;
+}
+-(void)applyTheme:(NSDictionary*)theme{
+ if([self.theme isEqual:theme])return;
+ self.theme=theme;
+ _uiFont=font(theme,@"uiFonts",12.5);
+ _messageFont=font(theme,@"uiFonts",12);
+ _onInk=color(theme[@"on-ink"]);_clay=color(theme[@"clay"]);
+ _buttonBackground=color(theme[@"on-ink"],.08);
+ _guideBackground=color(theme[@"ink"],.94);
+ NSFont*mono=font(theme,@"monoFonts",11);
+ _sizeStyle=@{NSFontAttributeName:font(theme,@"monoFonts",12),NSForegroundColorAttributeName:_onInk};
+ _valueStyle=@{NSFontAttributeName:mono,NSForegroundColorAttributeName:_onInk};
+ _positionStyle=@{NSFontAttributeName:mono,NSForegroundColorAttributeName:color(theme[@"oat"])};
+ NSColor*ink=color(theme[@"ink"]);
+ NSColor*shadeColor=color(theme[@"ink"],.52),*lineColor=color(theme[@"on-ink"],.6);
+ for(CALayer*part in self.shade.sublayers)part.backgroundColor=shadeColor.CGColor;
+ self.outline.borderColor=_clay.CGColor;
+ for(CALayer*line in self.crosshair.sublayers)line.backgroundColor=lineColor.CGColor;
+ self.sizeLabel.backgroundColor=ink.CGColor;
+ self.sizeLabel.string=nil;
+ ((CATextLayer*)self.loupe.sublayers[3]).string=nil;
+ self.loupe.backgroundColor=ink.CGColor;
+ self.loupe.sublayers[1].borderColor=_onInk.CGColor;
+ self.loupe.sublayers[1].shadowColor=ink.CGColor;
+ self.loupeGrid.strokeColor=color(theme[@"on-ink"],.35).CGColor;
+ self.loupeGrid.hidden=!self.showLoupeGrid;
+ _raster.lastX=-1;
+}
+-(void)updateSelection{
+ CGRect bounds=self.bounds,r=self.selected;
+ BOOL has=!CGRectIsEmpty(r);
+ if(!CGRectEqualToRect(_paintedSelection,r)||!CGRectEqualToRect(self.shade.frame,bounds)){
+  _paintedSelection=r;
+  if(!CGRectEqualToRect(self.shade.frame,bounds))self.shade.frame=bounds;
+  // Share the same four edges. Top and bottom run full width, the sides
+  // cover only the middle band, including when the selection touches an edge.
+  CGRect hole=CGRectIntersection(bounds,r);
+  BOOL full=CGRectIsEmpty(hole);
+  NSArray<CALayer*>*parts=self.shade.sublayers;
+  CGFloat w=bounds.size.width,h=bounds.size.height;
+  parts[0].frame=full?bounds:CGRectMake(0,0,w,CGRectGetMinY(hole));
+  for(int i=1;i<4;i++)parts[i].hidden=full;
+  if(!full){
+   CGFloat x=CGRectGetMaxX(hole),y=CGRectGetMaxY(hole);
+   parts[1].frame=CGRectMake(0,y,w,h-y);
+   parts[2].frame=CGRectMake(0,hole.origin.y,hole.origin.x,hole.size.height);
+   parts[3].frame=CGRectMake(x,hole.origin.y,w-x,hole.size.height);
+  }
+  self.outline.hidden=!has;
+  if(has)self.outline.frame=CGRectInset(r,-.75,-.75);
+  self.sizeLabel.hidden=!has;
+  if(has){
+   CGFloat y=r.origin.y>=33?r.origin.y-30:r.origin.y+6;
+   self.sizeLabel.frame=CGRectMake(MAX(8,MIN(w-180,r.origin.x)),y,180,26);
+  }
+ }
+ if(!has)return;
+ NSString*s=[NSString stringWithFormat:@"%.0f × %.0f%@",r.size.width*CGImageGetWidth(_imageFrame->image)/bounds.size.width,
+             r.size.height*CGImageGetHeight(_imageFrame->image)/bounds.size.height,
+             !self.frozen&&[self.mode isEqual:@"window"]?@"  窗口":@""];
+ if(![[(NSAttributedString*)self.sizeLabel.string string] isEqual:s])
+  self.sizeLabel.string=[[NSAttributedString alloc]initWithString:s attributes:_sizeStyle];
+}
+-(void)updateGrid:(NSInteger)step side:(NSInteger)side scale:(CGFloat)scale{
+ if(self.loupeGridStep==step&&self.loupeGrid.contentsScale==scale)return;
+ self.loupeGrid.frame=self.loupe.sublayers[0].bounds;
+ self.loupeGrid.contentsScale=scale;self.loupeGrid.lineWidth=1/scale;
+ self.loupeGridStep=step;
+ self.loupeGridOffset=fmod((136-side*step)/2.0,step);
+ if(self.loupeGridOffset<0)self.loupeGridOffset+=step;
+ CGMutablePathRef grid=CGPathCreateMutable();
+ for(CGFloat edge=self.loupeGridOffset;edge<136;edge+=step){
+  CGFloat p=edge+.5/scale;
+  CGPathMoveToPoint(grid,nullptr,p,0);CGPathAddLineToPoint(grid,nullptr,p,136);
+  CGPathMoveToPoint(grid,nullptr,0,p);CGPathAddLineToPoint(grid,nullptr,136,p);
+ }
+ self.loupeGrid.path=grid;CGPathRelease(grid);
+}
+-(void)updateLoupe{
+ CGFloat W=self.bounds.size.width,H=self.bounds.size.height;
+ int w=(int)CGImageGetWidth(_imageFrame->image),h=(int)CGImageGetHeight(_imageFrame->image);
+ int px=std::clamp((int)floor(self.point.x*w/W),0,w-1),py=std::clamp((int)floor(self.point.y*h/H),0,h-1);
+ NSInteger step=self.loupeMagnification;
+ CGFloat scale=MAX(2,self.window.backingScaleFactor);
+ CGFloat width=self.loupe.bounds.size.width;
+ if(px!=_raster.lastX||py!=_raster.lastY||step!=_raster.step||scale!=_raster.scale){
+  _raster.lastX=px;_raster.lastY=py;
+  NSInteger side=(NSInteger)ceil(136.0/step);
+  if(side%2==0)side++;
+  NSArray<CALayer*>*layers=self.loupe.sublayers;
+  CALayer*picture=layers[0],*center=layers[1],*chip=layers[2];
+  uint32_t pixel=_raster.sample(*_imageFrame,px,py,side,step,scale,picture);
+  const auto*rgba=(const unsigned char*)&pixel;
+  unsigned a=rgba[3],r=a?MIN(255,rgba[0]*255/a):0,g=a?MIN(255,rgba[1]*255/a):0,b=a?MIN(255,rgba[2]*255/a):0;
+
+  CATextLayer*value=(CATextLayer*)layers[3],*position=(CATextLayer*)layers[4];
+  NSString*formatted=colorValue(r,g,b,self.loupeColorFormat);
+  NSAttributedString*valueText=value.string;
+  if(![valueText.string isEqual:formatted]){
+   valueText=[[NSAttributedString alloc]initWithString:formatted attributes:_valueStyle];
+   value.string=valueText;
+  }
+  chip.backgroundColor=[NSColor colorWithSRGBRed:r/255.0 green:g/255.0 blue:b/255.0 alpha:1].CGColor;
+  NSAttributedString*positionText=[[NSAttributedString alloc]initWithString:[NSString stringWithFormat:@"X %d · Y %d px",px,py] attributes:_positionStyle];
+  position.string=positionText;
+  width=MAX(160,MAX(ceil(valueText.size.width)+44,ceil(positionText.size.width)+24));
+  BOOL resized=width!=self.loupe.bounds.size.width;
+  if(resized){
+   picture.frame=CGRectMake((width-136)/2,12,136,136);
+   value.frame=CGRectMake(32,151,width-44,20);
+   position.frame=CGRectMake(12,173,width-24,20);
+  }
+  picture.contentsScale=scale;
+  [self updateGrid:step side:side scale:scale];
+  center.hidden=!self.showCrosshair;
+  BOOL stepChanged=center.bounds.size.width!=step;
+  if(resized||stepChanged)center.frame=CGRectMake((width-step)/2,80-step/2.0,step,step);
+  // Cover the solid shadow's interior with the exact sampled pixel.
+  center.backgroundColor=chip.backgroundColor;
+  if(stepChanged){
+   CGPathRef path=CGPathCreateWithRect(center.bounds,nullptr);
+   center.shadowPath=path;CGPathRelease(path);
+  }
+ }
+ CGFloat left=self.point.x+24+width<=W-8?self.point.x+24:self.point.x-width-24;
+ CGFloat top=self.point.y+224<=H-8?self.point.y+24:self.point.y-224;
+ self.loupe.frame=CGRectMake(MAX(8,MIN(W-width-8,left)),MAX(8,MIN(H-208,top)),width,200);
+}
+-(void)layout{
+ [super layout];
+ [self flushVisualUpdate];
+}
+-(void)flushVisualUpdate{if(self.needsVisualUpdate)[self update];}
+-(void)scheduleVisualUpdate{
+ if(self.needsVisualUpdate)return;
+ self.needsVisualUpdate=YES;
+ [self setNeedsLayout:YES];
+}
 -(void)update{
+ self.needsVisualUpdate=NO;
  if(!self.imageFrame)return;[CATransaction begin];[CATransaction setDisableActions:YES];CGFloat W=self.bounds.size.width,H=self.bounds.size.height;
  if(!self.frozen&&self.fixedSize.width>0){self.selected=CGRectMake(MAX(0,MIN(W-self.fixedSize.width,self.point.x-self.fixedSize.width/2)),MAX(0,MIN(H-self.fixedSize.height,self.point.y-self.fixedSize.height/2)),self.fixedSize.width,self.fixedSize.height);}
  else if(!self.frozen&&!self.dragging){self.target=nil;for(NSDictionary*w in self.windows)if(hit(rect(w),self.point)){self.target=w;break;}
  if([self.mode isEqual:@"window"])self.selected=self.target?rect(self.target):CGRectZero;
  else if([self.mode isEqual:@"rect"])self.selected=CGRectZero;
  else {NSMutableArray*list=[NSMutableArray array];for(NSDictionary*c in self.candidates)if(hit(rect(c),self.point))[list addObject:c];self.options=list;if(self.chosen&&hit(rect(self.chosen),self.point))self.selected=rect(self.chosen);else{self.chosen=nil;self.selected=list.count?rect(list[0]):CGRectZero;}}}
- CGMutablePathRef path=CGPathCreateMutable();CGPathAddRect(path,nullptr,self.bounds);BOOL has=self.selected.size.width>0&&self.selected.size.height>0;if(has)CGPathAddRect(path,nullptr,self.selected);self.shade.path=path;self.shade.fillRule=kCAFillRuleEvenOdd;CGPathRelease(path);
- CGPathRef border=has?CGPathCreateWithRect(self.selected,nullptr):nullptr;self.outline.path=border;if(border)CGPathRelease(border);
- self.crosshair.hidden=self.frozen||!self.showCrosshair||hit(self.guide.frame,self.point);if(!self.crosshair.hidden){CGMutablePathRef cross=CGPathCreateMutable();CGPathMoveToPoint(cross,nullptr,0,self.point.y);CGPathAddLineToPoint(cross,nullptr,W,self.point.y);CGPathMoveToPoint(cross,nullptr,self.point.x,0);CGPathAddLineToPoint(cross,nullptr,self.point.x,H);self.crosshair.path=cross;CGPathRelease(cross);}
- [self.sizeLabel removeFromSuperlayer];if(has){NSString*s=[NSString stringWithFormat:@"%.0f × %.0f%@",self.selected.size.width*CGImageGetWidth(self.imageFrame->image)/W,self.selected.size.height*CGImageGetHeight(self.imageFrame->image)/H, self.frozen?@"":[self.mode isEqual:@"window"]?@"  窗口":@""];CGFloat y=self.selected.origin.y>=33?self.selected.origin.y-30:self.selected.origin.y+6;self.sizeLabel=label(s,CGRectMake(MAX(8,MIN(W-180,self.selected.origin.x)),y,180,26),color(self.theme[@"on-ink"]),font(self.theme,@"monoFonts",12));self.sizeLabel.backgroundColor=color(self.theme[@"ink"]).CGColor;self.sizeLabel.cornerRadius=6;[self.layer addSublayer:self.sizeLabel];}
- self.loupe.hidden=self.frozen||hit(self.guide.frame,self.point);if(!self.loupe.hidden){CGFloat sx=CGImageGetWidth(self.imageFrame->image)/W,sy=CGImageGetHeight(self.imageFrame->image)/H;size_t px=MIN(CGImageGetWidth(self.imageFrame->image)-1,MAX(0,floor(self.point.x*sx))),py=MIN(CGImageGetHeight(self.imageFrame->image)-1,MAX(0,floor(self.point.y*sy)));
- // An odd source tile keeps the sampled pixel centered. Rasterize nearest-neighbor at Retina density;
- // CALayer's native render path can otherwise interpolate low-resolution contents despite its filter hint.
- NSInteger magnification=self.loupeMagnification,side=(NSInteger)ceil(136.0/magnification);if(side%2==0)side++;NSInteger radius=side/2;
- unsigned char tile[35*35*4]={0};CGColorSpaceRef space=srgbColorSpace();CGContextRef ctx=CGBitmapContextCreate(tile,side,side,8,side*4,space,kCGImageAlphaPremultipliedLast|kCGBitmapByteOrder32Big);
- int x0=MAX(0,(int)px-(int)radius),y0=MAX(0,(int)py-(int)radius),x1=MIN((int)CGImageGetWidth(self.imageFrame->image),(int)px+(int)radius+1),y1=MIN((int)CGImageGetHeight(self.imageFrame->image),(int)py+(int)radius+1);CGImageRef crop=CGImageCreateWithImageInRect(self.imageFrame->image,CGRectMake(x0,y0,x1-x0,y1-y0));
- CGContextDrawImage(ctx,CGRectMake(x0-(int)px+radius,side-(y0-(int)py+radius)-(y1-y0),x1-x0,y1-y0),crop);CGImageRelease(crop);CGImageRef sample=CGBitmapContextCreateImage(ctx);
- CGFloat rasterScale=MAX(2,self.window.backingScaleFactor),extent=side*magnification*rasterScale;size_t rasterSize=llround(136*rasterScale);CGContextRef raster=CGBitmapContextCreate(nullptr,rasterSize,rasterSize,8,rasterSize*4,space,kCGImageAlphaPremultipliedLast|kCGBitmapByteOrder32Big);CGContextSetInterpolationQuality(raster,kCGInterpolationNone);CGContextDrawImage(raster,CGRectMake((rasterSize-extent)/2,(rasterSize-extent)/2,extent,extent),sample);CGImageRelease(sample);
- CGImageRef zoom=CGBitmapContextCreateImage(raster);CALayer*picture=self.loupe.sublayers[0];picture.contents=(__bridge id)zoom;picture.contentsScale=rasterScale;CGImageRelease(zoom);CGContextRelease(raster);CGContextRelease(ctx);
- size_t i=(radius*side+radius)*4;unsigned a=tile[i+3];unsigned r=a?MIN(255,tile[i]*255/a):0,g=a?MIN(255,tile[i+1]*255/a):0,b=a?MIN(255,tile[i+2]*255/a):0;NSString*hex=colorValue(r,g,b,@"hex");CALayer*chip=self.loupe.sublayers[2];chip.backgroundColor=color(hex).CGColor;
- CATextLayer*value=(CATextLayer*)self.loupe.sublayers[3];NSAttributedString*valueText=[[NSAttributedString alloc]initWithString:colorValue(r,g,b,self.loupeColorFormat) attributes:@{NSFontAttributeName:font(self.theme,@"monoFonts",11),NSForegroundColorAttributeName:color(self.theme[@"on-ink"])}];value.string=valueText;
- CATextLayer*position=(CATextLayer*)self.loupe.sublayers[4];NSAttributedString*positionText=[[NSAttributedString alloc]initWithString:[NSString stringWithFormat:@"X %zu · Y %zu px",px,py] attributes:@{NSFontAttributeName:font(self.theme,@"monoFonts",11),NSForegroundColorAttributeName:color(self.theme[@"oat"])}];position.string=positionText;
- CGFloat width=MAX(160,MAX(ceil(valueText.size.width)+44,ceil(positionText.size.width)+24));CGFloat left=self.point.x+24+width<=W-8?self.point.x+24:self.point.x-width-24,top=self.point.y+24+200<=H-8?self.point.y+24:self.point.y-224;self.loupe.frame=CGRectMake(MAX(8,MIN(W-width-8,left)),MAX(8,MIN(H-208,top)),width,200);
- picture.frame=CGRectMake((width-136)/2,12,136,136);
- // The raster and grid share the same centered source tile. Start each separator at a source-pixel
- // boundary and cover one backing pixel, keeping it crisp at the display's actual raster density.
- self.loupeGrid.frame=picture.bounds;self.loupeGrid.contentsScale=rasterScale;self.loupeGrid.lineWidth=1/rasterScale;self.loupeGrid.hidden=!self.showLoupeGrid;self.loupeGrid.strokeColor=color(self.theme[@"on-ink"],.35).CGColor;
- self.loupeGridStep=magnification;self.loupeGridOffset=fmod((136-side*magnification)/2.0,magnification);if(self.loupeGridOffset<0)self.loupeGridOffset+=magnification;
- CGMutablePathRef grid=CGPathCreateMutable();for(CGFloat edge=self.loupeGridOffset;edge<136;edge+=magnification){CGFloat p=edge+.5/rasterScale;CGPathMoveToPoint(grid,nullptr,p,0);CGPathAddLineToPoint(grid,nullptr,p,136);CGPathMoveToPoint(grid,nullptr,0,p);CGPathAddLineToPoint(grid,nullptr,136,p);}self.loupeGrid.path=grid;CGPathRelease(grid);
- CALayer*center=self.loupe.sublayers[1];center.hidden=!self.showCrosshair;center.frame=CGRectMake((width-magnification)/2,80-magnification/2.0,magnification,magnification);value.frame=CGRectMake(32,151,width-44,20);position.frame=CGRectMake(12,173,width-24,20);}
+ [self updateSelection];
+ BOOL hideLoupe=self.frozen||hit(self.guide.frame,self.point);
+ self.crosshair.hidden=hideLoupe||!self.showCrosshair;
+ if(!self.crosshair.hidden){
+  self.crosshair.sublayers[0].frame=CGRectMake(0,self.point.y-.5,W,1);
+  self.crosshair.sublayers[1].frame=CGRectMake(self.point.x-.5,0,1,H);
+ }
+ self.loupe.hidden=hideLoupe;
+ if(!hideLoupe)[self updateLoupe];
  [CATransaction commit];
 }
--(void)mouseMoved:(NSEvent*)e{if(self.frozen)return;self.point=[self convertPoint:e.locationInWindow fromView:nil];if(self.chosen&&(hypot(self.point.x-self.choicePoint.x,self.point.y-self.choicePoint.y)>=5||!hit(rect(self.chosen),self.point)))self.chosen=nil;[self update];if(![self.mode isEqual:@"rect"]&&![self.mode isEqual:@"window"]&&hypot(self.point.x-self.lastHover.x,self.point.y-self.lastHover.y)>=5){self.lastHover=self.point;emit(@{@"type":@"hover",@"session":self.session,@"x":@(self.point.x),@"y":@(self.point.y)});}}
--(void)mouseDown:(NSEvent*)e{if(!self.imageFrame)return;if(self.frozen){if(e.clickCount==2&&![self.mode isEqual:@"scroll"]&&hit(self.selected,[self convertPoint:e.locationInWindow fromView:nil]))emit(@{@"type":@"copy",@"session":self.session});return;}[self mouseMoved:e];if([self.mode isEqual:@"window"]){if(self.target){self.frozen=YES;[self buildGuide];[self update];emit(@{@"type":@"window",@"session":self.session,@"id":self.target[@"id"],@"shadow":@((e.modifierFlags&NSEventModifierFlagOption)!=0)});}return;}self.down=self.point;self.pressed=YES;}
+-(void)mouseMoved:(NSEvent*)e{if(self.frozen)return;self.point=[self convertPoint:e.locationInWindow fromView:nil];if(self.chosen&&(hypot(self.point.x-self.choicePoint.x,self.point.y-self.choicePoint.y)>=5||!hit(rect(self.chosen),self.point)))self.chosen=nil;[self scheduleVisualUpdate];if(![self.mode isEqual:@"rect"]&&![self.mode isEqual:@"window"]&&hypot(self.point.x-self.lastHover.x,self.point.y-self.lastHover.y)>=5){self.lastHover=self.point;emit(@{@"type":@"hover",@"session":self.session,@"x":@(self.point.x),@"y":@(self.point.y)});}}
+-(void)mouseDown:(NSEvent*)e{if(!self.imageFrame)return;if(self.frozen){if(e.clickCount==2&&![self.mode isEqual:@"scroll"]&&hit(self.selected,[self convertPoint:e.locationInWindow fromView:nil]))emit(@{@"type":@"copy",@"session":self.session});return;}[self mouseMoved:e];[self flushVisualUpdate];if([self.mode isEqual:@"window"]){if(self.target){self.frozen=YES;[self buildGuide];[self update];emit(@{@"type":@"window",@"session":self.session,@"id":self.target[@"id"],@"shadow":@((e.modifierFlags&NSEventModifierFlagOption)!=0)});}return;}self.down=self.point;self.pressed=YES;}
 -(void)updateDrag:(BOOL)square{
  if(!self.dragging)return;
  CGFloat dx=self.point.x-self.down.x,dy=self.point.y-self.down.y;
  if(square){CGFloat d=MIN(MAX(fabs(dx),fabs(dy)),MIN(dx<0?self.down.x:self.bounds.size.width-self.down.x,dy<0?self.down.y:self.bounds.size.height-self.down.y));dx=dx<0?-d:d;dy=dy<0?-d:d;}
- self.selected=CGRectMake(MIN(self.down.x+dx,self.down.x),MIN(self.down.y+dy,self.down.y),fabs(dx),fabs(dy));[self update];
+ self.selected=CGRectMake(MIN(self.down.x+dx,self.down.x),MIN(self.down.y+dy,self.down.y),fabs(dx),fabs(dy));[self scheduleVisualUpdate];
 }
 -(void)mouseDragged:(NSEvent*)e{
  if(self.frozen||!self.pressed||self.fixedSize.width>0)return;
@@ -260,20 +481,63 @@ static void startDisplayMonitors(){
  if(hypot(self.point.x-self.down.x,self.point.y-self.down.y)>3)self.dragging=YES;
  [self updateDrag:(e.modifierFlags&NSEventModifierFlagShift)!=0];
 }
--(void)flagsChanged:(NSEvent*)e{if(!self.frozen&&self.pressed&&self.fixedSize.width==0)[self updateDrag:(e.modifierFlags&NSEventModifierFlagShift)!=0];}
--(void)mouseUp:(NSEvent*)e{if(self.frozen||!self.pressed||!self.imageFrame)return;self.pressed=NO;CGRect r=self.selected;if(r.size.width*CGImageGetWidth(self.imageFrame->image)/self.bounds.size.width<2||r.size.height*CGImageGetHeight(self.imageFrame->image)/self.bounds.size.height<2)return;self.frozen=YES;self.dragging=NO;
+-(void)flagsChanged:(NSEvent*)e{if(!self.frozen&&self.pressed&&self.fixedSize.width==0)[self updateDrag:(e.modifierFlags&NSEventModifierFlagShift)!=0];[self flushVisualUpdate];}
+-(void)mouseUp:(NSEvent*)e{[self flushVisualUpdate];if(self.frozen||!self.pressed||!self.imageFrame)return;self.pressed=NO;CGRect r=self.selected;if(r.size.width*CGImageGetWidth(self.imageFrame->image)/self.bounds.size.width<2||r.size.height*CGImageGetHeight(self.imageFrame->image)/self.bounds.size.height<2)return;self.frozen=YES;self.dragging=NO;
  // Leave the completed selection on screen until the editor has a composited frame.
  if([self.mode isEqual:@"scroll"]){[self buildGuide];[self update];}
  emit(@{@"type":[self.mode isEqual:@"scroll"]?@"scroll":@"select",@"session":self.session,@"rect":dictRect(r),@"kind":[self.mode isEqual:@"rect"]?@"rect":@"area"});}
 -(void)rightMouseDown:(NSEvent*)e{if(self.pressed){self.pressed=NO;self.dragging=NO;self.selected=CGRectZero;[self update];}else emit(@{@"type":@"cancel",@"session":self.session});}
--(void)scrollWheel:(NSEvent*)e{if(self.frozen||[self.mode isEqual:@"window"]||[self.mode isEqual:@"rect"]||!self.options.count)return;NSInteger index=0;for(NSUInteger i=0;i<self.options.count;i++)if(same(rect(self.options[i]),self.selected)){index=i;break;}index=(index+(e.scrollingDeltaY<0?1:-1)+(NSInteger)self.options.count)%self.options.count;self.chosen=self.options[index];self.choicePoint=self.point;[self update];}
--(void)keyDown:(NSEvent*)e{if(!self.imageFrame)return;NSString*k=e.charactersIgnoringModifiers.lowercaseString;if(e.keyCode==53&&self.pressed){self.pressed=NO;self.dragging=NO;self.selected=CGRectZero;[self update];return;}if(e.keyCode==53||((e.modifierFlags&NSEventModifierFlagCommand)&&[k isEqual:@"w"])) {[self button:({NSButton*b=[NSButton new];b.identifier=@"cancel";b;})];return;}if(self.frozen)return;if([k isEqual:@"r"]&&!(e.modifierFlags&(NSEventModifierFlagCommand|NSEventModifierFlagControl|NSEventModifierFlagOption|NSEventModifierFlagShift))){emit(@{@"type":@"last",@"session":self.session});return;}if(e.keyCode==36&&![self.mode isEqual:@"window"]&&self.selected.size.width>0){self.pressed=YES;[self mouseUp:e];emit(@{@"type":@"copy",@"session":self.session});return;}if([k isEqual:@"f"]&&!(e.modifierFlags&(NSEventModifierFlagCommand|NSEventModifierFlagControl))){NSButton*b=[NSButton new];b.identifier=@"screen";[self button:b];}else if([k isEqual:@" "]&&![self.mode isEqual:@"rect"]){NSButton*b=[NSButton new];b.identifier=[self.mode isEqual:@"area"]?@"window":@"area";[self button:b];}else if(e.keyCode==36&&[self.mode isEqual:@"window"]&&self.target){self.frozen=YES;[self buildGuide];[self update];emit(@{@"type":@"window",@"session":self.session,@"id":self.target[@"id"],@"shadow":@((e.modifierFlags&NSEventModifierFlagOption)!=0)});}}
+-(void)scrollWheel:(NSEvent*)e{[self flushVisualUpdate];if(self.frozen||[self.mode isEqual:@"window"]||[self.mode isEqual:@"rect"]||!self.options.count)return;NSInteger index=0;for(NSUInteger i=0;i<self.options.count;i++)if(same(rect(self.options[i]),self.selected)){index=i;break;}index=(index+(e.scrollingDeltaY<0?1:-1)+(NSInteger)self.options.count)%self.options.count;self.chosen=self.options[index];self.choicePoint=self.point;[self update];}
+-(BOOL)performKeyEquivalent:(NSEvent*)e{
+ if(!self.imageFrame)return NO;
+ NSEventModifierFlags mods=e.modifierFlags&NSEventModifierFlagDeviceIndependentFlagsMask;
+ if(mods==NSEventModifierFlagCommand&&[e.charactersIgnoringModifiers.lowercaseString isEqual:@"c"]){
+  [self flushVisualUpdate];
+  if([self.mode isEqual:@"scroll"])return NO;
+  if(self.frozen){
+   if(self.selected.size.width>0){emit(@{@"type":@"copy",@"session":self.session});return YES;}
+   return NO;
+  }
+  if([self.mode isEqual:@"window"]){
+   if(!self.target)return NO;
+   self.frozen=YES;[self buildGuide];[self update];
+   emit(@{@"type":@"window",@"session":self.session,@"id":self.target[@"id"],@"shadow":@NO});
+   emit(@{@"type":@"copy",@"session":self.session});
+   return YES;
+  }
+  if(self.selected.size.width>0){
+   self.pressed=YES;[self mouseUp:e];
+   if(self.frozen){emit(@{@"type":@"copy",@"session":self.session});return YES;}
+  }
+ }
+ return [super performKeyEquivalent:e];
+}
+-(void)keyDown:(NSEvent*)e{[self flushVisualUpdate];if(!self.imageFrame)return;NSString*k=e.charactersIgnoringModifiers.lowercaseString;if(e.keyCode==53&&self.pressed){self.pressed=NO;self.dragging=NO;self.selected=CGRectZero;[self update];return;}if(e.keyCode==53||((e.modifierFlags&NSEventModifierFlagCommand)&&[k isEqual:@"w"])) {[self button:({NSButton*b=[NSButton new];b.identifier=@"cancel";b;})];return;}if(self.frozen)return;if([k isEqual:@"r"]&&!(e.modifierFlags&(NSEventModifierFlagCommand|NSEventModifierFlagControl|NSEventModifierFlagOption|NSEventModifierFlagShift))){emit(@{@"type":@"last",@"session":self.session});return;}if(e.keyCode==36&&![self.mode isEqual:@"window"]&&self.selected.size.width>0){self.pressed=YES;[self mouseUp:e];emit(@{@"type":@"copy",@"session":self.session});return;}if([k isEqual:@"f"]&&!(e.modifierFlags&(NSEventModifierFlagCommand|NSEventModifierFlagControl))){NSButton*b=[NSButton new];b.identifier=@"screen";[self button:b];}else if([k isEqual:@" "]&&![self.mode isEqual:@"rect"]){NSButton*b=[NSButton new];b.identifier=[self.mode isEqual:@"area"]?@"window":@"area";[self button:b];}else if(e.keyCode==36&&[self.mode isEqual:@"window"]&&self.target){self.frozen=YES;[self buildGuide];[self update];emit(@{@"type":@"window",@"session":self.session,@"id":self.target[@"id"],@"shadow":@((e.modifierFlags&NSEventModifierFlagOption)!=0)});}}
 @end
 
-static void ensurePanel(NSDictionary*theme){if(panel){view.theme=theme;return;}panel=[[CapturePanel alloc]initWithContentRect:NSMakeRect(0,0,760,500) styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:NO];panel.releasedWhenClosed=NO;panel.excludedFromWindowsMenu=YES;panel.level=CGWindowLevelForKey(kCGScreenSaverWindowLevelKey);panel.collectionBehavior=NSWindowCollectionBehaviorCanJoinAllSpaces|NSWindowCollectionBehaviorFullScreenAuxiliary|NSWindowCollectionBehaviorStationary|NSWindowCollectionBehaviorIgnoresCycle;panel.hidesOnDeactivate=NO;panel.opaque=YES;panel.hasShadow=NO;panel.acceptsMouseMovedEvents=YES;panel.animationBehavior=NSWindowAnimationBehaviorNone;panel.title=@"Lasso 截图选择";view=[[CaptureView alloc]initWithFrame:panel.contentView.bounds];view.theme=theme;view.wantsLayer=YES;view.layer.geometryFlipped=YES;panel.contentView=view;
- view.backdrop=[CALayer layer];view.backdrop.contentsGravity=kCAGravityResize;[view.layer addSublayer:view.backdrop];view.shade=[CAShapeLayer layer];view.shade.fillColor=color(theme[@"ink"],.52).CGColor;[view.layer addSublayer:view.shade];view.outline=[CAShapeLayer layer];view.outline.fillColor=NSColor.clearColor.CGColor;view.outline.strokeColor=color(theme[@"clay"]).CGColor;view.outline.lineWidth=1.5;[view.layer addSublayer:view.outline];
- view.crosshair=[CAShapeLayer layer];view.crosshair.strokeColor=color(theme[@"on-ink"],.6).CGColor;view.crosshair.lineWidth=1;view.crosshair.fillColor=NSColor.clearColor.CGColor;[view.layer addSublayer:view.crosshair];
- view.loupe=[CALayer layer];view.loupe.backgroundColor=color(theme[@"ink"]).CGColor;view.loupe.cornerRadius=10;view.loupe.masksToBounds=YES;[view.layer addSublayer:view.loupe];CALayer*picture=[CALayer layer];picture.frame=CGRectMake(12,12,136,136);picture.magnificationFilter=kCAFilterNearest;picture.minificationFilter=kCAFilterNearest;picture.masksToBounds=YES;[view.loupe addSublayer:picture];view.loupeGrid=[CAShapeLayer layer];view.loupeGrid.fillColor=NSColor.clearColor.CGColor;[picture addSublayer:view.loupeGrid];CALayer*center=[CALayer layer];center.frame=CGRectMake(76,76,8,8);center.borderWidth=1;center.borderColor=color(theme[@"on-ink"]).CGColor;center.shadowColor=color(theme[@"ink"]).CGColor;center.shadowOpacity=1;center.shadowRadius=0;center.shadowOffset=CGSizeMake(1,1);[view.loupe addSublayer:center];CALayer*swatch=[CALayer layer];swatch.frame=CGRectMake(12,154,12,12);swatch.cornerRadius=3;[view.loupe addSublayer:swatch];[view.loupe addSublayer:label(@"",CGRectMake(32,151,116,20),color(theme[@"on-ink"]),font(theme,@"monoFonts",11))];[view.loupe addSublayer:label(@"",CGRectMake(12,173,148,20),color(theme[@"oat"]),font(theme,@"monoFonts",11))];}
+static void ensurePanel(){if(panel)return;panel=[[CapturePanel alloc]initWithContentRect:NSMakeRect(0,0,760,500) styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:NO];panel.releasedWhenClosed=NO;panel.excludedFromWindowsMenu=YES;panel.level=CGWindowLevelForKey(kCGScreenSaverWindowLevelKey);panel.collectionBehavior=NSWindowCollectionBehaviorCanJoinAllSpaces|NSWindowCollectionBehaviorFullScreenAuxiliary|NSWindowCollectionBehaviorStationary|NSWindowCollectionBehaviorIgnoresCycle;panel.hidesOnDeactivate=NO;panel.opaque=YES;panel.hasShadow=NO;panel.acceptsMouseMovedEvents=YES;panel.animationBehavior=NSWindowAnimationBehaviorNone;panel.title=@"Lasso 截图选择";view=[[CaptureView alloc]initWithFrame:panel.contentView.bounds];view.wantsLayer=YES;view.layer.geometryFlipped=YES;panel.contentView=view;
+ view.backdrop=[CALayer layer];view.backdrop.contentsGravity=kCAGravityResize;[view.layer addSublayer:view.backdrop];
+ view.shade=[CALayer layer];[view.layer addSublayer:view.shade];
+ for(int i=0;i<4;i++)[view.shade addSublayer:[CALayer layer]];
+ view.outline=[CALayer layer];view.outline.backgroundColor=NSColor.clearColor.CGColor;
+ view.outline.borderWidth=1.5;[view.layer addSublayer:view.outline];
+ view.crosshair=[CALayer layer];[view.layer addSublayer:view.crosshair];
+ for(int i=0;i<2;i++)[view.crosshair addSublayer:[CALayer layer]];
+ view.loupe=[CALayer layer];view.loupe.cornerRadius=10;view.loupe.masksToBounds=YES;[view.layer addSublayer:view.loupe];
+ CALayer*picture=[CALayer layer];picture.frame=CGRectMake(12,12,136,136);
+ picture.magnificationFilter=kCAFilterNearest;picture.minificationFilter=kCAFilterNearest;
+ picture.masksToBounds=YES;[view.loupe addSublayer:picture];
+ view.loupeGrid=[CAShapeLayer layer];view.loupeGrid.fillColor=NSColor.clearColor.CGColor;
+ [picture addSublayer:view.loupeGrid];
+ CALayer*center=[CALayer layer];center.borderWidth=1;
+ center.shadowOpacity=1;center.shadowRadius=0;center.shadowOffset=CGSizeMake(1,1);
+ [view.loupe addSublayer:center];
+ CALayer*swatch=[CALayer layer];swatch.frame=CGRectMake(12,154,12,12);swatch.cornerRadius=3;
+ [view.loupe addSublayer:swatch];
+ [view.loupe addSublayer:[CATextLayer layer]];
+ [view.loupe addSublayer:[CATextLayer layer]];
+ view.sizeLabel=[CATextLayer layer];view.sizeLabel.cornerRadius=6;[view.layer addSublayer:view.sizeLabel];
+}
 // Window ordering animation and Core Animation layer actions are independent.
 // Reused panels must publish the new screen geometry and image in one nonanimated transaction.
 static void withoutCaptureAnimation(void (^updates)(void)) {
@@ -295,8 +559,9 @@ static napi_value warmup(napi_env e,napi_callback_info info){
    CTFontManagerRegisterFontsForURL((__bridge CFURLRef)[NSURL fileURLWithPath:file],kCTFontManagerScopeProcess,nullptr);
   }
  }
- ensurePanel(theme);
+ ensurePanel();
  withoutCaptureAnimation(^{
+  [view applyTheme:theme];
   if(!view.imageFrame){
    NSRect target=NSScreen.screens.firstObject.frame;
    [panel setFrame:target display:NO];
@@ -542,10 +807,12 @@ static napi_value show(napi_env e,napi_callback_info info) {
  CGRect b=f->second->bounds;CGFloat desktopTop=NSScreen.screens[0].frame.size.height;
  NSRect placement=NSMakeRect(b.origin.x,desktopTop-b.origin.y-b.size.height,b.size.width,b.size.height);
  activeDisplayId=d[@"displayId"]?[d[@"displayId"] unsignedIntValue]:0;
- if(!activeDisplayId){
-  CGPoint center=CGPointMake(NSMidX(placement),NSMidY(placement));
-  for(NSScreen*s in NSScreen.screens){
-   if(NSPointInRect(center,s.frame)){activeDisplayId=[s.deviceDescription[@"NSScreenNumber"] unsignedIntValue];break;}
+ activeScreenFrame=NSZeroRect;
+ CGPoint center=CGPointMake(NSMidX(placement),NSMidY(placement));
+ for(NSScreen*s in NSScreen.screens){
+  uint32_t did=[s.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+  if(activeDisplayId?did==activeDisplayId:NSPointInRect(center,s.frame)){
+   activeDisplayId=did;activeScreenFrame=s.frame;break;
   }
  }
  allowDisplaySwitch=[d[@"allowDisplaySwitch"] boolValue];
@@ -556,7 +823,11 @@ static napi_value show(napi_env e,napi_callback_info info) {
    }
    [view setFrameSize:b.size];
    view.backdrop.frame=view.bounds;view.backdrop.contents=(__bridge id)f->second->image;
-   view.backdrop.contentsScale=f->second->scale;view.shade.frame=view.bounds;view.outline.frame=view.bounds;view.crosshair.frame=view.bounds;
+   view.backdrop.contentsScale=f->second->scale;view.crosshair.frame=view.bounds;
+   CGFloat scale=panel.backingScaleFactor;
+   view.sizeLabel.contentsScale=scale;
+   view.loupe.sublayers[3].contentsScale=scale;
+   view.loupe.sublayers[4].contentsScale=scale;
    NSPoint mouse=[view convertPoint:[panel convertPointFromScreen:NSEvent.mouseLocation] fromView:nil];
    view.point=d[@"pointer"]?CGPointMake([d[@"pointer"][@"x"] doubleValue],[d[@"pointer"][@"y"] doubleValue]):mouse;
    view.selected=CGRectZero;[view buildGuide];[view update];[view layoutSubtreeIfNeeded];
@@ -565,10 +836,12 @@ static napi_value show(napi_env e,napi_callback_info info) {
    [view setNeedsDisplay:YES];[view displayIfNeeded];
  });
  startDisplayMonitors();
- [CATransaction flush];return nullptr;
+ [CATransaction flush];
+ preparePixels(f->second);
+ return nullptr;
 }
-static napi_value update(napi_env e,napi_callback_info info){size_t n=1;napi_value a[1];napi_get_cb_info(e,info,&n,a,nullptr,nullptr);NSDictionary*d=json(e,a[0]);if(![view.session isEqual:d[@"session"]])return nullptr;if(d[@"candidates"]){view.candidates=d[@"candidates"];if(view.frozen&&!d[@"message"]&&!d[@"resume"])return nullptr;}if(d[@"message"]){view.message=d[@"message"];view.frozen=YES;[view buildGuide];}if(d[@"resume"]){view.frozen=NO;view.message=@"";[view buildGuide];}[view update];return nullptr;}
-static napi_value hide(napi_env,napi_callback_info){stopDisplayMonitors();activeDisplayId=0;allowDisplaySwitch=NO;[CATransaction begin];[CATransaction setDisableActions:YES];[panel orderOut:nil];view.pressed=NO;view.dragging=NO;view.frozen=YES;view.imageFrame=nullptr;view.windows=@[];view.candidates=@[];view.options=@[];view.chosen=nil;view.backdrop.contents=nil;if(view.loupe.sublayers.count)view.loupe.sublayers[0].contents=nil;[CATransaction commit];[CATransaction flush];return nullptr;}
+static napi_value update(napi_env e,napi_callback_info info){size_t n=1;napi_value a[1];napi_get_cb_info(e,info,&n,a,nullptr,nullptr);NSDictionary*d=json(e,a[0]);if(![view.session isEqual:d[@"session"]])return nullptr;if(d[@"candidates"]){view.candidates=d[@"candidates"];if(view.frozen&&!d[@"message"]&&!d[@"resume"]){[view flushVisualUpdate];return nullptr;}}if(d[@"message"]){view.message=d[@"message"];view.frozen=YES;[view buildGuide];}if(d[@"resume"]){view.frozen=NO;view.message=@"";[view buildGuide];}[view update];return nullptr;}
+static napi_value hide(napi_env,napi_callback_info){stopDisplayMonitors();activeDisplayId=0;allowDisplaySwitch=NO;[CATransaction begin];[CATransaction setDisableActions:YES];[panel orderOut:nil];view.needsVisualUpdate=NO;view.pressed=NO;view.dragging=NO;view.frozen=YES;view.imageFrame=nullptr;view.windows=@[];view.candidates=@[];view.options=@[];view.chosen=nil;view.backdrop.contents=nil;if(view.loupe.sublayers.count)view.loupe.sublayers[0].contents=nil;[CATransaction commit];[CATransaction flush];return nullptr;}
 static napi_value focus(napi_env,napi_callback_info){if(view.imageFrame){[panel makeKeyAndOrderFront:nil];[panel makeFirstResponder:view];}return nullptr;}
 static napi_value releaseFrame(napi_env e,napi_callback_info info){size_t n=1;napi_value a[1];napi_get_cb_info(e,info,&n,a,nullptr,nullptr);frames.erase(text(e,a[0]).UTF8String);return nullptr;}
 static napi_value invalidate(napi_env,napi_callback_info){
@@ -593,8 +866,9 @@ static napi_value setInlinePresentation(napi_env env,napi_callback_info info){
 static napi_value windowID(napi_env e,napi_callback_info info){size_t n=1;napi_value a[1];napi_get_cb_info(e,info,&n,a,nullptr,nullptr);void*bytes;size_t length;napi_get_buffer_info(e,a[0],&bytes,&length);NSView*windowView=(__bridge NSView*)(*(void**)bytes);napi_value value;napi_create_uint32(e,(uint32_t)windowView.window.windowNumber,&value);return value;}
 static void freeImage(void*info,const void*,size_t){delete (std::vector<unsigned char>*)info;}
 static napi_value createFrame(napi_env e,napi_callback_info info){size_t n=1;napi_value a[1],data;napi_get_cb_info(e,info,&n,a,nullptr,nullptr);size_t width=num(e,a[0],"width"),height=num(e,a[0],"height");napi_get_named_property(e,a[0],"data",&data);void*bytes;size_t length;if(napi_get_buffer_info(e,data,&bytes,&length)!=napi_ok||!width||!height||length!=width*height*4){napi_throw_error(e,nullptr,"无效的图片像素");return nullptr;}auto*storage=new std::vector<unsigned char>((unsigned char*)bytes,(unsigned char*)bytes+length);CGDataProviderRef provider=CGDataProviderCreateWithData(storage,storage->data(),length,freeImage);CGColorSpaceRef space=srgbColorSpace();auto frame=std::make_shared<Frame>();frame->image=CGImageCreate(width,height,8,32,width*4,space,kCGBitmapByteOrder32Little|kCGImageAlphaPremultipliedFirst,provider,nullptr,false,kCGRenderingIntentDefault);CGDataProviderRelease(provider);frame->bounds=CGRectMake(num(e,a[0],"logicalX",0),num(e,a[0],"logicalY",0),num(e,a[0],"logicalWidth",width),num(e,a[0],"logicalHeight",height));frame->scale=width/frame->bounds.size.width;NSString*id=NSUUID.UUID.UUIDString;frames[id.UTF8String]=frame;napi_value out;napi_create_object(e,&out);napi_set_named_property(e,out,"id",js(e,id));set(e,out,"width",width);set(e,out,"height",height);set(e,out,"scale",frame->scale);set(e,out,"hostTimeMs",CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()))*1000);napi_set_named_property(e,out,"bounds",rectJS(e,frame->bounds));return out;}
-static napi_value render(napi_env e,napi_callback_info){[view displayIfNeeded];size_t width=llround(view.bounds.size.width*2),height=llround(view.bounds.size.height*2);std::vector<unsigned char>bytes(width*height*4);CGColorSpaceRef space=srgbColorSpace();CGContextRef ctx=CGBitmapContextCreate(bytes.data(),width,height,8,width*4,space,kCGBitmapByteOrder32Little|kCGImageAlphaPremultipliedFirst);CGContextTranslateCTM(ctx,0,height);CGContextScaleCTM(ctx,2,-2);[view.layer renderInContext:ctx];CGContextRelease(ctx);napi_value out,data;napi_create_object(e,&out);set(e,out,"width",width);set(e,out,"height",height);napi_create_buffer_copy(e,bytes.size(),bytes.data(),nullptr,&data);napi_set_named_property(e,out,"data",data);return out;}
+static napi_value render(napi_env e,napi_callback_info){[view flushVisualUpdate];[view displayIfNeeded];size_t width=llround(view.bounds.size.width*2),height=llround(view.bounds.size.height*2);std::vector<unsigned char>bytes(width*height*4);CGColorSpaceRef space=srgbColorSpace();CGContextRef ctx=CGBitmapContextCreate(bytes.data(),width,height,8,width*4,space,kCGBitmapByteOrder32Little|kCGImageAlphaPremultipliedFirst);CGContextTranslateCTM(ctx,0,height);CGContextScaleCTM(ctx,2,-2);[view.layer renderInContext:ctx];CGContextRelease(ctx);napi_value out,data;napi_create_object(e,&out);set(e,out,"width",width);set(e,out,"height",height);napi_create_buffer_copy(e,bytes.size(),bytes.data(),nullptr,&data);napi_set_named_property(e,out,"data",data);return out;}
 static napi_value snapshot(napi_env e,napi_callback_info){
+ [view flushVisualUpdate];
  napi_value o;napi_create_object(e,&o);set(e,o,"visible",panel.isVisible);set(e,o,"focused",panel.isKeyWindow);set(e,o,"frameCount",frames.size());set(e,o,"windowId",panel.windowNumber);napi_set_named_property(e,o,"session",js(e,view.session?:@""));napi_set_named_property(e,o,"mode",js(e,view.mode?:@""));napi_set_named_property(e,o,"selection",rectJS(e,view.selected));napi_set_named_property(e,o,"bounds",rectJS(e,view.bounds));
  set(e,o,"showCrosshair",view.showCrosshair);set(e,o,"crosshairVisible",!view.crosshair.hidden&&panel.isVisible);set(e,o,"loupeMagnification",view.loupeMagnification);napi_set_named_property(e,o,"loupeColorFormat",js(e,view.loupeColorFormat));
  set(e,o,"showLoupeGrid",view.showLoupeGrid);set(e,o,"loupeGridVisible",panel.isVisible&&view.imageFrame&&!view.loupe.hidden&&!view.loupeGrid.hidden&&view.loupeGrid.path&&!CGPathIsEmpty(view.loupeGrid.path));napi_set_named_property(e,o,"loupeGrid",rectJS(e,[view.loupeGrid convertRect:view.loupeGrid.bounds toLayer:view.layer]));set(e,o,"loupeGridStep",view.loupeGridStep);set(e,o,"loupeGridOffset",view.loupeGridOffset);set(e,o,"loupeGridLineWidth",view.loupeGrid.lineWidth);set(e,o,"loupeRasterScale",view.loupeGrid.contentsScale);

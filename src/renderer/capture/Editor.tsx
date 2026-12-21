@@ -293,6 +293,7 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
   const [regionPanelOpen, setRegionPanelOpen] = useState(false);
   const ocrCache = useRef<{ content: string; mode: OCRMode; enhance: boolean; lines: OCRLine[]; barcodes: BarcodeItem[] } | null>(null);
   const forceOCR = useRef(false);
+  const [readyForOCR, setReadyForOCR] = useState(false);
   const initialOCR = useRef(true);
   const version = useRef(state.checkpoint?.revision ?? 0);
   const mutating = useRef(false);
@@ -455,14 +456,16 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
 
   useEffect(() => {
     if (!ready) return;
-    if (!region) {
+    const notifyReady = () => {
       window.screenshot.ready(state.id, state.editId);
-      return;
-    }
+      // First OCR encodes the entire crop. Let the editor paint before starting it.
+      setReadyForOCR(true);
+    };
+    if (!region) return notifyReady();
     editorRoot.current?.focus({ preventScroll: true });
     // Give the committed crop and backdrop a paint before main requests their composited frame.
     let pending = requestAnimationFrame(() => {
-      pending = requestAnimationFrame(() => window.screenshot.ready(state.id, state.editId));
+      pending = requestAnimationFrame(notifyReady);
     });
     return () => cancelAnimationFrame(pending);
   }, [ready, Boolean(region), state.id, state.editId]);
@@ -489,7 +492,7 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
   );
 
   useEffect(() => {
-    if (!ready || !crop) return;
+    if (!readyForOCR || !crop) return;
     const current = version.current;
     let canceled = false;
     const content = engine.current!.contentKey;
@@ -538,7 +541,7 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
       canceled = true;
       clearTimeout(timer);
     };
-  }, [ready, revision, retry, ocrMode, enhance]);
+  }, [readyForOCR, revision, retry, ocrMode, enhance]);
 
   useEffect(() => {
     const update = () => {

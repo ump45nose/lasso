@@ -142,20 +142,25 @@ export class CaptureManager {
 
     ipcMain.on('screenshot:ready',async(e,id:string,editId:string)=>{
       const win=this.win;
-      if(!owns(e)||!win||this.state?.id!==id||this.state.editId!==editId||this.presented)return;
-      if(this.state.editableRegion&&this.native.snapshot().visible){
-        // Map the editor below the frozen picker before reading its compositor surface.
-        win.showInactive();
+      if(!owns(e)||!win||this.state?.id!==id||this.state.phase!=='result'||this.state.editId!==editId||this.presented)return;
+      if(this.state.editableRegion){
+        if(!win.isVisible())win.showInactive();
+        let hasFrame=false;
         try{
           const frame=await win.webContents.capturePage({x:0,y:0,width:1,height:1});
-          if(frame.isEmpty())throw Error('编辑器首帧为空');
+          hasFrame=!frame.isEmpty();
         }catch{
-          if(this.win===win&&this.state?.editId===editId){win.hide();this.native.update({session:id,message:'编辑器未能显示，请重试或取消'});}
+          // Only a visible picker can offer retry. Otherwise reveal the editor.
+        }
+        // Reselecting or starting a scroll can change phase without changing the edit ID.
+        if(this.win!==win||this.state?.phase!=='result'||this.state.editId!==editId||this.presented)return;
+        if(!hasFrame&&this.native.snapshot().visible){
+          this.hideEditor();
+          this.native.update({session:id,message:'编辑器未能显示，请重试或取消'});
           return;
         }
-        if(this.win!==win||this.state?.editId!==editId||this.presented)return;
       }
-      this.presented=true;
+      win.setOpacity(1);this.presented=true;
       win.show();app.focus({steal:true});win.focus();this.native.hide();this.handoff=null;
       if(this.pendingCopy){this.pendingCopy=false;this.state.copyIntent=(this.state.copyIntent??0)+1;this.publish();}
       this.timing.editorReady=performance.now()-this.startedAt;this.timing.handoff=this.selectedAt?performance.now()-this.selectedAt:0;
@@ -172,7 +177,15 @@ export class CaptureManager {
     });
     ipcMain.handle('screenshot:action',(e,a:string)=>{assert(e);return result(()=>this.action(a));});
     ipcMain.handle('screenshot:scroll-action',(e,a:ScrollCaptureAction)=>{assert(e);return result(()=>this.scrollAction(a));});
-    ipcMain.on('screenshot:load-error',(e,id:string)=>{if(!owns(e)||this.state?.editId!==id)return;if(this.native.snapshot().visible)this.native.update({session:this.state.id,message:'编辑器未能准备好，请重试或取消'});else{this.win?.show();app.focus({steal:true});this.win?.focus();}});
+    ipcMain.on('screenshot:load-error',(e,id:string)=>{
+      if(!owns(e)||this.state?.editId!==id)return;
+      if(this.native.snapshot().visible){
+        this.hideEditor();
+        this.native.update({session:this.state.id,message:'编辑器未能准备好，请重试或取消'});
+      }else{
+        this.win?.setOpacity(1);this.win?.show();app.focus({steal:true});this.win?.focus();
+      }
+    });
     ipcMain.handle('screenshot:export',(e,frame:CaptureFrame,action:ExportAction,format:ScreenshotOutputFormat,contentMode?:ScreenshotExportContentMode,presetId?:string)=>{assert(e);return result(()=>this.exportFrame(frame,action,format,contentMode,presetId));});
     const session=(e:IpcMainEvent|IpcMainInvokeEvent):EditorSession=>{assert(e);return {
       edit:()=>{const s=this.state;if(s?.phase!=='result'||!s.selection)throw Error('截图编辑会话已结束');return {id:s.editId,revision:this.editRevision};},
@@ -199,8 +212,9 @@ export class CaptureManager {
     void this.prepareWindow().catch(error=>console.warn('[memory] editor preparation',error.message));
   }
   private prepareWindow():Promise<BrowserWindow>{
+    if(this.cachedWindow&&this.state)this.cachedWindow.webContents.setBackgroundThrottling(false);
     if(this.sleepJob)return this.sleepJob.then(()=>this.prepareWindow());
-    if(this.windowReady)return this.windowReady.then(win=>{win.webContents.setBackgroundThrottling(false);return win;});
+    if(this.windowReady)return this.windowReady;
     const win=new BrowserWindow({width:760,height:500,frame:false,show:false,backgroundColor:'#242320',resizable:false,movable:false,fullscreenable:false,hasShadow:false,enableLargerThanScreen:true,webPreferences:{preload:join(__dirname,'capture-preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true,backgroundThrottling:false}});
     this.cachedWindow=win;
     // On macOS hiding an unfocused window may emit neither hide nor blur.
@@ -215,8 +229,10 @@ export class CaptureManager {
     closeOnCommandW(win);
     win.on('close',event=>{if(!this.disposed){event.preventDefault();this.cancel(this.state?.origin==='clipboard');}});
     win.on('closed',()=>{if(this.win===win)this.release();if(this.cachedWindow===win){this.cachedWindow=null;this.windowReady=null;}});
-    this.updateIdle();
-    this.windowReady=win.loadFile(join(__dirname,'renderer/index.html'),{query:{surface:'screenshot'}}).then(()=>win).catch(error=>{win.destroy();throw error;});
+    this.windowReady=win.loadFile(join(__dirname,'renderer/index.html'),{query:{surface:'screenshot'}}).then(()=>{
+      this.updateIdle();
+      return win;
+    }).catch(error=>{win.destroy();throw error;});
     return this.windowReady;
   }
   /** Preparing the reusable renderer does not give an ended capture ownership of that window. */
@@ -236,7 +252,7 @@ export class CaptureManager {
   private appVisibility=()=>{setImmediate(()=>this.updateIdle());};
   private updateIdle(){
     const w=this.cachedWindow,visible=Boolean(w&&!w.isDestroyed()&&w.isVisible()&&!w.isMinimized()&&!app.isHidden());
-    if(w&&!w.isDestroyed())w.webContents.setBackgroundThrottling(!visible&&(this.presented||!this.state||!!this.suspended));
+    if(w&&!w.isDestroyed()&&!w.webContents.isLoadingMainFrame())w.webContents.setBackgroundThrottling(!visible&&(this.presented||!this.state||!!this.suspended));
     this.idle.active(!w||visible||this.state?.phase!=='result'||!!this.suspended);
   }
   private async suspendEditor(){
@@ -260,9 +276,8 @@ export class CaptureManager {
       await writeFile(join(directory,'editor.json'),JSON.stringify(checkpoint),{mode:0o600});
       if(!hidden()||epoch!==this.epoch)return;
       this.suspended={directory,bounds:win.getBounds(),sources};
-      this.win=null;this.presented=false;
+      this.hideEditor();this.win=null;
       setWindowPresence(win,false);
-      win.hide();
       win.setAlwaysOnTop(false);
       win.setVisibleOnAllWorkspaces(false,{skipTransformProcessType:true});
       win.webContents.send('screenshot:changed',null);
@@ -293,11 +308,12 @@ export class CaptureManager {
       this.imageLoader=async()=>{const pixels=await this.native.pixels(source.frame.id,{format:'bgra',rect:s.imageCrop??source.rect});return nativeImage.createFromBitmap(Buffer.from(pixels.data.buffer,pixels.data.byteOffset,pixels.data.byteLength),{width:pixels.width,height:pixels.height});};
       const win=await this.prepareWindow();if(!this.claimWindow(win,s,epoch))return;
       this.configureResult();if(s.presentation==='window')win.setBounds(saved.bounds);
-      this.suspended=null;await rm(saved.directory,{recursive:true,force:true});this.publish();
+      this.suspended=null;this.publish();
+      void rm(saved.directory,{recursive:true,force:true}).catch(error=>console.warn('[memory] sleep cleanup',(error as Error).message));
       console.info('[memory] editor waking',s.id);
       this.changed();
     }catch(error){
-      if(this.suspended){for(const frame of restored.values()){this.native.release(frame.id);this.ownedFrames.delete(frame.id);}this.pixelSources.clear();this.screenFrame=null;}
+      if(this.suspended){this.hideEditor();this.win=null;for(const frame of restored.values()){this.native.release(frame.id);this.ownedFrames.delete(frame.id);}this.pixelSources.clear();this.screenFrame=null;}
       throw error;
     }finally{this.waking=false;this.updateIdle();}
   }
@@ -426,7 +442,7 @@ export class CaptureManager {
   deleteRegionPreset(id:string){this.savePreferences({...this.settings(),regionPresets:this.settings().regionPresets.filter(p=>p.id!==id)});delete this.regionsStore.placements[id];this.regionsStore.save();}
   private clearRegion(){
     const s=this.state,frame=this.screenFrame;if(!s?.editableRegion||!frame)throw Error('当前图片不能重新选区');this.assertCaptureDisplay();
-    this.win?.hide();this.presented=false;this.ocr.reset();this.image=null;this.imageTask=null;this.imageLoader=null;this.initialRegionPng=null;this.automaticReady=null;this.automaticGeneration++;this.handoff=null;
+    this.hideEditor();this.ocr.reset();this.image=null;this.imageTask=null;this.imageLoader=null;this.initialRegionPng=null;this.automaticReady=null;this.automaticGeneration++;this.handoff=null;
     for(const id of new Set([s.imageFrame,s.backdropFrame]))if(id)this.dropSource(id);
     this.pendingCopy=false;
     Object.assign(s,{phase:'selecting',backdropFrame:undefined,checkpoint:undefined,copyIntent:undefined,outputError:undefined,outputStatus:undefined,editableRegion:undefined,annotations:undefined,width:this.bounds.width,height:this.bounds.height,pixelWidth:frame.width,pixelHeight:frame.height,selection:null,imageFrame:undefined,placement:undefined,mode:s.captureKind==='rect'?'rect':'area'});
@@ -465,17 +481,15 @@ export class CaptureManager {
     const showInline=s.mode==='rect'?actions.rect.show:(actions.area.show||actions.rect.show);
     if(!showInline||this.state!==s||s.phase!=='selecting')return;
     if(!s.backdropFrame)s.backdropFrame=this.keepFrame(frame);
-    const epoch=this.epoch,bounds={...this.bounds};
+    const epoch=this.epoch;
     void this.prepareWindow().then(win=>{
-      if(this.disposed||this.epoch!==epoch||this.state!==s||s.phase!=='selecting'||win.isDestroyed())return;
-      if(!win.isVisible()){
-        const current=win.getBounds();
-        if(current.x!==bounds.x||current.y!==bounds.y||current.width!==bounds.width||current.height!==bounds.height)win.setBounds(bounds);
-      }
+      if(this.disposed||this.epoch!==epoch||this.state!==s||s.phase!=='selecting'||s.mode==='window'||this.screenFrame!==frame||win.isDestroyed())return;
+      if(this.native.snapshot().visible)this.prepareOverlay(win,true);
       win.webContents.send('screenshot:changed',this.editorState());
     }).catch(error=>console.warn('[memory] editor preparation',error.message));
   }
   private applyDisplaySwitch(s:ScreenshotState,entry:{display:Electron.Display;frame:NativeFrame}){
+    this.hideEditor();
     this.detection.stop();
     if(s.backdropFrame){this.dropSource(s.backdropFrame);s.backdropFrame=undefined;}
     this.captureDisplay=bindDisplay(entry.display);
@@ -533,7 +547,7 @@ export class CaptureManager {
     if(this.recording.nativeEvent(event))return;
     if(this.state?.id!==event.session)return;
     const s=this.state;
-    if(event.type==='copy'){this.pendingCopy=true;if(s.phase==='result'&&this.presented){this.pendingCopy=false;s.copyIntent=(s.copyIntent??0)+1;this.publish();}return;}
+    if(event.type==='copy'){if(this.scrollRequested||this.scrollPreparing||this.scroll||s.phase==='scrolling'||s.phase==='review')return;this.pendingCopy=true;if(s.phase==='result'&&this.presented){this.pendingCopy=false;s.copyIntent=(s.copyIntent??0)+1;this.publish();}return;}
     if(event.type==='last'){const area=this.efficiency.rememberedArea;if(area&&this.captureDisplay&&sameCaptureDisplay(area.display,this.captureDisplay))void this.select(area.rect).catch(error=>this.native.update({session:s.id,message:error.message}));else this.native.update({session:s.id,message:'上次区域不在当前显示器，请重新选择'});return;}
     if(event.type==='shown'){
       if(!this.timing.nativeReady){this.timing.nativeReady=performance.now()-this.startedAt;console.info('[capture-timing]',JSON.stringify(this.timing));}
@@ -547,10 +561,15 @@ export class CaptureManager {
     }
     if(event.type==='hover'){this.detection.hover(event.x!,event.y!);return;}
     if(event.type==='display'&&typeof event.displayId==='number'){this.switchDisplay(event.displayId);return;}
-    if(event.type==='mode'){s.mode=event.mode;if(event.mode!=='window'){if(this.screenFrame)this.preloadBackdrop(s,this.screenFrame);void this.detection.start(this.screenFrame).catch(error=>console.warn('[capture-detection]',error));}return;}
+    if(event.type==='mode'){
+      s.mode=event.mode;
+      if(s.mode==='window'){if(!this.presented)this.hideEditor();return;}
+      if(this.screenFrame)this.preloadBackdrop(s,this.screenFrame);
+      void this.detection.start(this.screenFrame).catch(error=>console.warn('[capture-detection]',error));return;
+    }
     if(event.type==='cancel'){this.cancel();return;}
     const operation=async()=>{
-      if(event.type==='retry'){this.refreshPixelReferences();if(this.handoff){this.win?.hide();this.presented=false;await this.handoff();}else this.native.update({session:s.id,resume:true});return;}
+      if(event.type==='retry'){this.hideEditor();this.refreshPixelReferences();if(this.handoff){await this.handoff();}else this.native.update({session:s.id,resume:true});return;}
       if(event.type==='select'){if(this.scrollRequested)await this.startScroll(event.rect!);else{s.captureKind=event.kind;await this.select(event.rect!);}}
       else if(event.type==='screen'){s.captureKind='screen';await this.select({x:0,y:0,width:s.width,height:s.height},false);}
       else if(event.type==='window')await this.captureWindow(event.id!,event.shadow===true);
@@ -602,8 +621,8 @@ export class CaptureManager {
       if(epoch!==this.epoch||this.state!==s||!unchanged())throw Error('截图会话或显示器已变化');
       await session.pause();
       if(epoch!==this.epoch||this.state!==s||!unchanged())throw Error('截图会话或显示器已变化');
-      this.native.hide();win.hide();this.detection.stop();this.ocr.reset();this.image=null;this.imageTask=null;this.imageLoader=null;this.initialRegionPng=null;this.automaticReady=null;this.automaticGeneration++;
-      this.scroll=session;committed=true;this.scrollRequested=false;
+      this.hideEditor();this.native.hide();this.detection.stop();this.ocr.reset();this.image=null;this.imageTask=null;this.imageLoader=null;this.initialRegionPng=null;this.automaticReady=null;this.automaticGeneration++;
+      this.scroll=session;committed=true;this.scrollRequested=false;this.pendingCopy=false;
       const m=session.metadata;
       Object.assign(s,{captureKind:'scroll',editableRegion:undefined,annotations:undefined,pixelScale:{x:frame.width/this.bounds.width,y:frame.height/this.bounds.height},phase:'scrolling',placement:undefined,candidates:[],windows:[],selection:null,scroll:{status:'paused',width:m.width,height:m.height,segments:m.segments,seams:m.seams,direction:m.direction,segmentSizes:m.segmentSizes,reversedTrimmed:m.reversedTrimmed,message:session.message}});
       setWindowPresence(win,false);win.setMinimumSize(0,0);win.setResizable(false);win.setMovable(false);win.setAlwaysOnTop(true,'screen-saver');win.setVisibleOnAllWorkspaces(true,{visibleOnFullScreen:true});win.setFocusable(false);win.setBounds(controls);win.setBackgroundColor('#141413');this.publish();win.showInactive();
@@ -635,7 +654,7 @@ export class CaptureManager {
     try{
       const reply=await session.finish();if(this.scroll!==session||this.state!==s)return;
       this.setScrollPreview(reply,message);
-      const win=this.win!;win.hide();win.setFocusable(true);win.setResizable(true);win.setMovable(true);win.setHasShadow(true);win.setMinimumSize(760,500);
+      const win=this.win!;this.hideEditor();win.setFocusable(true);win.setResizable(true);win.setMovable(true);win.setHasShadow(true);win.setMinimumSize(760,500);
       setWindowPresence(win,true);
       const area=screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
       win.setBounds(area);win.setBackgroundColor('#E9E6DD');win.setAlwaysOnTop(true,'floating');win.show();app.focus({steal:true});win.focus();
@@ -702,20 +721,43 @@ export class CaptureManager {
     Object.assign(s,{editId:randomUUID(),imageFrame:reuseBackdrop?s.backdropFrame!:this.keepFrame(source??this.importFrame(image!),sourceRect),imageCrop:inline?sourceRect:undefined,width:size.width,height:size.height,pixelWidth:size.width,pixelHeight:size.height,pixelScale:{x:size.width/placement.width,y:size.height/placement.height},saveFormat:this.preferences.format,candidates:[],windows:[],selection:{x:0,y:0,...size},placement:inline?placement:undefined,backdropFrame:inline&&reuseBackdrop?s.backdropFrame:undefined,presentation:inline?'inline':'window',phase:'result'});
     this.completeResult();
   }
-  private configureOverlay(){
-    const win=this.win!;if(win.isVisible())win.hide();setWindowPresence(win,false);this.presented=false;
+  // The cached window can already be mapped before a result claims it.
+  private hideEditor(){
+    this.presented=false;
+    const win=this.cachedWindow;
+    if(!win||win.isDestroyed())return;
+    win.hide();
+    win.setOpacity(1);
+  }
+  private prepareOverlay(win:BrowserWindow,covered:boolean){
+    const current=win.getBounds(),bounds=this.bounds;
+    const move=current.x!==bounds.x||current.y!==bounds.y||current.width!==bounds.width||current.height!==bounds.height;
+    win.webContents.setBackgroundThrottling(false);
+    if(win.isVisible()){
+      if(covered&&!this.presented&&!move)return;
+      this.hideEditor();
+    }
+    this.presented=false;
+    setWindowPresence(win,false);
+    this.native.setInlinePresentation(win.getNativeWindowHandle(),true);
     win.setResizable(false);win.setMovable(false);win.setMinimumSize(0,0);win.setFocusable(true);win.setHasShadow(false);win.setBackgroundColor('#242320');
     // The picker stays one level above the editor until its first frame is ready.
     // Electron's default workspace change briefly hides application windows and the Dock.
     win.setAlwaysOnTop(true,'screen-saver',-1);
     win.setVisibleOnAllWorkspaces(true,{visibleOnFullScreen:true,skipTransformProcessType:true});
-    const current=win.getBounds();
-    if(current.x!==this.bounds.x||current.y!==this.bounds.y||current.width!==this.bounds.width||current.height!==this.bounds.height)win.setBounds(this.bounds);
+    if(move)win.setBounds(bounds);
+    // Map on the target display before the renderer waits for its first two paints.
+    win.setOpacity(covered?1:0);
+    win.showInactive();
+  }
+  private configureOverlay(){
+    this.prepareOverlay(this.win!,Boolean(this.native.snapshot().visible));
   }
   private configureResult(){
-    const win=this.win!,s=this.state!;if(win.isVisible())win.hide();this.presented=false;
-    this.native.setInlinePresentation(win.getNativeWindowHandle(),s.presentation==='inline');
+    const win=this.win!,s=this.state!;
     if(s.presentation==='inline'){this.configureOverlay();return;}
+    this.hideEditor();
+    this.native.setInlinePresentation(win.getNativeWindowHandle(),false);
     setWindowPresence(win,true);
     const display=screen.getAllDisplays().find(d=>d.id===this.displayId)??screen.getDisplayNearestPoint(screen.getCursorScreenPoint()),area=display.workArea;
     const width=Math.min(area.width,Math.max(760,Math.min(1100,s.width/(s.pixelScale?.x||1)+120))),height=Math.min(area.height,Math.max(500,Math.min(850,s.height/(s.pixelScale?.y||1)+200)));
@@ -750,7 +792,7 @@ export class CaptureManager {
       }).catch(error=>{if(current()){s.outputError=(error as Error).message;this.publish();}else this.notice((error as Error).message);});
     };
     if(actions.show){this.configureResult();this.automaticReady=execute;this.publish();}
-    else{this.win?.hide();this.presented=false;execute();}
+    else{this.hideEditor();execute();}
   }
   private async originalImage(){
     if(this.image)return this.image;
@@ -885,7 +927,18 @@ export class CaptureManager {
     }finally{this.exporting=false;}
   }
   private async action(a:string){
-    if(a==='retry'){this.refreshPixelReferences();if(this.handoff){this.win?.hide();this.presented=false;await this.handoff();}else if(this.state){this.state.editId=randomUUID();if(this.automaticReady)this.completeResult();else this.publish();}return;}
+    if(a==='retry'){
+      this.hideEditor();this.refreshPixelReferences();
+      if(this.handoff){await this.handoff();return;}
+      if(!this.state)return;
+      this.state.editId=randomUUID();
+      if(this.automaticReady)this.completeResult();
+      else{
+        if(this.state.presentation==='inline')this.configureOverlay();
+        this.publish();
+      }
+      return;
+    }
     if(a==='cancel'){this.cancel(this.state?.origin==='clipboard');return;}
     if(!this.state)throw Error('截图已结束');
     if(a==='screen'){if(this.state.phase==='selecting'){this.state.captureKind='screen';await this.select({x:0,y:0,width:this.state.width,height:this.state.height},false);}return;}
@@ -894,7 +947,7 @@ export class CaptureManager {
     throw Error('不支持的截图操作');
   }
   private dropSource(id:string){const source=this.pixelSources.get(id);this.pixelSources.delete(id);if(source&&!Array.from(this.pixelSources.values()).some(value=>value.frame.id===source.frame.id)&&this.screenFrame?.id!==source.frame.id&&!Array.from(this.displayFrames.values()).some(entry=>entry.frame.id===source.frame.id)){this.native.release(source.frame.id);this.ownedFrames.delete(source.frame.id);}}
-  private release(restore=false){this.historyId=undefined;this.historyOCR=undefined;this.scrollRequested=false;this.sourceApp='';this.pendingCopy=false;this.customRequest=undefined;const restoreWindow=restore&&this.restoreWindow;this.restoreWindow=false;this.checkpointReply?.(null);this.checkpointReply=null;if(this.suspended){void rm(this.suspended.directory,{recursive:true,force:true});this.suspended=null;}this.native.hide();this.handoff=null;this.grabbing=false;this.imageTask=null;this.imageLoader=null;this.initialRegionPng=null;for(const id of this.ownedFrames)this.native.release(id);this.ownedFrames.clear();this.displayFrames.clear();this.pendingDisplayCaptures.clear();this.targetSwitchDisplayId=null;this.pixelSources.clear();this.screenFrame=null;this.automaticReady=null;this.automaticGeneration++;this.completedEdit=null;this.scroll?.dispose();this.scroll=null;this.scrollFinishing=false;this.scrollEditing=false;this.epoch++;this.detection.release();this.ocr.reset();this.state=null;this.image=null;this.editorKey=null;this.localSource=null;this.captureDisplay=null;this.displayId=null;this.win=null;this.presented=false;if(this.cachedWindow&&!this.cachedWindow.isDestroyed()){setWindowPresence(this.cachedWindow,false);this.cachedWindow.hide();this.cachedWindow.webContents.send('screenshot:changed',null);}this.updateIdle();this.after(restoreWindow);}
+  private release(restore=false){this.historyId=undefined;this.historyOCR=undefined;this.scrollRequested=false;this.sourceApp='';this.pendingCopy=false;this.customRequest=undefined;const restoreWindow=restore&&this.restoreWindow;this.restoreWindow=false;this.checkpointReply?.(null);this.checkpointReply=null;if(this.suspended){void rm(this.suspended.directory,{recursive:true,force:true});this.suspended=null;}this.hideEditor();this.native.hide();this.handoff=null;this.grabbing=false;this.imageTask=null;this.imageLoader=null;this.initialRegionPng=null;for(const id of this.ownedFrames)this.native.release(id);this.ownedFrames.clear();this.displayFrames.clear();this.pendingDisplayCaptures.clear();this.targetSwitchDisplayId=null;this.pixelSources.clear();this.screenFrame=null;this.automaticReady=null;this.automaticGeneration++;this.completedEdit=null;this.scroll?.dispose();this.scroll=null;this.scrollFinishing=false;this.scrollEditing=false;this.epoch++;this.detection.release();this.ocr.reset();this.state=null;this.image=null;this.editorKey=null;this.localSource=null;this.captureDisplay=null;this.displayId=null;this.win=null;if(this.cachedWindow&&!this.cachedWindow.isDestroyed()){setWindowPresence(this.cachedWindow,false);this.cachedWindow.webContents.send('screenshot:changed',null);}this.updateIdle();this.after(restoreWindow);}
   cancel(restore=false){this.release(restore);}
   dispose(){this.recording.dispose();this.disposed=true;this.idle.dispose();app.off('did-resign-active',this.appVisibility);app.off('did-become-active',this.appVisibility);powerMonitor.removeListener('resume',this.systemResume);powerMonitor.removeListener('unlock-screen',this.systemResume);this.efficiency.dispose();this.cancel();this.cachedWindow?.destroy();this.pins.dispose();screen.removeListener('display-added',this.displayAdded);screen.removeListener('display-removed',this.displayRemoved);screen.removeListener('display-metrics-changed',this.displayMetrics);for(const name of ['screenshot:region','screenshot:last-region','screenshot:clear-region','screenshot:start-scroll','screenshot:save-region-preset','screenshot:checkpoint','screenshot:save-annotation-memory','screenshot:pixels','screenshot:state','screenshot:action','screenshot:export','screenshot:scroll-action'])ipcMain.removeHandler(name);for(const name of ['screenshot:load-error','screenshot:ready'])ipcMain.removeAllListeners(name);this.stopEditorServices();}
 }
