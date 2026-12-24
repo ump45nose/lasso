@@ -1,0 +1,5 @@
+.build/
+.swiftpm/
+.spike-scratch-*/
+.xctest-scratch-*/
+*.log
