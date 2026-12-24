@@ -37,6 +37,7 @@ import {
   type VoiceStartListenPayload
 } from '../../shared/voice';
 import { writeFileAtomic } from '../files';
+import { IdleWindowTimer } from '../idle-sleep';
 import type { ImageInput } from '../images';
 import { fromMainFrame, result, sealLocal } from '../ipc';
 import type { SecretBox } from '../local-secrets';
@@ -67,7 +68,10 @@ export interface VoiceAssistantDeps {
   assertLocal: (event: IpcMainInvokeEvent) => void;
   onSettingsChanged?: () => void;
   escapeShortcuts?: Pick<typeof globalShortcut, 'register' | 'unregister'>;
+  capsuleIdleMs?: number;
 }
+
+const DEFAULT_CAPSULE_IDLE_MS = Number(process.env.LASSO_SUITE_IDLE_MS) > 0 ? Number(process.env.LASSO_SUITE_IDLE_MS) : 90_000;
 
 interface PendingListen {
   requestId: string;
@@ -93,6 +97,9 @@ export class VoiceAssistant {
   private escapeRegistered = false;
 
   private capsuleWindow: BrowserWindow | null = null;
+  private capsuleReady: Promise<void> | null = null;
+  private capsuleShellMounted: (() => void) | null = null;
+  private readonly capsuleIdle: IdleWindowTimer;
   private schedulerTimer: ReturnType<typeof setInterval> | null = null;
   private activeAbort: AbortController | null = null;
   private pendingListen: PendingListen | null = null;
@@ -116,6 +123,39 @@ export class VoiceAssistant {
     this.lastExternal = this.sources.getCachedExternal();
     this.lastNews = this.sources.getCachedNews();
     this.shellState = this.makeInitialShell();
+    this.capsuleIdle = new IdleWindowTimer({
+      delayMs: () => deps.capsuleIdleMs ?? DEFAULT_CAPSULE_IDLE_MS,
+      isHidden: () =>
+        Boolean(
+          this.capsuleWindow &&
+            !this.capsuleWindow.isDestroyed() &&
+            typeof this.capsuleWindow.isVisible === 'function' &&
+            !this.capsuleWindow.isVisible() &&
+            this.shellState.phase === 'idle'
+        ),
+      isBusy: () => Boolean(
+        this.isSessionActive() ||
+        this.shellState.phase !== 'idle' ||
+        this.shellState.sessionMode !== 'chat' ||
+        this.isPlayingAudio ||
+        this.pendingListen ||
+        this.activeAbort ||
+        this.scheduledSessionActive ||
+        this.review ||
+        this.invitedReview ||
+        this.capsuleReady
+      ),
+      destroy: () => {
+        const win = this.capsuleWindow;
+        if (!win || this.shellState.phase !== 'idle') return;
+        this.capsuleWindow = null;
+        this.capsuleReady = null;
+        this.capsuleShellMounted?.();
+        this.capsuleShellMounted = null;
+        if (!win.isDestroyed()) win.destroy();
+        this.storage.log('Lasso VoiceAssistant capsule window destroyed after idle');
+      }
+    });
   }
 
   private makeInitialShell(): VoiceShellState {
@@ -140,7 +180,6 @@ export class VoiceAssistant {
   }
 
   start(): void {
-    this.ensureCapsuleWindow();
     if (!isIsolatedShotsEnv()) {
       for (const record of this.storage.getHistory()) {
         if (record.englishPolish?.status === 'pending') void this.retryEnglishPolish(record.id);
@@ -155,6 +194,7 @@ export class VoiceAssistant {
   }
 
   dispose(): void {
+    this.capsuleIdle.dispose();
     if (this.schedulerTimer) {
       clearInterval(this.schedulerTimer);
       this.schedulerTimer = null;
@@ -164,6 +204,9 @@ export class VoiceAssistant {
     this.geminiWeb.dispose();
     if (this.capsuleWindow && !this.capsuleWindow.isDestroyed()) this.capsuleWindow.destroy();
     this.capsuleWindow = null;
+    this.capsuleReady = null;
+    this.capsuleShellMounted?.();
+    this.capsuleShellMounted = null;
   }
 
   /** Called by Lasso screenshot manager when a screenshot finishes while voice capsule is open or awaiting image. */
@@ -178,6 +221,7 @@ export class VoiceAssistant {
   }
 
   private ensureCapsuleWindow(): BrowserWindow {
+    this.capsuleIdle.cancel();
     if (this.capsuleWindow && !this.capsuleWindow.isDestroyed()) return this.capsuleWindow;
     const win = new BrowserWindow({
       width: 420,
@@ -203,9 +247,33 @@ export class VoiceAssistant {
     win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
     win.setAlwaysOnTop(true, 'floating');
     this.positionCapsule(win);
-    void win.loadFile(this.deps.rendererFile, { query: { surface: 'voice-capsule' } });
+    let markMounted!: () => void;
+    const mounted = new Promise<void>(resolve => {
+      markMounted = resolve;
+    });
+    this.capsuleShellMounted = markMounted;
+    const mountTimeoutMs = (globalThis as { uiShotsNode?: boolean }).uiShotsNode ? 150 : 2500;
+    const ready = win
+      .loadFile(this.deps.rendererFile, { query: { surface: 'voice-capsule' } })
+      .then(
+        () => Promise.race([mounted, new Promise<void>(resolve => setTimeout(resolve, mountTimeoutMs))]),
+        () => {}
+      )
+      .finally(() => {
+        if (this.capsuleReady === ready) this.capsuleReady = null;
+        if (this.capsuleShellMounted === markMounted) this.capsuleShellMounted = null;
+        this.capsuleIdle.sync();
+      });
+    this.capsuleReady = ready;
+    win.on('show', () => this.capsuleIdle.sync());
+    win.on('hide', () => this.capsuleIdle.sync());
     win.on('closed', () => {
-      this.capsuleWindow = null;
+      if (this.capsuleWindow === win) {
+        this.capsuleWindow = null;
+        this.capsuleReady = null;
+        if (this.capsuleShellMounted === markMounted) this.capsuleShellMounted = null;
+        this.capsuleIdle.cancel();
+      }
     });
     this.capsuleWindow = win;
     return win;
@@ -223,7 +291,16 @@ export class VoiceAssistant {
     const win = this.ensureCapsuleWindow();
     if (patch) this.shellState = { ...this.shellState, ...patch, fonts: this.deps.appearance() };
     this.syncCapsuleSize(win);
-    if (!win.isDestroyed()) win.webContents.send('voice:shell-state', { ...this.shellState });
+    if (this.capsuleReady) {
+      void this.capsuleReady.then(() => {
+        if (!win.isDestroyed()) {
+          this.syncCapsuleSize(win);
+          win.webContents.send('voice:shell-state', { ...this.shellState });
+        }
+      });
+    } else if (!win.isDestroyed()) {
+      win.webContents.send('voice:shell-state', { ...this.shellState });
+    }
     return win;
   }
 
@@ -275,19 +352,35 @@ export class VoiceAssistant {
   private updateShell(patch: Partial<VoiceShellState>, manageVisibility = true): void {
     this.shellState = { ...this.shellState, ...patch, fonts: this.deps.appearance() };
     this.syncEscapeShortcut();
+    if (manageVisibility && this.shellState.phase !== 'idle') {
+      this.ensureCapsuleWindow();
+    }
     const win = this.capsuleWindow;
     if (win && !win.isDestroyed()) {
       this.syncCapsuleSize(win);
-      win.webContents.send('voice:shell-state', { ...this.shellState });
-      if (manageVisibility) {
-        if (this.shellState.phase === 'idle') {
-          if (win.isVisible()) win.hide();
-        } else if (!win.isVisible()) {
-          this.positionCapsule(win);
-          win.showInactive();
+      const apply = () => {
+        if (this.capsuleWindow !== win || win.isDestroyed()) return;
+        this.syncCapsuleSize(win);
+        win.webContents.send('voice:shell-state', { ...this.shellState });
+        if (manageVisibility) {
+          if (this.shellState.phase === 'idle') {
+            if (win.isVisible()) win.hide();
+          } else if (!win.isVisible()) {
+            this.positionCapsule(win);
+            win.showInactive();
+          }
         }
+        this.capsuleIdle.sync();
+      };
+      if (this.capsuleReady) {
+        if (manageVisibility && this.shellState.phase === 'idle' && win.isVisible()) win.hide();
+        void this.capsuleReady.then(apply);
+      } else {
+        apply();
       }
+      return;
     }
+    this.capsuleIdle.sync();
   }
 
   syncMetadata(): void {
@@ -477,7 +570,15 @@ export class VoiceAssistant {
         trailingSilenceMs: this.shellState.sessionLanguage === 'en' ? 2500 : this.review ? 1800 : 1250,
         maxTotalDurationMs: 35_000
       };
-      win.webContents.send('voice:start-listen', payload);
+      if (this.capsuleReady) {
+        void this.capsuleReady.then(() => {
+          if (this.pendingListen?.requestId === requestId && !signal.aborted && !win.isDestroyed()) {
+            win.webContents.send('voice:start-listen', payload);
+          }
+        });
+      } else {
+        win.webContents.send('voice:start-listen', payload);
+      }
     });
   }
 
@@ -496,7 +597,13 @@ export class VoiceAssistant {
       mimeType: audio.mimeType,
       subtitle
     };
-    win.webContents.send('voice:play-chunk', payload);
+    if (this.capsuleReady) {
+      void this.capsuleReady.then(() => {
+        if (this.isPlayingAudio && !win.isDestroyed()) win.webContents.send('voice:play-chunk', payload);
+      });
+    } else {
+      win.webContents.send('voice:play-chunk', payload);
+    }
   }
 
   async testSpeak(text: string, presetId?: string): Promise<void> {
@@ -1621,6 +1728,10 @@ export class VoiceAssistant {
     // Capsule controls
     ipcMain.handle('voice:shell', ev => {
       assertSettingsOrCapsule(ev);
+      if (this.ownsCapsule(ev)) {
+        this.capsuleShellMounted?.();
+        this.capsuleShellMounted = null;
+      }
       return { ...this.shellState, fonts: this.deps.appearance() };
     });
     ipcMain.handle('voice:trigger-talk', ev => {

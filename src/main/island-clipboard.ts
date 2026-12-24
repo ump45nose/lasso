@@ -1,14 +1,15 @@
-import { app, clipboard, ClipboardItem, ipcMain, nativeImage, screen } from 'electron';
-import type { BrowserWindow, IpcMainEvent, IpcMainInvokeEvent, NativeImage } from 'electron';
+import { app, clipboard, ClipboardItem, ipcMain, nativeImage, protocol, screen } from 'electron';
+import type { BrowserWindow, IpcMainEvent, IpcMainInvokeEvent, NativeImage, Point } from 'electron';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
-import { unlink } from 'node:fs/promises';
-import { basename, join } from 'node:path';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { lstat, mkdir, readFile, unlink } from 'node:fs/promises';
+import { basename, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { appearanceOf, type ClipboardEntry, type ClipboardWindowState, type IslandAPI, type Settings } from '../shared/contracts';
 import { applicationIcon } from './app-icons';
-import { writeFileAtomicAsync } from './files';
+import { writeFileAtomic, writeFileAtomicAsync } from './files';
+import { IdleWindowTimer } from './idle-sleep';
 import { createIslandWindow } from './island-window';
 import { nativeAx, type NativeAx } from './native-ax';
 import { readSelectionMarkdown, selectionMarkdown } from './selection-markdown';
@@ -16,6 +17,212 @@ import { withClipboardAccess } from './clipboard-access';
 import { replaceSelectedText, type SelectionSource } from './selection-replacement';
 
 const WIN_W = 708, WIN_H = 508;
+const DEFAULT_CLIPBOARD_IDLE_MS = Number(process.env.LASSO_SUITE_IDLE_MS) > 0 ? Number(process.env.LASSO_SUITE_IDLE_MS) : 90_000;
+const THUMBS_DIR_NAME = 'thumbs';
+const UUID_THUMB_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(png|jpg|jpeg|webp|gif)$/i;
+const LEGACY_DATA_THUMB_RE = /^data:image\/(png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=\s]+)$/i;
+const THUMB_MIME_BY_EXT: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif'
+};
+
+export const CLIPBOARD_THUMB_SCHEME = 'lasso-clip';
+
+let pendingThumbReader: ((fileName: string) => Buffer | undefined) | null = null;
+
+export function registerClipboardThumbScheme() {
+  protocol.registerSchemesAsPrivileged([
+    { scheme: CLIPBOARD_THUMB_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } }
+  ]);
+}
+
+export function clipboardThumbUrl(fileName: string): string {
+  return `${CLIPBOARD_THUMB_SCHEME}://${THUMBS_DIR_NAME}/${fileName}`;
+}
+
+/** Validates a `lasso-clip://thumbs/<uuid>.<ext>` URL and resolves it strictly inside `thumbsDir`. */
+export function resolveClipboardThumbPath(
+  thumbsDir: string,
+  rawUrl: string
+): { filePath: string; fileName: string; mimeType: string } | null {
+  if (
+    typeof rawUrl !== 'string' ||
+    !rawUrl ||
+    rawUrl.includes('\0') ||
+    rawUrl.includes('\\') ||
+    /%(?:2f|5c|00|2e)/i.test(rawUrl) ||
+    /(?:^|\/)\.\.?(?:\/|$)/.test(rawUrl)
+  ) {
+    return null;
+  }
+  let url: URL;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (
+    url.protocol !== `${CLIPBOARD_THUMB_SCHEME}:` ||
+    url.hostname !== THUMBS_DIR_NAME ||
+    Boolean(url.username || url.password || url.port || url.search || url.hash)
+  ) {
+    return null;
+  }
+  const rawPath = url.pathname;
+  if (!rawPath.startsWith('/') || rawPath.slice(1).includes('/') || /%(?:2f|5c|00|2e)/i.test(rawPath)) {
+    return null;
+  }
+  let name: string;
+  try {
+    name = decodeURIComponent(rawPath.slice(1));
+  } catch {
+    return null;
+  }
+  if (!name || name.includes('..') || name.includes('/') || name.includes('\\') || basename(name) !== name || !UUID_THUMB_RE.test(name)) {
+    return null;
+  }
+  const mimeType = THUMB_MIME_BY_EXT[extname(name).toLowerCase()];
+  if (!mimeType) return null;
+  const root = resolve(thumbsDir);
+  const filePath = resolve(root, name);
+  if (!filePath.startsWith(root + sep)) return null;
+  return { filePath, fileName: name, mimeType };
+}
+
+/** Reads a validated clipboard thumbnail from pending memory or regular file (rejecting symlinks). */
+export async function readClipboardThumbFile(
+  thumbsDir: string,
+  rawUrl: string,
+  readPending?: (fileName: string) => Buffer | undefined
+): Promise<{ bytes: Buffer; mimeType: string } | null> {
+  const resolved = resolveClipboardThumbPath(thumbsDir, rawUrl);
+  if (!resolved) return null;
+  const pending = readPending?.(resolved.fileName);
+  if (pending) return { bytes: pending, mimeType: resolved.mimeType };
+  try {
+    const st = await lstat(resolved.filePath);
+    if (!st.isFile() || st.isSymbolicLink()) return null;
+    return { bytes: await readFile(resolved.filePath), mimeType: resolved.mimeType };
+  } catch {
+    return null;
+  }
+}
+
+/** Serves only image thumbnails directly inside `clipboard-history/thumbs/`. */
+export function serveClipboardThumbs(clipboardDir: string) {
+  const thumbsDir = join(clipboardDir, THUMBS_DIR_NAME);
+  protocol.handle(CLIPBOARD_THUMB_SCHEME, async request => {
+    const hit = await readClipboardThumbFile(thumbsDir, request.url, name => pendingThumbReader?.(name));
+    if (!hit) return new Response(null, { status: 404 });
+    return new Response(new Uint8Array(hit.bytes), {
+      headers: {
+        'content-type': hit.mimeType,
+        'cache-control': 'public, max-age=31536000, immutable'
+      }
+    });
+  });
+}
+
+function extensionForMimeSubtype(subtype: string): '.png' | '.jpg' | '.webp' | '.gif' {
+  const lower = subtype.toLowerCase();
+  if (lower === 'jpeg' || lower === 'jpg') return '.jpg';
+  if (lower === 'webp') return '.webp';
+  if (lower === 'gif') return '.gif';
+  return '.png';
+}
+
+/** Loads `entries.json` and losslessly migrates any legacy `data:image/...;base64,...` thumbnails to `thumbs/`. */
+export function loadAndMigrateClipboardEntries(
+  directory: string,
+  regenerateThumb?: (imagePath: string) => Buffer | null
+): { entries: ClipboardEntry[]; migratedCount: number; thumbFiles: string[] } {
+  const statePath = join(directory, 'entries.json');
+  const thumbsDir = join(directory, THUMBS_DIR_NAME);
+  try {
+    mkdirSync(thumbsDir, { recursive: true, mode: 0o700 });
+  } catch {
+    // Keep reading entries.json even if thumbs/ cannot be created yet.
+  }
+  if (!existsSync(statePath)) return { entries: [], migratedCount: 0, thumbFiles: [] };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(statePath, 'utf8'));
+  } catch {
+    return { entries: [], migratedCount: 0, thumbFiles: [] };
+  }
+  if (!Array.isArray(parsed)) return { entries: [], migratedCount: 0, thumbFiles: [] };
+  let migratedCount = 0;
+  const entries = parsed
+    .filter((entry): entry is ClipboardEntry => Boolean(entry && /^[a-f0-9-]{36}$/i.test(entry.id) && ['text', 'image', 'files'].includes(entry.kind) && typeof entry.text === 'string'))
+    .filter(entry => entry.kind !== 'image' || (entry.imagePath === join(directory, `${entry.id}.png`) && existsSync(entry.imagePath)))
+    .map(entry => {
+      if (entry.kind !== 'image' || !entry.imagePath) return entry;
+      const imagePath = entry.imagePath;
+      let next = entry;
+      if (!next.imageBytes && existsSync(imagePath)) {
+        try {
+          next = { ...next, imageBytes: statSync(imagePath).size };
+        } catch {
+          // Ignore stat failure and preserve the entry.
+        }
+      }
+      const thumb = next.imageThumbnail;
+      if (typeof thumb === 'string' && thumb.startsWith(`${CLIPBOARD_THUMB_SCHEME}://`)) {
+        const resolved = resolveClipboardThumbPath(thumbsDir, thumb);
+        if (resolved && existsSync(resolved.filePath)) return next;
+      }
+      if (typeof thumb === 'string') {
+        const dataMatch = thumb.match(LEGACY_DATA_THUMB_RE);
+        if (dataMatch) {
+          const ext = extensionForMimeSubtype(dataMatch[1]);
+          const raw = Buffer.from(dataMatch[2].replace(/\s+/g, ''), 'base64');
+          if (raw.byteLength > 0) {
+            const fileName = `${next.id}${ext}`;
+            try {
+              writeFileAtomic(join(thumbsDir, fileName), raw);
+              migratedCount++;
+              return { ...next, imageThumbnail: clipboardThumbUrl(fileName) };
+            } catch {
+              // Preserve the entry with its original data: thumbnail if disk write fails.
+              return next;
+            }
+          }
+        }
+      }
+      try {
+        const fallback = regenerateThumb?.(imagePath);
+        if (fallback && fallback.byteLength > 0) {
+          const fileName = `${next.id}.png`;
+          writeFileAtomic(join(thumbsDir, fileName), fallback);
+          migratedCount++;
+          return { ...next, imageThumbnail: clipboardThumbUrl(fileName) };
+        }
+      } catch {
+        // Ignore thumbnail regeneration / write failure and preserve the entry.
+      }
+      return next;
+    });
+  if (migratedCount > 0) {
+    try {
+      writeFileAtomic(statePath, JSON.stringify(entries));
+    } catch {
+      // Keep the in-memory entries even if persisting the migrated state fails.
+    }
+  }
+  let thumbFiles: string[] = [];
+  try {
+    thumbFiles = readdirSync(thumbsDir)
+      .filter(name => UUID_THUMB_RE.test(name))
+      .map(name => join(thumbsDir, name));
+  } catch {
+    thumbFiles = [];
+  }
+  return { entries, migratedCount, thumbFiles };
+}
+
 const SENSITIVE_APPS = /^(?:com\.agilebits\.onepassword(?:[0-9]|\.|$)|com\.1password(?:\.|$)|com\.bitwarden(?:\.|$)|com\.apple\.Passwords$|com\.apple\.keychainaccess$|org\.keepassxc\.keepassxc$|com\.lastpass(?:\.|$)|com\.keepassx(?:\.|$))/i;
 
 /** Both copy translation and history must apply this before reading clipboard payloads. */
@@ -34,13 +241,19 @@ export interface ClipboardHistoryPanelDeps {
   onCopy?: (event: ClipboardCopyEvent) => void;
   onHistoryError?: (message: string) => void;
   ax?: Partial<NativeAx>;
+  directory?: string;
+  idleMs?: number;
 }
 
 export class ClipboardHistoryPanel {
-  readonly window: BrowserWindow;
+  private win: BrowserWindow | null = null;
+  private winReady: Promise<void> | null = null;
+  private opening = false;
+  private readonly idle: IdleWindowTimer;
   private readonly ax: Partial<NativeAx>;
-  private readonly directory = join(app.getPath('userData'), 'clipboard-history');
-  private readonly statePath = join(this.directory, 'entries.json');
+  private readonly directory: string;
+  private readonly thumbsDir: string;
+  private readonly statePath: string;
   private state: ClipboardWindowState;
   private changeCount = -1;
   private targetPid = 0;
@@ -49,43 +262,100 @@ export class ClipboardHistoryPanel {
   private timer: ReturnType<typeof setInterval> | null = null;
   private quitting = false;
   private pendingImages = new Map<string, Buffer>();
+  private pendingThumbs = new Map<string, Buffer>();
   private imageHashes = new Map<string, string>();
   private knownImages = new Set<string>();
+  private knownThumbs = new Set<string>();
   private persistence: Promise<void> = Promise.resolve();
 
   constructor(fonts: ClipboardWindowState['fonts'], private readonly deps: ClipboardHistoryPanelDeps) {
     app.on('before-quit', () => { this.quitting = true; if (this.timer) clearInterval(this.timer); });
     this.ax = deps.ax ?? (process.env.LASSO_DATA_ROOT ? {} : nativeAx());
-    mkdirSync(this.directory, { recursive: true, mode: 0o700 });
-    this.state = { entries: this.loadEntries(), pinnedOnTop: false, fonts };
-    for (const entry of this.state.entries) if (entry.kind === 'image' && entry.imagePath === join(this.directory, `${entry.id}.png`)) this.knownImages.add(entry.imagePath);
-    this.window = createIslandWindow(WIN_W, WIN_H, { focusable: true });
-    this.window.setMovable(true);
-    this.window.setAlwaysOnTop(false);
-    this.window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
-    this.window.on('close', event => {
-      if (!this.quitting) {
-        event.preventDefault();
-        this.close();
-      }
+    this.directory = deps.directory ?? join(app.getPath('userData'), 'clipboard-history');
+    this.thumbsDir = join(this.directory, THUMBS_DIR_NAME);
+    this.statePath = join(this.directory, 'entries.json');
+    try {
+      mkdirSync(this.thumbsDir, { recursive: true, mode: 0o700 });
+    } catch {
+      // Allow read-only startup without crashing; loadAndMigrateClipboardEntries preserves entries.json.
+    }
+    const loaded = loadAndMigrateClipboardEntries(this.directory, imagePath => {
+      const img = nativeImage.createFromPath(imagePath);
+      if (img.isEmpty()) return null;
+      const size = img.getSize();
+      return img.resize({ width: Math.min(640, size.width) }).toPNG();
     });
-    this.window.on('blur', () => { if (!this.state.pinnedOnTop) this.close(); });
-    this.window.webContents.on('before-input-event', (event, input) => {
-      if (input.type === 'keyDown' && (input.key === 'Escape' || (input.meta && input.key.toLowerCase() === 'w'))) {
-        event.preventDefault();
-        this.close();
+    this.state = { entries: loaded.entries, pinnedOnTop: false, fonts };
+    for (const entry of this.state.entries) {
+      if (entry.kind === 'image' && entry.imagePath === join(this.directory, `${entry.id}.png`)) {
+        this.knownImages.add(entry.imagePath);
+      }
+    }
+    for (const thumbPath of loaded.thumbFiles) this.knownThumbs.add(thumbPath);
+    pendingThumbReader = fileName => this.pendingThumbs.get(fileName);
+    this.idle = new IdleWindowTimer({
+      delayMs: () => this.deps.idleMs ?? DEFAULT_CLIPBOARD_IDLE_MS,
+      isHidden: () => Boolean(this.win && !this.win.isDestroyed() && !this.win.isVisible()),
+      isBusy: () => Boolean(this.opening || this.writing > 0 || this.pendingImages.size > 0 || this.pendingThumbs.size > 0),
+      destroy: () => {
+        const win = this.win;
+        if (!win || win.isVisible() || this.opening) return;
+        this.win = null;
+        this.winReady = null;
+        if (!win.isDestroyed()) win.destroy();
       }
     });
     const { check } = deps;
     ipcMain.handle('clipboard-history:state', event => { check(event); return this.snapshot(); });
     ipcMain.handle('clipboard-history:act', (event, req: Parameters<IslandAPI['clipboardAct']>[0]) => { check(event); return this.act(req); });
     ipcMain.on('clipboard-history:close', event => { check(event); this.close(); });
-    void this.window.loadFile(join(__dirname, 'renderer/index.html'), { query: { surface: 'clipboard' } });
     if (this.ax.pasteboardMeta) {
       this.changeCount = this.ax.pasteboardMeta().changeCount;
       this.timer = setInterval(() => { void this.poll().catch(error => console.error('剪贴板历史采集失败', error)); }, 200);
       this.timer.unref();
     }
+  }
+
+  get window(): BrowserWindow | null {
+    return this.win && !this.win.isDestroyed() ? this.win : null;
+  }
+
+  private async ensureWindow(): Promise<BrowserWindow> {
+    if (!this.win || this.win.isDestroyed()) {
+      const win = createIslandWindow(WIN_W, WIN_H, { focusable: true });
+      this.win = win;
+      win.setMovable(true);
+      win.setAlwaysOnTop(this.state.pinnedOnTop, 'floating');
+      win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+      win.on('show', () => this.idle.sync());
+      win.on('hide', () => this.idle.sync());
+      win.on('close', event => {
+        if (!this.quitting) {
+          event.preventDefault();
+          this.close();
+        }
+      });
+      win.on('closed', () => {
+        if (this.win === win) {
+          this.win = null;
+          this.winReady = null;
+          this.idle.cancel();
+        }
+      });
+      win.on('blur', () => { if (!this.state.pinnedOnTop) this.close(); });
+      win.webContents.on('before-input-event', (event, input) => {
+        if (input.type === 'keyDown' && (input.key === 'Escape' || (input.meta && input.key.toLowerCase() === 'w'))) {
+          event.preventDefault();
+          this.close();
+        }
+      });
+      this.winReady = win.loadFile(join(__dirname, 'renderer/index.html'), { query: { surface: 'clipboard' } }).catch(error => {
+        if (!win.isDestroyed()) win.destroy();
+        throw error;
+      });
+    }
+    if (this.winReady) await this.winReady;
+    return this.win!;
   }
 
   private maxItems(): number {
@@ -96,22 +366,45 @@ export class ClipboardHistoryPanel {
   snapshot(): ClipboardWindowState { return structuredClone(this.state); }
 
   open(sourcePid?: number) {
-    if (this.window.isDestroyed()) return;
-    if (!this.window.isVisible() || sourcePid !== undefined) {
+    if (this.quitting) return;
+    const current = this.window;
+    if (!current?.isVisible() || sourcePid !== undefined) {
       const pid = sourcePid ?? this.ax.frontmostApp?.().pid ?? 0;
       this.targetPid = Number.isInteger(pid) && pid > 0 && pid !== process.pid ? pid : 0;
     }
-    const cursor = screen.getCursorScreenPoint(), area = screen.getDisplayNearestPoint(cursor).workArea;
-    this.window.setPosition(
-      Math.round(Math.max(area.x, Math.min(cursor.x - WIN_W / 2, area.x + area.width - WIN_W))),
-      Math.round(Math.max(area.y, Math.min(cursor.y + 12, area.y + area.height - WIN_H)))
-    );
-    this.window.show();
-    this.window.focus();
-    this.publish();
+    const cursor = screen.getCursorScreenPoint();
+    void this.presentAt(cursor);
   }
 
-  close() { if (!this.window.isDestroyed()) this.window.hide(); }
+  private async presentAt(cursor: Point) {
+    this.opening = true;
+    this.idle.cancel();
+    try {
+      const win = await this.ensureWindow();
+      if (this.quitting || win.isDestroyed()) return;
+      const area = screen.getDisplayNearestPoint(cursor).workArea;
+      win.setPosition(
+        Math.round(Math.max(area.x, Math.min(cursor.x - WIN_W / 2, area.x + area.width - WIN_W))),
+        Math.round(Math.max(area.y, Math.min(cursor.y + 12, area.y + area.height - WIN_H)))
+      );
+      win.setAlwaysOnTop(this.state.pinnedOnTop, 'floating');
+      win.show();
+      win.focus();
+      this.publish(true);
+    } catch (error) {
+      console.error('剪贴板历史窗口未能打开', error);
+    } finally {
+      this.opening = false;
+      this.idle.sync();
+    }
+  }
+
+  close() {
+    if (this.win && !this.win.isDestroyed()) {
+      this.win.hide();
+      this.idle.sync();
+    }
+  }
 
   /** Use for all Lasso writes so history and copy translation ignore the same changeCount. */
   ignoreCurrentCopy() { this.changeCount = this.ax.pasteboardMeta?.().changeCount ?? this.changeCount; }
@@ -124,7 +417,7 @@ export class ClipboardHistoryPanel {
     }
     ++this.writing;
     try { return await readSelectionMarkdown(pid, this.ax); }
-    finally { this.ignoreCurrentCopy(); --this.writing; }
+    finally { this.ignoreCurrentCopy(); --this.writing; this.idle.sync(); }
   }
 
   async replaceSelection(source: SelectionSource | undefined, text: string): Promise<void> {
@@ -150,7 +443,7 @@ export class ClipboardHistoryPanel {
     return hash;
   }
 
-  private pushEntry(entry: ClipboardEntry, png?: Buffer): ClipboardEntry {
+  private pushEntry(entry: ClipboardEntry, png?: Buffer, thumb?: { fileName: string; bytes: Buffer }): ClipboardEntry {
     if (png) this.imageHashes.set(entry.id, createHash('sha256').update(png).digest('hex'));
     const head = this.state.entries[0];
     if (head && head.kind === entry.kind && Math.abs(entry.createdAt - head.createdAt) < 1000) {
@@ -160,6 +453,7 @@ export class ClipboardHistoryPanel {
       }
     }
     if (png) this.pendingImages.set(entry.id, png);
+    if (thumb) this.pendingThumbs.set(thumb.fileName, thumb.bytes);
     this.state.entries = this.retained([entry, ...this.state.entries]);
     void this.persist().catch(() => {});
     this.publish();
@@ -177,6 +471,8 @@ export class ClipboardHistoryPanel {
     const image = nativeImage.createFromBuffer(png);
     if (image.isEmpty()) return null;
     const size = image.getSize(), id = randomUUID(), imagePath = join(this.directory, `${id}.png`);
+    const thumbName = `${id}.png`;
+    const thumbBytes = image.resize({ width: Math.min(640, size.width) }).toPNG();
     const entry: ClipboardEntry = {
       id,
       kind: 'image',
@@ -188,14 +484,14 @@ export class ClipboardHistoryPanel {
       imageWidth: size.width,
       imageHeight: size.height,
       imageBytes: png.byteLength,
-      imageThumbnail: image.resize({ width: Math.min(640, size.width) }).toDataURL(),
+      imageThumbnail: clipboardThumbUrl(thumbName),
       sourceBundleId: 'local.mac-ai-prompt',
       sourceAppName: 'Lasso',
       sourceAppIcon: applicationIcon('local.mac-ai-prompt'),
       createdAt: Date.now(),
       favorite: false
     };
-    return this.pushEntry(entry, png);
+    return this.pushEntry(entry, png, { fileName: thumbName, bytes: thumbBytes });
   }
 
   recordText(text: string): ClipboardEntry | null {
@@ -219,7 +515,7 @@ export class ClipboardHistoryPanel {
   async writeText(text: string, options?: { transient?: boolean }) {
     ++this.writing;
     try { await withClipboardAccess(() => clipboard.writeText(text)); }
-    finally { this.ignoreCurrentCopy(); --this.writing; }
+    finally { this.ignoreCurrentCopy(); --this.writing; this.idle.sync(); }
     if (!options?.transient) this.recordText(text);
   }
 
@@ -232,6 +528,7 @@ export class ClipboardHistoryPanel {
     } finally {
       this.ignoreCurrentCopy();
       --this.writing;
+      this.idle.sync();
     }
     if (!options?.transient) this.recordImage(png, options?.title);
   }
@@ -261,6 +558,7 @@ export class ClipboardHistoryPanel {
       let entry: ClipboardEntry;
       let markdown: string | undefined;
       let imagePng: Buffer | undefined;
+      let imageThumb: { fileName: string; bytes: Buffer } | undefined;
       if (files.length) {
         const text = files.join('\n');
         const label = files.length === 1 ? basename(files[0]) : `${basename(files[0])} 等 ${files.length} 个文件`;
@@ -272,6 +570,8 @@ export class ClipboardHistoryPanel {
         const png = image.toPNG();
         imagePng = png;
         const size = image.getSize(), imagePath = join(this.directory, `${id}.png`);
+        const thumbName = `${id}.png`;
+        imageThumb = { fileName: thumbName, bytes: image.resize({ width: Math.min(640, size.width) }).toPNG() };
         entry = {
           ...common,
           kind: 'image',
@@ -280,7 +580,7 @@ export class ClipboardHistoryPanel {
           imageWidth: size.width,
           imageHeight: size.height,
           imageBytes: png.byteLength,
-          imageThumbnail: image.resize({ width: Math.min(640, size.width) }).toDataURL()
+          imageThumbnail: clipboardThumbUrl(thumbName)
         };
         if (!this.copyStillCurrent(meta.changeCount)) return null;
       } else {
@@ -296,7 +596,7 @@ export class ClipboardHistoryPanel {
         entry = { ...common, kind: 'text', text, preview: text.replace(/\s+/g, ' ').slice(0, 240), charCount: Array.from(text).length, lineCount: text.split(/\r\n|\r|\n/).length };
       }
       if (!this.copyStillCurrent(meta.changeCount)) return null;
-      entry = this.pushEntry(entry, imagePng);
+      entry = this.pushEntry(entry, imagePng, imageThumb);
       if (!isSelf) {
         this.deps.onCopy?.({ entry: structuredClone(entry), pid: source.pid, changeCount: meta.changeCount, timestamp, markdown });
       }
@@ -309,7 +609,7 @@ export class ClipboardHistoryPanel {
       if (!req || typeof req.action !== 'string') throw Error('剪贴板操作无效');
       if (req.action === 'set-pinned') {
         this.state.pinnedOnTop = Boolean(req.pinned);
-        this.window.setAlwaysOnTop(this.state.pinnedOnTop, 'floating');
+        this.window?.setAlwaysOnTop(this.state.pinnedOnTop, 'floating');
         this.publish();
         return { error: null };
       }
@@ -327,7 +627,7 @@ export class ClipboardHistoryPanel {
         if (req.action === 'paste-plain') {
           ++this.writing;
           try { await withClipboardAccess(() => clipboard.writeText(entry.text || entry.preview)); }
-          finally { this.ignoreCurrentCopy(); --this.writing; }
+          finally { this.ignoreCurrentCopy(); --this.writing; this.idle.sync(); }
         } else {
           await this.writeEntry(entry);
         }
@@ -393,11 +693,15 @@ export class ClipboardHistoryPanel {
 
   destroy() {
     this.quitting = true;
+    this.idle.dispose();
     if (this.timer) clearInterval(this.timer);
+    if (pendingThumbReader) pendingThumbReader = null;
     ipcMain.removeHandler('clipboard-history:state');
     ipcMain.removeHandler('clipboard-history:act');
     ipcMain.removeAllListeners('clipboard-history:close');
-    if (!this.window.isDestroyed()) this.window.destroy();
+    if (this.win && !this.win.isDestroyed()) this.win.destroy();
+    this.win = null;
+    this.winReady = null;
   }
 
   private async readFiles(items: ClipboardItem[]): Promise<string[]> {
@@ -424,7 +728,7 @@ export class ClipboardHistoryPanel {
 
   private copyStillCurrent(changeCount: number): boolean {
     const current = this.ax.pasteboardMeta?.();
-    return !this.quitting && !this.window.isDestroyed() && !this.writing && this.changeCount === changeCount && current?.changeCount === changeCount && !current.concealed && !current.transient;
+    return !this.quitting && !this.writing && this.changeCount === changeCount && current?.changeCount === changeCount && !current.concealed && !current.transient;
   }
 
   private async writeEntry(entry: ClipboardEntry) {
@@ -439,26 +743,7 @@ export class ClipboardHistoryPanel {
       } else {
         await clipboard.writeText(entry.text);
       }
-    }); } finally { this.ignoreCurrentCopy(); --this.writing; }
-  }
-
-  private loadEntries(): ClipboardEntry[] {
-    if (!existsSync(this.statePath)) return [];
-    try {
-      const entries: unknown = JSON.parse(readFileSync(this.statePath, 'utf8'));
-      if (!Array.isArray(entries)) return [];
-      return entries
-        .filter((entry): entry is ClipboardEntry => Boolean(entry && /^[a-f0-9-]{36}$/.test(entry.id) && ['text', 'image', 'files'].includes(entry.kind) && typeof entry.text === 'string'))
-        .filter(entry => entry.kind !== 'image' || (entry.imagePath === join(this.directory, `${entry.id}.png`) && existsSync(entry.imagePath)))
-        .map(entry => {
-          if (entry.kind === 'image' && entry.imagePath && !entry.imageBytes && existsSync(entry.imagePath)) {
-            return { ...entry, imageBytes: statSync(entry.imagePath).size };
-          }
-          return entry;
-        });
-    } catch {
-      return [];
-    }
+    }); } finally { this.ignoreCurrentCopy(); --this.writing; this.idle.sync(); }
   }
 
   private imageForEntry(entry: ClipboardEntry): NativeImage {
@@ -472,22 +757,52 @@ export class ClipboardHistoryPanel {
       const bytes = this.pendingImages.get(entry.id);
       return bytes ? [[entry.id, bytes] as const] : [];
     }));
+    const thumbs = new Map(entries.flatMap(entry => {
+      const resolved = entry.imageThumbnail ? resolveClipboardThumbPath(this.thumbsDir, entry.imageThumbnail) : null;
+      if (!resolved) return [];
+      const bytes = this.pendingThumbs.get(resolved.fileName);
+      return bytes ? [[resolved.fileName, bytes] as const] : [];
+    }));
     const saved = this.persistence.then(async () => {
+      await mkdir(this.directory, { recursive: true, mode: 0o700 });
       for (const [id, bytes] of images) {
         const path = join(this.directory, `${id}.png`);
         if (!this.knownImages.has(path)) await writeFileAtomicAsync(path, bytes);
         this.knownImages.add(path);
       }
+      if (thumbs.size > 0) {
+        await mkdir(this.thumbsDir, { recursive: true, mode: 0o700 });
+      }
+      for (const [fileName, bytes] of thumbs) {
+        const path = join(this.thumbsDir, fileName);
+        if (!this.knownThumbs.has(path)) await writeFileAtomicAsync(path, bytes);
+        this.knownThumbs.add(path);
+      }
       await writeFileAtomicAsync(this.statePath, JSON.stringify(entries));
-      const live = new Set(entries.flatMap(entry => entry.kind === 'image' && entry.imagePath ? [entry.imagePath] : []));
-      for (const path of this.knownImages) if (!live.has(path)) {
+      const liveImages = new Set(entries.flatMap(entry => entry.kind === 'image' && entry.imagePath ? [entry.imagePath] : []));
+      for (const path of this.knownImages) if (!liveImages.has(path)) {
         await unlink(path).catch(error => { if (error.code !== 'ENOENT') throw error; });
         this.knownImages.delete(path);
       }
+      const liveThumbs = new Set(entries.flatMap(entry => {
+        const resolved = entry.kind === 'image' && entry.imageThumbnail ? resolveClipboardThumbPath(this.thumbsDir, entry.imageThumbnail) : null;
+        return resolved ? [resolved.filePath] : [];
+      }));
+      for (const path of this.knownThumbs) if (!liveThumbs.has(path)) {
+        await unlink(path).catch(error => { if (error.code !== 'ENOENT') throw error; });
+        this.knownThumbs.delete(path);
+      }
       for (const [id, bytes] of images) if (this.pendingImages.get(id) === bytes) this.pendingImages.delete(id);
+      for (const [fileName, bytes] of thumbs) if (this.pendingThumbs.get(fileName) === bytes) this.pendingThumbs.delete(fileName);
       const current = new Set(this.state.entries.map(entry => entry.id));
+      const currentThumbNames = new Set(this.state.entries.flatMap(entry => {
+        const resolved = entry.imageThumbnail ? resolveClipboardThumbPath(this.thumbsDir, entry.imageThumbnail) : null;
+        return resolved ? [resolved.fileName] : [];
+      }));
       for (const id of this.pendingImages.keys()) if (!current.has(id)) this.pendingImages.delete(id);
+      for (const fileName of this.pendingThumbs.keys()) if (!currentThumbNames.has(fileName)) this.pendingThumbs.delete(fileName);
       for (const id of this.imageHashes.keys()) if (!current.has(id)) this.imageHashes.delete(id);
+      this.idle.sync();
     });
     this.persistence = saved.catch(error => {
       const message = '剪贴板历史保存失败：' + (error instanceof Error ? error.message : String(error));
@@ -498,5 +813,10 @@ export class ClipboardHistoryPanel {
   }
 
   async flush(): Promise<void> { await this.persistence; }
-  private publish() { if (!this.window.isDestroyed()) this.window.webContents.send('clipboard-history:changed', this.snapshot()); }
+
+  private publish(force = false) {
+    const win = this.window;
+    if (!win || (!force && !win.isVisible())) return;
+    win.webContents.send('clipboard-history:changed', this.snapshot());
+  }
 }

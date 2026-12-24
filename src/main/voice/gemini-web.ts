@@ -3,10 +3,12 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { VoiceConfig, VoiceGeminiCatalog, VoiceGeminiStatus } from '../../shared/voice';
 import { GeminiAdapter } from '../adapters/gemini';
 import { WebProfile } from '../adapters/web-profile';
+import { IdleWindowTimer } from '../idle-sleep';
 
 /** Shares Lasso's existing Gemini login partition so users only sign in once. */
 const GEMINI_PARTITION = 'persist:gemini';
 const DEFAULT_GEMINI_URL = 'https://gemini.google.com/app';
+const DEFAULT_WORKER_IDLE_MS = Number(process.env.LASSO_GEMINI_IDLE_MS) > 0 ? Number(process.env.LASSO_GEMINI_IDLE_MS) : 5 * 60_000;
 
 const ALLOWED_LOGIN_HOSTS = [
   'gemini.google.com',
@@ -169,6 +171,8 @@ export class VoiceGeminiWebChannel {
   private loginWindow: BrowserWindow | null = null;
   private workerWindow: BrowserWindow | null = null;
   private activeConversationLoaded = false;
+  private activeTasks = 0;
+  private readonly workerIdle: IdleWindowTimer;
   private queue: Promise<unknown> = Promise.resolve();
   private lastStatus: VoiceGeminiStatus = {
     loggedIn: false,
@@ -179,7 +183,21 @@ export class VoiceGeminiWebChannel {
     error: null
   };
 
-  constructor(private readonly onLog: (msg: string) => void) {}
+  constructor(private readonly onLog: (msg: string) => void, private readonly workerIdleMs = DEFAULT_WORKER_IDLE_MS) {
+    this.workerIdle = new IdleWindowTimer({
+      delayMs: () => this.workerIdleMs,
+      isHidden: () => Boolean(this.workerWindow && !this.workerWindow.isDestroyed()),
+      isBusy: () => this.activeTasks > 0,
+      destroy: () => {
+        const win = this.workerWindow;
+        if (!win || this.activeTasks > 0) return;
+        this.workerWindow = null;
+        this.activeConversationLoaded = false;
+        if (!win.isDestroyed()) win.destroy();
+        this.onLog('Gemini web worker destroyed after idle');
+      }
+    });
+  }
 
   private exec(contents: WebContents, cmd: VoicePageCmd = 'read', expected = ''): Promise<VoiceGeminiPageSnap> {
     return contents.executeJavaScriptInIsolatedWorld(
@@ -208,7 +226,11 @@ export class VoiceGeminiWebChannel {
   }
 
   private ensureWorker(): BrowserWindow {
-    if (this.workerWindow && !this.workerWindow.isDestroyed()) return this.workerWindow;
+    this.workerIdle.cancel();
+    if (this.workerWindow && !this.workerWindow.isDestroyed()) {
+      this.workerWindow.webContents.setBackgroundThrottling(this.activeTasks === 0);
+      return this.workerWindow;
+    }
     const webSession = session.fromPartition(GEMINI_PARTITION);
     const cleanUA = webSession.getUserAgent().replace(/\s*Electron\/[^\s]+/gi, '');
     webSession.setUserAgent(cleanUA);
@@ -221,14 +243,17 @@ export class VoiceGeminiWebChannel {
         partition: GEMINI_PARTITION,
         contextIsolation: true,
         sandbox: true,
-        backgroundThrottling: false
+        backgroundThrottling: this.activeTasks === 0
       }
     });
     win.webContents.setAudioMuted(true);
     this.attachNavGuard(win);
     win.on('closed', () => {
-      this.workerWindow = null;
-      this.activeConversationLoaded = false;
+      if (this.workerWindow === win) {
+        this.workerWindow = null;
+        this.activeConversationLoaded = false;
+        this.workerIdle.cancel();
+      }
     });
     this.workerWindow = win;
     return win;
@@ -274,7 +299,23 @@ export class VoiceGeminiWebChannel {
   }
 
   private enqueue<T>(task: () => Promise<T>): Promise<T> {
-    const next = this.queue.then(task, task);
+    this.activeTasks += 1;
+    this.workerIdle.cancel();
+    const run = async (): Promise<T> => {
+      if (this.workerWindow && !this.workerWindow.isDestroyed()) {
+        this.workerWindow.webContents.setBackgroundThrottling(false);
+      }
+      try {
+        return await task();
+      } finally {
+        this.activeTasks = Math.max(0, this.activeTasks - 1);
+        if (this.activeTasks === 0 && this.workerWindow && !this.workerWindow.isDestroyed()) {
+          this.workerWindow.webContents.setBackgroundThrottling(true);
+          this.workerIdle.sync();
+        }
+      }
+    };
+    const next = this.queue.then(run, run);
     this.queue = next.catch(() => {});
     return next;
   }
@@ -498,6 +539,7 @@ export class VoiceGeminiWebChannel {
   }
 
   dispose(): void {
+    this.workerIdle.dispose();
     if (this.loginWindow && !this.loginWindow.isDestroyed()) this.loginWindow.destroy();
     if (this.workerWindow && !this.workerWindow.isDestroyed()) this.workerWindow.destroy();
     this.loginWindow = null;

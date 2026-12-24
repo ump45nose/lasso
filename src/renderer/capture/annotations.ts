@@ -496,5 +496,35 @@ export class AnnotationEditor {
     const blob=await new Promise<Blob>((resolve,reject)=>flat.toBlob(b=>b?resolve(b):reject(Error('图片合成失败')),'image/png'));
     return new Uint8Array(await blob.arrayBuffer());
   }
-  dispose(){this.disposed=true;this.inputHost.remove();this.dragBase=null;this.flat=null;this.sampled=null;this.clearPreview();this.objectClipboard=null;this.source.remove();void this.canvas.dispose().then(()=>{this.source.width=this.source.height=0;});this.history=[];}
+  dispose(){
+    this.disposed=true;
+    this.inputHost.remove();
+    const zero=(el:HTMLCanvasElement|null|undefined)=>{if(!el)return;el.width=0;el.height=0;};
+    zero(this.dragBase);this.dragBase=null;
+    zero(this.flat);this.flat=null;
+    zero(this.sampled);this.sampled=null;
+    zero(this.loupe);this.loupe=null;
+    this.clearPreview();
+    this.objectClipboard=null;
+    this.history=[];
+    for(const obj of this.canvas.getObjects()){
+      if(obj instanceof FabricImage){
+        const el=obj.getElement();
+        if(el instanceof HTMLCanvasElement)zero(el);
+      }
+    }
+    const fabricInternal=this.canvas as unknown as {lowerCanvasEl?:HTMLCanvasElement;upperCanvasEl?:HTMLCanvasElement;cacheCanvasEl?:HTMLCanvasElement};
+    const lower=fabricInternal.lowerCanvasEl;
+    const upper=fabricInternal.upperCanvasEl;
+    const cache=fabricInternal.cacheCanvasEl;
+    this.canvas.clear();
+    this.source.remove();
+    zero(this.source);
+    void this.canvas.dispose().finally(()=>{
+      zero(this.source);
+      zero(lower);
+      zero(upper);
+      zero(cache);
+    });
+  }
 }

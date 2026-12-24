@@ -29,7 +29,7 @@ import type { CaptureDisplayBinding, SuccessfulCaptureArea } from '../../shared/
 import { setWindowPresence } from '../window-presence';
 import { ignoresApplication } from '../selection';
 import { nativeAx, type NativeAx } from '../native-ax';
-import { IdleSleep } from '../idle-sleep';
+import { IdleSleep, IdleWindowTimer } from '../idle-sleep';
 import { closeOnCommandW, fromMainFrame, result, sealLocal } from '../ipc';
 import type { MemorySettings } from '../../shared/memory';
 import type { IntelligenceService } from './intelligence';
@@ -47,6 +47,8 @@ export class CaptureManager {
   private presented=false;
   private restoreWindow=false;
   private idle: IdleSleep;
+  private destroyIdle: IdleWindowTimer;
+  private readonly destroyIdleMs = Number(process.env.LASSO_CAPTURE_IDLE_MS) > 0 ? Number(process.env.LASSO_CAPTURE_IDLE_MS) : 2 * 60_000;
   private sleepJob: Promise<void> | null=null;
   private waking=false;
   private checkpointReply: ((value:EditorCheckpoint|null)=>void) | null=null;
@@ -102,7 +104,7 @@ export class CaptureManager {
       return request.signal.aborted||!acquired?null:{};
     }
   },area=>{this.regionsStore.remember(area);if(this.customRequest?.presetId)this.regionsStore.place(this.customRequest.presetId,area);});
-  private systemResume=()=>{if(this.screenPermission||systemPreferences.getMediaAccessStatus('screen')==='granted')this.native.invalidate();this.warmEditor();};
+  private systemResume=()=>{if(this.screenPermission||systemPreferences.getMediaAccessStatus('screen')==='granted')this.native.invalidate();};
   private displayAdded=()=>{this.native.invalidate();};
   private displayRemoved=(_event:Electron.Event,display:Electron.Display)=>{if(display.id===this.displayId||this.displayFrames.has(display.id)||this.pendingDisplayCaptures.has(display.id))this.displayChanged();else this.native.invalidate();};
   private displayMetrics=(_event:Electron.Event,display:Electron.Display,metrics:string[])=>{if(metrics.some(metric=>['bounds','scaleFactor','rotation'].includes(metric))){if(display.id===this.displayId||this.displayFrames.has(display.id)||this.pendingDisplayCaptures.has(display.id))this.displayChanged();else this.native.invalidate();}};
@@ -118,6 +120,24 @@ export class CaptureManager {
   constructor(private receive: (image: NativeImage, presetId?: string)=>Promise<void>, private before:()=>boolean, private after:(restore?:boolean)=>void, private receiveText:(text:string, presetId?: string)=>Promise<void>, private changed:()=>void, private settings:()=>ScreenshotSettings, private notice:(message:string)=>void,private appearance:()=>Pick<Settings,'fonts'|'importedFonts'|'editorShortcuts'|'ignoredApps'|'toolbarTools'|'mouseActions'>,memory:()=>MemorySettings,private savePreferences:(settings:ScreenshotSettings)=>void,private intelligence:()=>IntelligenceService,private external:EditorExternal={}) {
     rmSync(this.sleepDirectory,{recursive:true,force:true});
     this.idle=new IdleSleep(memory,async()=>{if(!this.sleepJob){this.sleepJob=this.suspendEditor();try{await this.sleepJob;}finally{this.sleepJob=null;}}});
+    this.destroyIdle=new IdleWindowTimer({
+      delayMs:()=>this.destroyIdleMs,
+      isHidden:()=>Boolean(this.cachedWindow&&!this.cachedWindow.isDestroyed()&&!this.cachedWindow.isVisible()&&!this.presented),
+      isBusy:()=>Boolean(
+        this.busy||this.grabbing||this.exporting||this.waking||this.sleepJob||this.handoff||this.automaticReady||
+        this.scrollPreparing||this.scroll||this.scrollFinishing||this.scrollEditing||
+        this.ocr.busy||this.recording.busy||this.efficiency.state.phase!=='idle'||
+        this.win||(this.state&&!this.suspended)
+      ),
+      destroy:()=>{
+        const win=this.cachedWindow;
+        if(!win||this.win)return;
+        this.cachedWindow=null;
+        this.windowReady=null;
+        if(!win.isDestroyed())win.destroy();
+        console.info('[memory] editor window destroyed after idle');
+      }
+    });
     this.regionsStore=new RegionStore(join(app.getPath('userData'),'capture-regions.json'),()=>this.settings().rememberRegionAcrossLaunches);
     if(this.regionsStore.last)this.efficiency.restoreArea(this.regionsStore.last);
     this.ax=nativeAx();
@@ -212,6 +232,8 @@ export class CaptureManager {
     void this.prepareWindow().catch(error=>console.warn('[memory] editor preparation',error.message));
   }
   private prepareWindow():Promise<BrowserWindow>{
+    this.destroyIdle.cancel();
+    if(this.cachedWindow?.isDestroyed()){this.cachedWindow=null;this.windowReady=null;}
     if(this.cachedWindow&&this.state)this.cachedWindow.webContents.setBackgroundThrottling(false);
     if(this.sleepJob)return this.sleepJob.then(()=>this.prepareWindow());
     if(this.windowReady)return this.windowReady;
@@ -228,7 +250,7 @@ export class CaptureManager {
     sealLocal(win.webContents);
     closeOnCommandW(win);
     win.on('close',event=>{if(!this.disposed){event.preventDefault();this.cancel(this.state?.origin==='clipboard');}});
-    win.on('closed',()=>{if(this.win===win)this.release();if(this.cachedWindow===win){this.cachedWindow=null;this.windowReady=null;}});
+    win.on('closed',()=>{if(this.win===win)this.release();if(this.cachedWindow===win){this.cachedWindow=null;this.windowReady=null;this.destroyIdle.cancel();}});
     this.windowReady=win.loadFile(join(__dirname,'renderer/index.html'),{query:{surface:'screenshot'}}).then(()=>{
       this.updateIdle();
       return win;
@@ -254,6 +276,7 @@ export class CaptureManager {
     const w=this.cachedWindow,visible=Boolean(w&&!w.isDestroyed()&&w.isVisible()&&!w.isMinimized()&&!app.isHidden());
     if(w&&!w.isDestroyed()&&!w.webContents.isLoadingMainFrame())w.webContents.setBackgroundThrottling(!visible&&(this.presented||!this.state||!!this.suspended));
     this.idle.active(!w||visible||this.state?.phase!=='result'||!!this.suspended);
+    this.destroyIdle.sync();
   }
   private async suspendEditor(){
     const win=this.cachedWindow,s=this.state,epoch=this.epoch;
@@ -949,5 +972,5 @@ export class CaptureManager {
   private dropSource(id:string){const source=this.pixelSources.get(id);this.pixelSources.delete(id);if(source&&!Array.from(this.pixelSources.values()).some(value=>value.frame.id===source.frame.id)&&this.screenFrame?.id!==source.frame.id&&!Array.from(this.displayFrames.values()).some(entry=>entry.frame.id===source.frame.id)){this.native.release(source.frame.id);this.ownedFrames.delete(source.frame.id);}}
   private release(restore=false){this.historyId=undefined;this.historyOCR=undefined;this.scrollRequested=false;this.sourceApp='';this.pendingCopy=false;this.customRequest=undefined;const restoreWindow=restore&&this.restoreWindow;this.restoreWindow=false;this.checkpointReply?.(null);this.checkpointReply=null;if(this.suspended){void rm(this.suspended.directory,{recursive:true,force:true});this.suspended=null;}this.hideEditor();this.native.hide();this.handoff=null;this.grabbing=false;this.imageTask=null;this.imageLoader=null;this.initialRegionPng=null;for(const id of this.ownedFrames)this.native.release(id);this.ownedFrames.clear();this.displayFrames.clear();this.pendingDisplayCaptures.clear();this.targetSwitchDisplayId=null;this.pixelSources.clear();this.screenFrame=null;this.automaticReady=null;this.automaticGeneration++;this.completedEdit=null;this.scroll?.dispose();this.scroll=null;this.scrollFinishing=false;this.scrollEditing=false;this.epoch++;this.detection.release();this.ocr.reset();this.state=null;this.image=null;this.editorKey=null;this.localSource=null;this.captureDisplay=null;this.displayId=null;this.win=null;if(this.cachedWindow&&!this.cachedWindow.isDestroyed()){setWindowPresence(this.cachedWindow,false);this.cachedWindow.webContents.send('screenshot:changed',null);}this.updateIdle();this.after(restoreWindow);}
   cancel(restore=false){this.release(restore);}
-  dispose(){this.recording.dispose();this.disposed=true;this.idle.dispose();app.off('did-resign-active',this.appVisibility);app.off('did-become-active',this.appVisibility);powerMonitor.removeListener('resume',this.systemResume);powerMonitor.removeListener('unlock-screen',this.systemResume);this.efficiency.dispose();this.cancel();this.cachedWindow?.destroy();this.pins.dispose();screen.removeListener('display-added',this.displayAdded);screen.removeListener('display-removed',this.displayRemoved);screen.removeListener('display-metrics-changed',this.displayMetrics);for(const name of ['screenshot:region','screenshot:last-region','screenshot:clear-region','screenshot:start-scroll','screenshot:save-region-preset','screenshot:checkpoint','screenshot:save-annotation-memory','screenshot:pixels','screenshot:state','screenshot:action','screenshot:export','screenshot:scroll-action'])ipcMain.removeHandler(name);for(const name of ['screenshot:load-error','screenshot:ready'])ipcMain.removeAllListeners(name);this.stopEditorServices();}
+  dispose(){this.recording.dispose();this.disposed=true;this.idle.dispose();this.destroyIdle.dispose();app.off('did-resign-active',this.appVisibility);app.off('did-become-active',this.appVisibility);powerMonitor.removeListener('resume',this.systemResume);powerMonitor.removeListener('unlock-screen',this.systemResume);this.efficiency.dispose();this.cancel();this.cachedWindow?.destroy();this.pins.dispose();screen.removeListener('display-added',this.displayAdded);screen.removeListener('display-removed',this.displayRemoved);screen.removeListener('display-metrics-changed',this.displayMetrics);for(const name of ['screenshot:region','screenshot:last-region','screenshot:clear-region','screenshot:start-scroll','screenshot:save-region-preset','screenshot:checkpoint','screenshot:save-annotation-memory','screenshot:pixels','screenshot:state','screenshot:action','screenshot:export','screenshot:scroll-action'])ipcMain.removeHandler(name);for(const name of ['screenshot:load-error','screenshot:ready'])ipcMain.removeAllListeners(name);this.stopEditorServices();}
 }

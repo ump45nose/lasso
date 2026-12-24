@@ -48,7 +48,7 @@ function fixture(covered = true, fsOverrides = {}) {
     fromMainFrame: () => true, loadNativeCapture: () => native, nativeAx: noop,
     closeOnCommandW: noop, sealLocal: noop, setWindowPresence: noop, handleEditorServices: noop, editorSettings: noop,
     bindDisplay: d => d, sameCaptureDisplay: () => true, clip: r => r, regionPixels: r => r,
-    IdleSleep: class { active() {} }, OCRService: class { reset() {} },
+    IdleSleep: class { active() {} dispose() {} }, IdleWindowTimer: class { sync() {} cancel() {} dispose() {} }, OCRService: class { reset() {} },
     RecordingCapture: class { nativeEvent() {} }, CandidateDetection: class { stop() {} release() {} begin() { return {}; } },
     ScrollSession: class { metadata = { segments: 1, width: 100, height: 100 }; start() {} pause() {} resume() {} },
     RegionStore: class {}, CaptureHistoryStore: class {}, PinManager: class {}, CaptureEfficiencyControl: class {}

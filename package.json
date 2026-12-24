@@ -13,6 +13,7 @@
   "scripts": {
     "test:translation": "node --test scripts/selection-markdown.test.mjs",
     "test:voice": "node --test scripts/voice.test.mjs",
+    "test:lifecycle": "node --test scripts/window-lifecycle.test.mjs",
     "typecheck": "tsc --noEmit",
     "build": "npm run typecheck && npm run check:ui && npm run build:js && node scripts/build-capture.mjs && node scripts/source-info.mjs --record",
     "check:ui": "node scripts/check-ui.mjs",

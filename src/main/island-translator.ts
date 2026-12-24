@@ -7,12 +7,14 @@ import { appearanceOf, type Settings, type SettingsSection, type TranslatorEngin
 import { DEFAULT_OPENAI_CONNECTION_ID, DEFAULT_TRANSLATION_MODEL, type TranslationLang, type TranslationProvider, type TranslationSettings } from '../shared/media';
 import { normalizeTranslationMarkdown } from '../shared/translation-markdown';
 import type { MediaService } from './media-service';
+import { IdleWindowTimer } from './idle-sleep';
 import { createIslandWindow } from './island-window';
 import { nativeAx, type NativeAx } from './native-ax';
 import { readClipboardMarkdown, selectionMarkdown } from './selection-markdown';
 import { captureSelectionSource, type SelectionSource } from './selection-replacement';
 
 const WIN_W = 540, WIN_H = 440, MIN_W = 500, MAX_W = 700, MIN_H = 340;
+const DEFAULT_TRANSLATOR_IDLE_MS = Number(process.env.LASSO_SUITE_IDLE_MS) > 0 ? Number(process.env.LASSO_SUITE_IDLE_MS) : 90_000;
 const LANGUAGES: Record<TranslationLang, string> = { auto: '自动互译', zh: '简体中文', en: '英语', ja: '日语', ko: '韩语', fr: '法语', de: '德语' };
 
 function preferredTranslatorWidth(text: string): number {
@@ -468,6 +470,7 @@ export interface TranslatorPanelDeps {
   pinText: (text: string, title?: string) => Promise<void>;
   noteText: (text: string) => void | Promise<void>;
   ax?: Partial<NativeAx>;
+  idleMs?: number;
 }
 
 /** Shared by the input window and inline/OCR translation entry points. */
@@ -479,7 +482,10 @@ export function translationPrompt(text: string, targetLang: TranslationLang): st
 }
 
 export class TranslatorPanel {
-  readonly window: BrowserWindow;
+  private win: BrowserWindow | null = null;
+  private ready: Promise<void> | null = null;
+  private openSeq = 0;
+  private readonly idle: IdleWindowTimer;
   private state: TranslatorWindowState;
   private readonly ax: Partial<NativeAx>;
   private routeKey = '';
@@ -489,6 +495,10 @@ export class TranslatorPanel {
   private sessionEngine?: Pick<TranslationSettings, 'provider' | 'connectionId' | 'model'>;
   private replacing = false;
   private quitting = false;
+
+  get window(): BrowserWindow | null {
+    return this.win && !this.win.isDestroyed() ? this.win : null;
+  }
 
   constructor(fonts: TranslatorWindowState['fonts'], private readonly deps: TranslatorPanelDeps) {
     app.on('before-quit', () => { this.quitting = true; });
@@ -513,21 +523,16 @@ export class TranslatorPanel {
       fonts
     };
     this.refreshConnection();
-    this.window = createIslandWindow(WIN_W, WIN_H, { focusable: true });
-    this.window.setMovable(true);
-    this.window.setAlwaysOnTop(false);
-    this.window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
-    this.window.on('close', event => {
-      if (!this.quitting) {
-        event.preventDefault();
-        this.close();
-      }
-    });
-    this.window.on('blur', () => { if (!this.state.pinnedOnTop && !this.replacing) this.close(); });
-    this.window.webContents.on('before-input-event', (event, input) => {
-      if (input.type === 'keyDown' && (input.key === 'Escape' || (input.meta && input.key.toLowerCase() === 'w'))) {
-        event.preventDefault();
-        this.close();
+    this.idle = new IdleWindowTimer({
+      delayMs: () => deps.idleMs ?? DEFAULT_TRANSLATOR_IDLE_MS,
+      isHidden: () => Boolean(this.win && !this.win.isDestroyed() && !this.win.isVisible() && !this.state.open),
+      isBusy: () => Boolean(this.state.open || this.state.status === 'streaming' || this.controller || this.replacing),
+      destroy: () => {
+        const win = this.win;
+        if (!win || win.isVisible() || this.state.open || this.controller || this.replacing) return;
+        this.win = null;
+        this.ready = null;
+        if (!win.isDestroyed()) win.destroy();
       }
     });
     const { check } = deps;
@@ -558,13 +563,51 @@ export class TranslatorPanel {
       this.resize(size);
     });
     ipcMain.on('translator:close', event => { check(event); this.close(); });
-    void this.window.loadFile(join(__dirname, 'renderer/index.html'), { query: { surface: 'translate' } });
+  }
+
+  private async ensureWindow(): Promise<BrowserWindow> {
+    this.idle.cancel();
+    if (!this.win || this.win.isDestroyed()) {
+      const win = createIslandWindow(WIN_W, WIN_H, { focusable: true });
+      this.win = win;
+      win.setMovable(true);
+      win.setAlwaysOnTop(this.state.pinnedOnTop, 'floating');
+      win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+      win.on('show', () => this.idle.sync());
+      win.on('hide', () => this.idle.sync());
+      win.on('close', event => {
+        if (!this.quitting) {
+          event.preventDefault();
+          this.close();
+        }
+      });
+      win.on('blur', () => { if (!this.state.pinnedOnTop && !this.replacing) this.close(); });
+      win.on('closed', () => {
+        if (this.win === win) {
+          this.win = null;
+          this.ready = null;
+          this.idle.cancel();
+        }
+      });
+      win.webContents.on('before-input-event', (event, input) => {
+        if (input.type === 'keyDown' && (input.key === 'Escape' || (input.meta && input.key.toLowerCase() === 'w'))) {
+          event.preventDefault();
+          this.close();
+        }
+      });
+      this.ready = win.loadFile(join(__dirname, 'renderer/index.html'), { query: { surface: 'translate' } }).catch(error => {
+        if (!win.isDestroyed()) win.destroy();
+        throw error;
+      });
+    }
+    await this.ready;
+    return this.win!;
   }
 
   snapshot(): TranslatorWindowState { return structuredClone(this.state); }
 
-  open(text?: string, sourcePid?: number, sourceSelection?: SelectionSource, options: { autoSend?: boolean; origin?: 'ocr' } = {}) {
-    if (this.window.isDestroyed()) return;
+  async open(text?: string, sourcePid?: number, sourceSelection?: SelectionSource, options: { autoSend?: boolean; origin?: 'ocr' } = {}) {
+    if (this.quitting) return;
     const hasSelectionText = typeof text === 'string' && text.trim().length > 0;
     this.sourceSelection = sourceSelection ?? (sourcePid && hasSelectionText ? captureSelectionSource(sourcePid, text!, this.ax) : undefined);
     this.cancel();
@@ -578,21 +621,32 @@ export class TranslatorPanel {
     const cursor = screen.getCursorScreenPoint(), area = screen.getDisplayNearestPoint(cursor).workArea;
     const width = Math.min(preferredTranslatorWidth(text ?? ''), Math.max(MIN_W, area.width - 24));
     const height = Math.min(WIN_H, Math.max(MIN_H, area.height - 24));
-    this.window.setBounds({
+    const bounds = {
       x: Math.round(Math.max(area.x, Math.min(cursor.x - width / 2, area.x + area.width - width))),
       y: Math.round(Math.max(area.y, Math.min(cursor.y + 12, area.y + area.height - height))),
       width,
       height
-    });
-    this.window.show();
-    this.window.focus();
-    this.publish();
+    };
+    const seq = ++this.openSeq;
+    this.idle.cancel();
+    const win = await this.ensureWindow();
+    if (this.quitting || seq !== this.openSeq || !this.state.open || win.isDestroyed()) {
+      this.idle.sync();
+      return;
+    }
+    win.setAlwaysOnTop(this.state.pinnedOnTop, 'floating');
+    win.setBounds(bounds);
+    this.publish(true);
+    win.show();
+    win.focus();
+    this.idle.sync();
     if (options.autoSend && hasSelectionText) void this.translate(this.state.sourceText);
   }
 
   resize(size: { width?: number; height: number }) {
-    if (process.env.LASSO_DATA_ROOT || !this.state.open || this.window.isDestroyed() || !size || !Number.isFinite(size.height)) return;
-    const cur = this.window.getBounds();
+    const win = this.window;
+    if (process.env.LASSO_DATA_ROOT || !this.state.open || !win || !size || !Number.isFinite(size.height)) return;
+    const cur = win.getBounds();
     const area = screen.getDisplayMatching(cur).workArea;
     const maxW = Math.min(MAX_W, Math.max(MIN_W, area.width - 24));
     const maxH = Math.min(Math.round(area.height * 0.86), Math.max(MIN_H, area.height - 24));
@@ -602,7 +656,7 @@ export class TranslatorPanel {
     if (Math.abs(nextW - cur.width) < 6 && Math.abs(nextH - cur.height) < 6) return;
     const nextX = Math.round(Math.max(area.x, Math.min(cur.x + (cur.width - nextW) / 2, area.x + area.width - nextW)));
     const nextY = Math.round(Math.max(area.y, Math.min(cur.y, area.y + area.height - nextH)));
-    this.window.setBounds({ x: nextX, y: nextY, width: nextW, height: nextH });
+    win.setBounds({ x: nextX, y: nextY, width: nextW, height: nextH });
   }
 
   async translate(text: string, targetLang: TranslationLang = this.state.targetLang): Promise<{ error: string | null }> {
@@ -642,6 +696,7 @@ export class TranslatorPanel {
       return { error: this.state.error };
     } finally {
       if (requestId === this.requestId) { this.controller = null; this.publish(); }
+      this.idle.sync();
     }
   }
 
@@ -650,13 +705,19 @@ export class TranslatorPanel {
     this.controller?.abort();
     this.controller = null;
     if (this.state.status === 'streaming') { this.state.status = 'idle'; this.publish(); }
+    this.idle.sync();
   }
 
   close() {
+    this.openSeq++;
     this.cancel();
     this.state.open = false;
-    if (!this.window.isDestroyed()) this.window.hide();
-    this.publish();
+    const win = this.window;
+    if (win) {
+      this.publish(true);
+      win.hide();
+    }
+    this.idle.sync();
   }
 
   async setTargetLang(lang: TranslationLang) {
@@ -693,7 +754,7 @@ export class TranslatorPanel {
   setPinned(pinned: boolean) {
     if (typeof pinned !== 'boolean') throw Error('置顶状态无效');
     this.state.pinnedOnTop = pinned;
-    this.window.setAlwaysOnTop(pinned, 'floating');
+    this.window?.setAlwaysOnTop(pinned, 'floating');
     this.publish();
   }
 
@@ -721,12 +782,16 @@ export class TranslatorPanel {
       }
       return { error: null };
     } catch (error) {
-      if (action === 'replace' && this.replacing && !this.window.isDestroyed()) {
-        this.window.show();
-        this.window.focus();
+      const win = this.window;
+      if (action === 'replace' && this.replacing && win) {
+        win.show();
+        win.focus();
       }
       return { error: error instanceof Error ? error.message : String(error) };
-    } finally { this.replacing = false; }
+    } finally {
+      this.replacing = false;
+      this.idle.sync();
+    }
   }
 
   updateSettings(settings: Settings) {
@@ -748,10 +813,13 @@ export class TranslatorPanel {
 
   destroy() {
     this.quitting = true;
+    this.idle.dispose();
     this.cancel();
     for (const channel of ['translator:state', 'translator:translate', 'translator:lang', 'translator:engine', 'translator:open-settings', 'translator:read-clipboard', 'translator:html-to-markdown', 'translator:pinned', 'translator:act']) ipcMain.removeHandler(channel);
     for (const channel of ['translator:cancel', 'translator:resize', 'translator:close']) ipcMain.removeAllListeners(channel);
-    if (!this.window.isDestroyed()) this.window.destroy();
+    if (this.win && !this.win.isDestroyed()) this.win.destroy();
+    this.win = null;
+    this.ready = null;
   }
 
   private refreshConnection() {
@@ -818,5 +886,8 @@ export class TranslatorPanel {
     }
   }
 
-  private publish() { if (!this.window.isDestroyed()) this.window.webContents.send('translator:changed', this.snapshot()); }
+  private publish(force = false) {
+    const win = this.window;
+    if (win && (force || win.isVisible())) win.webContents.send('translator:changed', this.snapshot());
+  }
 }

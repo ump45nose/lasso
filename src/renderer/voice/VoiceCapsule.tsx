@@ -84,8 +84,7 @@ export function VoiceCapsule() {
     return () => {
       offs.forEach(fn => fn());
       window.removeEventListener('keydown', onKeyDown);
-      engine.stopListening(false);
-      engine.stopPlayback();
+      engine.dispose();
     };
   }, []);
 

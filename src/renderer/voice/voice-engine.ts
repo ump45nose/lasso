@@ -199,6 +199,16 @@ export class LassoVoiceAudioEngine {
     }
   }
 
+  dispose(): void {
+    this.stopListening(false);
+    this.stopPlayback();
+    if (this.playCtx) {
+      void this.playCtx.close().catch(() => {});
+      this.playCtx = null;
+      this.analyser = null;
+    }
+  }
+
   private ensurePlayCtx(): AudioContext {
     if (!this.playCtx || this.playCtx.state === 'closed') {
       this.playCtx = new AudioContext();

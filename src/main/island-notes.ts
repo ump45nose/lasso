@@ -9,10 +9,12 @@ import { basename, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { appendExcerpt, appearanceOf, type EdgeNotesState, type IslandState, type NotesResizeEdge, type Settings } from '../shared/contracts';
 import { writeFileAtomic } from './files';
+import { IdleWindowTimer } from './idle-sleep';
 import { createIslandWindow } from './island-window';
 import { fitToWorkArea } from './position';
 
 const NOTES_W = 448, NOTES_H = 528;
+const DEFAULT_NOTES_IDLE_MS = Number(process.env.LASSO_SUITE_IDLE_MS) > 0 ? Number(process.env.LASSO_SUITE_IDLE_MS) : 90_000;
 const NOTES_MIN_W = 360, NOTES_MIN_H = 320;
 const RESIZE_EDGES = new Set<NotesResizeEdge>(['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw']);
 const SCRATCHPAD = 'Scratchpad.md';
@@ -215,10 +217,14 @@ export interface EdgeNotesDeps {
   onDraftStatus: (failure?: string) => void;
   writeClipboardImage?: (image: NativeImage) => Promise<void>;
   settings: () => Settings;
+  idleMs?: number;
 }
 
 export class EdgeNotes {
-  readonly window: BrowserWindow;
+  private win: BrowserWindow | null = null;
+  private ready: Promise<void> | null = null;
+  private openSeq = 0;
+  private readonly idle: IdleWindowTimer;
   private state: Omit<EdgeNotesState, 'notes'>;
   private boundsByDisplay = new Map<number, Rectangle>();
   private lastSize = { width: NOTES_W, height: NOTES_H };
@@ -226,6 +232,10 @@ export class EdgeNotes {
   private quitting = false;
   private saveErrors = new Map<string, string>();
   private drafts = new Map<string, string>();
+
+  get window(): BrowserWindow | null {
+    return this.win && !this.win.isDestroyed() ? this.win : null;
+  }
 
   constructor(fonts: IslandState['fonts'], private deps: EdgeNotesDeps) {
     app.on('before-quit', () => { this.quitting = true; });
@@ -244,45 +254,16 @@ export class EdgeNotes {
       fonts
     };
     this.reload();
-
-    this.window = createIslandWindow(NOTES_W, NOTES_H, { focusable: true });
-    this.window.setMovable(true);
-    this.window.setResizable(true);
-    this.window.setMinimumSize(NOTES_MIN_W, NOTES_MIN_H);
-    this.window.setAlwaysOnTop(true, 'floating');
-    this.window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
-    this.window.on('close', event => {
-      if (!this.quitting) {
-        event.preventDefault();
-        this.hideDrawer();
-      }
-    });
-    this.window.on('focus', () => {
-      this.state.focused = true;
-      this.publish();
-    });
-    this.window.on('blur', () => {
-      this.state.focused = false;
-      this.publish();
-    });
-    const rememberBounds = () => {
-      if (this.window.isDestroyed() || !this.state.open) return;
-      const bounds = this.window.getBounds();
-      const display = screen.getDisplayMatching(bounds);
-      this.boundsByDisplay.set(display.id, bounds);
-      this.lastSize = { width: bounds.width, height: bounds.height };
-    };
-    this.window.on('moved', rememberBounds);
-    this.window.on('resized', rememberBounds);
-    this.window.webContents.on('before-input-event', (event, input) => {
-      if (input.type !== 'keyDown' || !input.meta || input.control || input.alt || input.shift) return;
-      const key = input.key.toLowerCase();
-      if (key === 'w') {
-        event.preventDefault();
-        this.hideDrawer();
-      } else if (key === 'n') {
-        event.preventDefault();
-        this.window.webContents.send('notes:new');
+    this.idle = new IdleWindowTimer({
+      delayMs: () => deps.idleMs ?? DEFAULT_NOTES_IDLE_MS,
+      isHidden: () => Boolean(this.win && !this.win.isDestroyed() && !this.win.isVisible() && !this.state.open),
+      isBusy: () => Boolean(this.state.open || this.resizeDrag || this.drafts.size > 0 || this.saveErrors.size > 0),
+      destroy: () => {
+        const win = this.win;
+        if (!win || win.isVisible() || this.state.open || this.drafts.size > 0 || this.saveErrors.size > 0) return;
+        this.win = null;
+        this.ready = null;
+        if (!win.isDestroyed()) win.destroy();
       }
     });
 
@@ -389,16 +370,17 @@ export class EdgeNotes {
     ipcMain.handle('notes:set-pinned', (event, pinned: boolean) => {
       check(event);
       this.state.pinnedOnTop = Boolean(pinned);
-      this.window.setAlwaysOnTop(this.state.pinnedOnTop, 'floating');
+      this.window?.setAlwaysOnTop(this.state.pinnedOnTop, 'floating');
       this.publish();
       return this.snapshot();
     });
     ipcMain.handle('notes:pin', async (event, name: string) => {
       check(event);
       const file = this.noteFile(name);
-      if (!file) return;
-      const [contentW, contentH] = this.window.getContentSize();
-      const image = await this.window.webContents.capturePage({
+      const win = this.window;
+      if (!file || !win) return;
+      const [contentW, contentH] = win.getContentSize();
+      const image = await win.webContents.capturePage({
         x: 14,
         y: 14,
         width: Math.max(1, contentW - 28),
@@ -411,14 +393,16 @@ export class EdgeNotes {
     });
     ipcMain.on('notes:resize-start', (event, edge: NotesResizeEdge) => {
       check(event);
-      if (this.window.isDestroyed() || !RESIZE_EDGES.has(edge)) return;
-      const bounds = this.window.getBounds();
+      const win = this.window;
+      if (!win || !RESIZE_EDGES.has(edge)) return;
+      const bounds = win.getBounds();
       const workArea = screen.getDisplayMatching(bounds).workArea;
       this.resizeDrag = { edge, cursor: screen.getCursorScreenPoint(), bounds, workArea };
     });
     ipcMain.on('notes:resize-move', event => {
       check(event);
-      if (!this.resizeDrag || this.window.isDestroyed()) return;
+      const win = this.window;
+      if (!this.resizeDrag || !win) return;
       const { edge, cursor: startCursor, bounds, workArea } = this.resizeDrag;
       const cursor = screen.getCursorScreenPoint();
       const dx = cursor.x - startCursor.x;
@@ -447,18 +431,20 @@ export class EdgeNotes {
         height = Math.max(minH, Math.min(bounds.height - dy, maxH));
         y = bottom - height;
       }
-      this.window.setBounds({ x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) }, false);
+      win.setBounds({ x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) }, false);
     });
     ipcMain.on('notes:resize-end', event => {
       check(event);
       if (!this.resizeDrag) return;
       this.resizeDrag = null;
-      if (!this.window.isDestroyed()) {
-        const bounds = this.window.getBounds();
+      const win = this.window;
+      if (win) {
+        const bounds = win.getBounds();
         const display = screen.getDisplayMatching(bounds);
         this.boundsByDisplay.set(display.id, bounds);
         this.lastSize = { width: bounds.width, height: bounds.height };
       }
+      this.idle.sync();
     });
     ipcMain.handle('notes:save-image', (event, payload: { bytes: Uint8Array; name?: string; mimeType?: string }) => {
       check(event);
@@ -519,12 +505,73 @@ export class EdgeNotes {
       }
     });
 
-    this.window.once('ready-to-show', () => this.publish());
-    void this.window.loadFile(join(__dirname, 'renderer/index.html'), { query: { surface: 'edge-notes' } });
+  }
+
+  private async ensureWindow(): Promise<BrowserWindow> {
+    this.idle.cancel();
+    if (!this.win || this.win.isDestroyed()) {
+      const win = createIslandWindow(NOTES_W, NOTES_H, { focusable: true });
+      this.win = win;
+      win.setMovable(true);
+      win.setResizable(true);
+      win.setMinimumSize(NOTES_MIN_W, NOTES_MIN_H);
+      win.setAlwaysOnTop(this.state.pinnedOnTop, 'floating');
+      win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+      win.on('close', event => {
+        if (!this.quitting) {
+          event.preventDefault();
+          this.hideDrawer();
+        }
+      });
+      win.on('show', () => this.idle.sync());
+      win.on('hide', () => this.idle.sync());
+      win.on('focus', () => {
+        this.state.focused = true;
+        this.publish();
+      });
+      win.on('blur', () => {
+        this.state.focused = false;
+        this.publish();
+      });
+      const rememberBounds = () => {
+        if (win.isDestroyed() || !this.state.open) return;
+        const bounds = win.getBounds();
+        const display = screen.getDisplayMatching(bounds);
+        this.boundsByDisplay.set(display.id, bounds);
+        this.lastSize = { width: bounds.width, height: bounds.height };
+      };
+      win.on('moved', rememberBounds);
+      win.on('resized', rememberBounds);
+      win.on('closed', () => {
+        if (this.win === win) {
+          this.win = null;
+          this.ready = null;
+          this.idle.cancel();
+        }
+      });
+      win.webContents.on('before-input-event', (event, input) => {
+        if (input.type !== 'keyDown' || !input.meta || input.control || input.alt || input.shift) return;
+        const key = input.key.toLowerCase();
+        if (key === 'w') {
+          event.preventDefault();
+          this.hideDrawer();
+        } else if (key === 'n') {
+          event.preventDefault();
+          win.webContents.send('notes:new');
+        }
+      });
+      this.ready = win.loadFile(join(__dirname, 'renderer/index.html'), { query: { surface: 'edge-notes' } }).catch(error => {
+        if (!win.isDestroyed()) win.destroy();
+        throw error;
+      });
+    }
+    await this.ready;
+    return this.win!;
   }
 
   place(display: Display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint())) {
-    if (this.window.isDestroyed()) return;
+    const win = this.window;
+    if (!win) return;
     const area = display.workArea;
     const saved = this.boundsByDisplay.get(display.id);
     const width = Math.max(Math.min(NOTES_MIN_W, area.width), Math.min(saved?.width ?? this.lastSize.width, area.width));
@@ -532,16 +579,17 @@ export class EdgeNotes {
     const target: Rectangle = saved
       ? { x: saved.x, y: saved.y, width, height }
       : { x: area.x + area.width - width - 24, y: area.y + 44, width, height };
-    this.window.setBounds(fitToWorkArea(target, area));
+    win.setBounds(fitToWorkArea(target, area));
   }
 
   fitOnScreen() {
-    if (this.window.isDestroyed() || !this.state.open) return;
-    const bounds = this.window.getBounds();
+    const win = this.window;
+    if (!win || !this.state.open) return;
+    const bounds = win.getBounds();
     const display = screen.getDisplayMatching(bounds);
     const fitted = fitToWorkArea(bounds, display.workArea);
     if (fitted.x !== bounds.x || fitted.y !== bounds.y || fitted.width !== bounds.width || fitted.height !== bounds.height) {
-      this.window.setBounds(fitted);
+      win.setBounds(fitted);
     }
   }
 
@@ -550,30 +598,42 @@ export class EdgeNotes {
     return last ? { file: last[0], message: last[1] } : null;
   }
 
-  openDrawer(file?: string) {
+  async openDrawer(file?: string) {
+    if (this.quitting) return;
     if (file && this.drafts.has(file)) this.state.activeFile = file;
-    if (this.window.isDestroyed()) return;
-    const wasVisible = this.window.isVisible();
+    const targetDisplay = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+    const wasVisible = Boolean(this.window?.isVisible());
     this.reload();
-    if (!wasVisible) this.place();
     this.state.open = true;
     this.state.focused = true;
-    this.publish();
-    this.window.show();
-    this.window.focus();
+    const seq = ++this.openSeq;
+    const win = await this.ensureWindow();
+    if (this.quitting || seq !== this.openSeq || !this.state.open || win.isDestroyed()) {
+      this.idle.sync();
+      return;
+    }
+    if (!wasVisible) this.place(targetDisplay);
+    this.publish(undefined, true);
+    win.show();
+    win.focus();
+    this.idle.sync();
   }
 
   hideDrawer() {
-    if (this.window.isDestroyed()) return;
+    this.openSeq++;
     this.resizeDrag = null;
     this.state.open = false;
     this.state.focused = false;
-    this.window.hide();
-    this.publish();
+    const win = this.window;
+    if (win) {
+      this.publish(undefined, true);
+      win.hide();
+    }
+    this.idle.sync();
   }
 
   toggleDrawer(open = !this.state.open) {
-    if (open) this.openDrawer();
+    if (open) void this.openDrawer();
     else this.hideDrawer();
   }
 
@@ -605,7 +665,10 @@ export class EdgeNotes {
 
   destroy() {
     this.quitting = true;
-    if (!this.window.isDestroyed()) this.window.destroy();
+    this.idle.dispose();
+    if (this.win && !this.win.isDestroyed()) this.win.destroy();
+    this.win = null;
+    this.ready = null;
   }
 
   private noteFile(name: string): string | undefined {
@@ -624,12 +687,14 @@ export class EdgeNotes {
       this.saveErrors.delete(file);
       this.saveErrors.set(file, reason);
       this.deps.onDraftStatus(first ? '便签保存失败' : undefined);
-      this.publish(appendedExcerpt);
+      this.publish(appendedExcerpt, true);
+      this.idle.sync();
       throw Error(reason + '，草稿已保留');
     }
     this.drafts.delete(file);
     if (this.saveErrors.delete(file)) this.deps.onDraftStatus();
     this.publish(appendedExcerpt);
+    this.idle.sync();
   }
 
   private reload() {
@@ -662,7 +727,10 @@ export class EdgeNotes {
     return { ...this.state, activeSaveError: this.saveErrors.get(this.state.activeFile), files: [...this.state.files], notes, unsavedFiles: [...this.drafts.keys()] };
   }
 
-  private publish(appendedExcerpt?: string) {
-    if (!this.window.isDestroyed()) this.window.webContents.send('notes:changed', { ...this.snapshot(), appendedExcerpt });
+  private publish(appendedExcerpt?: string, force = false) {
+    const win = this.window;
+    if (win && (force || win.isVisible() || this.drafts.size > 0 || this.saveErrors.size > 0)) {
+      win.webContents.send('notes:changed', { ...this.snapshot(), appendedExcerpt });
+    }
   }
 }

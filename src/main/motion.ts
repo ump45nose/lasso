@@ -3,7 +3,7 @@ import { BrowserWindow, systemPreferences, type WebContents } from 'electron';
 /** Animate the native window as a whole so embedded webpages stay in sync. */
 export class WindowMotion {
   private timer: ReturnType<typeof setInterval> | null = null;
-  constructor(private window: BrowserWindow) {}
+  constructor(private window: BrowserWindow, private onHidden?: () => void) {}
   private cancel() { if (this.timer) clearInterval(this.timer); this.timer = null; }
   private fade(to: number, done?: () => void) {
     this.cancel();
@@ -25,7 +25,24 @@ export class WindowMotion {
     if (inactive) this.window.showInactive(); else this.window.show();
     this.fade(1);
   }
-  hide(immediate = false) { if (immediate) { this.cancel(); if (!this.window.isDestroyed() && this.window.isVisible()) this.window.hide(); } else if (!this.window.isDestroyed() && this.window.isVisible()) this.fade(0, () => this.window.hide()); }
+  hide(immediate = false) {
+    if (immediate) {
+      this.cancel();
+      if (!this.window.isDestroyed()) {
+        if (this.window.isVisible()) this.window.hide();
+        this.onHidden?.();
+      }
+    } else if (!this.window.isDestroyed() && this.window.isVisible()) {
+      this.fade(0, () => {
+        if (!this.window.isDestroyed()) {
+          this.window.hide();
+          this.onHidden?.();
+        }
+      });
+    } else if (!this.window.isDestroyed()) {
+      this.onHidden?.();
+    }
+  }
   dispose() { this.cancel(); }
 }
 

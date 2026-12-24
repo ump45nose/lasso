@@ -45,7 +45,9 @@ import { normalizeTranslationSettings, type ApiConnectionInput, type Translation
 import { WebDavSyncService } from './sync-webdav';
 import type { WebDavConfigInput, WebDavSyncDirection } from '../shared/history-sync';
 import { fontExtensions, importFont, registerFontScheme, removeFont, serveFonts, validateFonts } from './fonts';
+import { registerClipboardThumbScheme, serveClipboardThumbs } from './island-clipboard';
 import { registerNoteAssetScheme, resolveNotesFolder, serveNoteAssets } from './island-notes';
+import { IdleWindowTimer } from './idle-sleep';
 import { fitToWorkArea, placeNear } from './position';
 import { SelectionCapture } from './selection';
 import { WindowMotion } from './motion';
@@ -101,13 +103,25 @@ if (isolatedRoot) {
 }
 registerFontScheme();
 registerNoteAssetScheme();
+registerClipboardThumbScheme();
 const hasLock = app.requestSingleInstanceLock();
 const launchInBackground = process.argv.includes('--background');
+const MAIN_WIN_IDLE_MS = Number(process.env.LASSO_MAIN_IDLE_MS) > 0 ? Number(process.env.LASSO_MAIN_IDLE_MS) : 10 * 60_000;
 
-let win: BrowserWindow;
+let booted = false;
+let win: BrowserWindow | null = null;
+let winReady: Promise<void> | null = null;
+let mainWindowShellMounted: (() => void) | null = null;
+let winOpening = false;
+let lastWinBounds: Rectangle | null = null;
+let mainWindowIdle: IdleWindowTimer | undefined;
 let settingsWindow: SettingsWindow;
-let motion: WindowMotion;
+let motion: WindowMotion | null = null;
 let tasks: TaskManager;
+
+function liveWin(): BrowserWindow | null {
+  return win && !win.isDestroyed() ? win : null;
+}
 let tray: Tray | null = null;
 let settingsPath: string;
 let presetsPath: string;
@@ -189,7 +203,8 @@ function snapshot(): ShellState {
 }
 
 function publishShell() {
-  if (win && !win.isDestroyed()) win.webContents.send('shell:changed', snapshot());
+  const current = liveWin();
+  if (current) current.webContents.send('shell:changed', snapshot());
 }
 
 function publish() {
@@ -202,26 +217,119 @@ function publish() {
 }
 
 function layout() {
-  if (!win || win.isDestroyed() || !tasks) return;
-  const [width, height] = win.getContentSize();
+  const current = liveWin();
+  if (!current || !tasks) return;
+  const [width, height] = current.getContentSize();
   const rows = (state.notice || state.captureEfficiency.phase !== 'idle' ? 1 : 0) + (tasks.snapshot().delivery ? 1 : 0);
   tasks.layout({ x: 0, y: HEADER_HEIGHT, width, height: Math.max(0, height - HEADER_HEIGHT - rows * FOOTER_ROW) }, !palette);
 }
 
+function ensureMainWindow(): BrowserWindow {
+  const existing = liveWin();
+  if (existing) return existing;
+  const cursor = screen.getCursorScreenPoint();
+  const area = screen.getDisplayNearestPoint(cursor).workArea;
+  const initialBounds = lastWinBounds ? fitToWorkArea(lastWinBounds, area) : placeNear(cursor, area);
+  const created = new BrowserWindow({
+    ...initialBounds,
+    minWidth: 380,
+    minHeight: 420,
+    frame: false,
+    show: false,
+    backgroundColor: '#FAF9F5',
+    title: 'Lasso',
+    fullscreenable: false,
+    icon: join(app.getAppPath(), 'assets/lasso-icon.png'),
+    webPreferences: { preload: join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true }
+  });
+  win = created;
+  if (state?.pinned) created.setAlwaysOnTop(true, 'floating');
+  setWindowPresence(created, false);
+  motion?.dispose();
+  const createdMotion = new WindowMotion(created, () => {
+    closePalette();
+    mainWindowIdle?.sync();
+  });
+  motion = createdMotion;
+  sealLocal(created.webContents);
+  tasks?.bindWindow(created);
+  const rememberBounds = () => {
+    if (win !== created || created.isDestroyed() || state?.expanded) return;
+    lastWinBounds = created.getBounds();
+  };
+  created.on('resize', () => {
+    rememberBounds();
+    layout();
+  });
+  created.on('move', rememberBounds);
+  created.on('show', () => mainWindowIdle?.sync());
+  created.on('hide', () => {
+    closePalette();
+    mainWindowIdle?.sync();
+  });
+  created.on('close', event => {
+    if (!quitting) {
+      event.preventDefault();
+      setWindowPresence(created, false);
+      createdMotion.hide();
+    } else {
+      tasks?.dispose();
+    }
+  });
+  created.on('closed', () => {
+    if (win === created) {
+      createdMotion.dispose();
+      win = null;
+      motion = null;
+      winReady = null;
+      if (mainWindowShellMounted) mainWindowShellMounted = null;
+      mainWindowIdle?.cancel();
+    }
+  });
+  let markMounted!: () => void;
+  const mounted = new Promise<void>(resolve => {
+    markMounted = resolve;
+  });
+  mainWindowShellMounted = markMounted;
+  const ready = created
+    .loadFile(join(__dirname, 'renderer/index.html'))
+    .then(() => Promise.race([mounted, new Promise<void>(resolve => setTimeout(resolve, 250))]))
+    .then(() => {
+      if (win === created && !created.isDestroyed()) {
+        layout();
+        publishShell();
+      }
+    })
+    .catch(error => {
+      console.error('主窗口加载失败', error);
+    })
+    .finally(() => {
+      if (winReady === ready) winReady = null;
+      if (mainWindowShellMounted === markMounted) mainWindowShellMounted = null;
+      mainWindowIdle?.sync();
+    });
+  winReady = ready;
+  return created;
+}
+
 async function openPalette(scope: PaletteScope) {
   showWindow();
-  if (!win || win.isDestroyed()) return;
+  const current = liveWin();
+  if (!current) return;
+  if (winReady) await winReady;
+  if (liveWin() !== current) return;
   const backdrop = palette ? palette.backdrop : await tasks.capture();
   palette = { scope, backdrop };
   layout();
-  win.webContents.focus();
-  win.webContents.send('shell:palette', palette);
+  current.webContents.focus();
+  current.webContents.send('shell:palette', palette);
 }
 
 function closePalette(restore = true) {
   if (!palette) return;
   palette = null;
-  if (win && !win.isDestroyed()) win.webContents.send('shell:palette', { scope: null, backdrop: null } satisfies PaletteEvent);
+  const current = liveWin();
+  if (current) current.webContents.send('shell:palette', { scope: null, backdrop: null } satisfies PaletteEvent);
   clearSelection();
   if (restore) {
     layout();
@@ -230,14 +338,18 @@ function closePalette(restore = true) {
 }
 
 function showWindow() {
-  if (!win || win.isDestroyed()) return;
+  if (quitting || !booted) return;
+  winOpening = true;
+  mainWindowIdle?.cancel();
+  const current = ensureMainWindow();
+  const currentMotion = motion!;
   shownAt = Date.now();
   clearTimeout(blurTimer);
-  if (win.isMinimized()) win.restore();
-  setWindowPresence(win, true, true);
-  const bounds = win.getBounds();
+  if (current.isMinimized()) current.restore();
+  setWindowPresence(current, true, true);
+  const bounds = current.getBounds();
   const currentDisplay = screen.getDisplayMatching(bounds);
-  const targetDisplay = win.isVisible() ? currentDisplay : screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+  const targetDisplay = current.isVisible() ? currentDisplay : screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
   const area = targetDisplay.workArea;
   const nextBounds =
     targetDisplay.id === currentDisplay.id
@@ -247,21 +359,29 @@ function showWindow() {
           x: Math.round(area.x + (bounds.x - currentDisplay.workArea.x)),
           y: Math.round(area.y + (bounds.y - currentDisplay.workArea.y))
         };
-  win.setBounds(state.expanded ? area : fitToWorkArea(nextBounds, area));
+  current.setBounds(state.expanded ? area : fitToWorkArea(nextBounds, area));
   actionBar?.hide();
-  motion.show();
+  currentMotion.show();
+  layout();
   app.focus({ steal: true });
-  win.focus();
+  current.focus();
   if (!palette) {
     tasks.focus();
     setImmediate(() => {
       if (!quitting) tasks.warmPreferred();
     });
   }
+  const finishOpen = () => {
+    winOpening = false;
+    mainWindowIdle?.sync();
+  };
+  if (winReady) void winReady.finally(finishOpen);
+  else finishOpen();
   setTimeout(() => {
-    if (!quitting && win && !win.isDestroyed() && win.isVisible()) {
+    const active = liveWin();
+    if (!quitting && active && active.isVisible()) {
       app.focus({ steal: true });
-      win.focus();
+      active.focus();
       if (!palette) tasks.focus();
     }
   }, 120);
@@ -279,24 +399,24 @@ function openSettings(section?: SettingsSection) {
 }
 
 function setPin() {
-  if (!win || win.isDestroyed()) return;
   state.pinned = !state.pinned;
-  win.setAlwaysOnTop(state.pinned, 'floating');
+  liveWin()?.setAlwaysOnTop(state.pinned, 'floating');
   updateTray();
   publish();
 }
 
 function expand() {
-  if (!win || win.isDestroyed()) return;
-  const bounds = win.getBounds();
+  const current = liveWin();
+  if (!current) return;
+  const bounds = current.getBounds();
   const area = screen.getDisplayMatching(bounds).workArea;
   if (!state.expanded) {
     smallBounds = bounds;
     state.expanded = true;
-    win.setBounds(area, !systemPreferences.getAnimationSettings().prefersReducedMotion);
+    current.setBounds(area, !systemPreferences.getAnimationSettings().prefersReducedMotion);
   } else {
     state.expanded = false;
-    win.setBounds(fitToWorkArea(smallBounds!, area), !systemPreferences.getAnimationSettings().prefersReducedMotion);
+    current.setBounds(fitToWorkArea(smallBounds!, area), !systemPreferences.getAnimationSettings().prefersReducedMotion);
   }
   layout();
   publish();
@@ -305,33 +425,37 @@ function expand() {
 function deferHide() {
   clearTimeout(blurTimer);
   blurTimer = setTimeout(() => {
-    if (!win || win.isDestroyed() || state.pinned || nativeDialogs > 0) return;
+    const current = liveWin();
+    if (!current || state.pinned || nativeDialogs > 0) return;
     if (Date.now() - shownAt < 500) {
       app.focus({ steal: true });
-      win.focus();
+      current.focus();
       if (!palette) tasks.focus();
       return;
     }
     const focused = BrowserWindow.getFocusedWindow();
-    if (focused === win || (focused && focused.getParentWindow() === win)) return;
-    if (win.isVisible()) motion.hide();
+    if (focused === current || (focused && focused.getParentWindow() === current)) return;
+    if (current.isVisible()) motion?.hide();
   }, 150);
 }
 
 async function confirmDialog(message: string, detail: string) {
   nativeDialogs++;
+  const parent = liveWin();
+  const opts = {
+    type: 'question' as const,
+    message,
+    detail,
+    buttons: ['取消', '继续'],
+    defaultId: 0,
+    cancelId: 0
+  };
   try {
-    const { response } = await dialog.showMessageBox(win, {
-      type: 'question',
-      message,
-      detail,
-      buttons: ['取消', '继续'],
-      defaultId: 0,
-      cancelId: 0
-    });
+    const { response } = parent ? await dialog.showMessageBox(parent, opts) : await dialog.showMessageBox(opts);
     return response === 1;
   } finally {
     nativeDialogs--;
+    mainWindowIdle?.sync();
   }
 }
 
@@ -360,10 +484,11 @@ function secureRemote(contents: WebContents) {
   });
   contents.setWindowOpenHandler(({ url }) => {
     if (url === 'about:blank' || (isHTTPS(url) && isLogin(url))) {
+      const parent = liveWin();
       return {
         action: 'allow',
         overrideBrowserWindowOptions: {
-          parent: win,
+          ...(parent ? { parent } : {}),
           width: 560,
           height: 720,
           autoHideMenuBar: true,
@@ -781,7 +906,7 @@ async function startScreenshot(mode: EfficiencyCaptureMode, delay: CaptureDelay 
 }
 
 function assertLocal(event: IpcMainInvokeEvent) {
-  if (!fromMainFrame(event, win) && !settingsWindow?.owns(event)) {
+  if (!fromMainFrame(event, liveWin()) && !settingsWindow?.owns(event)) {
     throw new Error('只有本地窗口可以调用应用操作');
   }
 }
@@ -866,7 +991,7 @@ async function executePreset(preset: Preset, selection: SelectionContext | null,
 
   if (target === 'api' && selection?.text && !options.imageId && (selection.anchor.x || selection.anchor.y)) {
     closePalette(false);
-    motion.hide();
+    motion?.hide();
     publish();
     await actionBar.startFastCard(preset, selection);
     return { error: null };
@@ -877,7 +1002,7 @@ async function executePreset(preset: Preset, selection: SelectionContext | null,
   clearSelection();
   closePalette(false);
   if (selection && !state.pinned && !state.expanded && (selection.anchor.x || selection.anchor.y)) {
-    win.setBounds(placeNear(selection.anchor, screen.getDisplayNearestPoint(selection.anchor).workArea));
+    ensureMainWindow().setBounds(placeNear(selection.anchor, screen.getDisplayNearestPoint(selection.anchor).workArea));
   }
   rememberTarget(target);
   const res = tasks.runPreset(preset, text, { ...options, target });
@@ -1019,12 +1144,13 @@ async function sendFinderFilesToAi(paths: string[]) {
 
 async function choosePath(kind: 'directory' | 'executable' | 'application') {
   nativeDialogs++;
-  const parentWin = settingsWindow?.window?.isFocused() ? settingsWindow.window : win;
+  const parentWin = settingsWindow?.window?.isFocused() ? settingsWindow.window : liveWin();
+  const dialogOpts = {
+    properties: [kind === 'directory' ? ('openDirectory' as const) : ('openFile' as const)],
+    ...(kind === 'application' ? { defaultPath: '/Applications', filters: [{ name: 'macOS 应用', extensions: ['app'] }] } : {})
+  };
   try {
-    const resultDialog = await dialog.showOpenDialog(parentWin, {
-      properties: [kind === 'directory' ? 'openDirectory' : 'openFile'],
-      ...(kind === 'application' ? { defaultPath: '/Applications', filters: [{ name: 'macOS 应用', extensions: ['app'] }] } : {})
-    });
+    const resultDialog = parentWin ? await dialog.showOpenDialog(parentWin, dialogOpts) : await dialog.showOpenDialog(dialogOpts);
     const path = resultDialog.filePaths[0];
     if (resultDialog.canceled || !path) return null;
     if (kind !== 'application') return { path };
@@ -1033,6 +1159,7 @@ async function choosePath(kind: 'directory' | 'executable' | 'application') {
     return { path, bundleId, name: basename(path, '.app') };
   } finally {
     nativeDialogs--;
+    mainWindowIdle?.sync();
   }
 }
 
@@ -1263,9 +1390,10 @@ function installIPC() {
   ipcMain.handle('shell:font-import', async event => {
     assertLocal(event);
     nativeDialogs++;
-    const parentWin = settingsWindow?.window?.isFocused() ? settingsWindow.window : win;
+    const parentWin = settingsWindow?.window?.isFocused() ? settingsWindow.window : liveWin();
+    const dialogOpts = { properties: ['openFile' as const], filters: [{ name: '字体', extensions: fontExtensions }] };
     try {
-      const choice = await dialog.showOpenDialog(parentWin, { properties: ['openFile'], filters: [{ name: '字体', extensions: fontExtensions }] });
+      const choice = parentWin ? await dialog.showOpenDialog(parentWin, dialogOpts) : await dialog.showOpenDialog(dialogOpts);
       if (choice.canceled || !choice.filePaths[0]) return { font: null, error: null };
       const font = importFont(fontsDir, choice.filePaths[0]);
       saveSettings({ ...state.settings, importedFonts: [...state.settings.importedFonts, font] });
@@ -1274,6 +1402,7 @@ function installIPC() {
       return { font: null, error: (error as Error).message };
     } finally {
       nativeDialogs--;
+      mainWindowIdle?.sync();
     }
   });
   ipcMain.handle('shell:font-remove', (event, file: string) => {
@@ -1298,12 +1427,14 @@ function installIPC() {
   ipcMain.handle('shell:chat-pick-image', async (event, taskId: string) => {
     assertLocal(event);
     nativeDialogs++;
+    const parentWin = liveWin();
+    const dialogOpts = {
+      title: '选择对话图片',
+      properties: ['openFile' as const],
+      filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif'] }]
+    };
     try {
-      const choice = await dialog.showOpenDialog(win, {
-        title: '选择对话图片',
-        properties: ['openFile'],
-        filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif'] }]
-      });
+      const choice = parentWin ? await dialog.showOpenDialog(parentWin, dialogOpts) : await dialog.showOpenDialog(dialogOpts);
       if (choice.canceled || !choice.filePaths[0]) return { error: null };
       const image = nativeImage.createFromPath(choice.filePaths[0]);
       if (image.isEmpty()) return { error: '所选文件不是有效图片' };
@@ -1320,19 +1451,22 @@ function installIPC() {
       return { error: (error as Error).message };
     } finally {
       nativeDialogs--;
+      mainWindowIdle?.sync();
     }
   });
   ipcMain.handle('shell:local-image-open', async event => {
     assertLocal(event);
     if (nativeDialogs) return { error: null };
     nativeDialogs++;
+    const parentWin = liveWin();
+    const dialogOpts = {
+      title: '打开图片',
+      properties: ['openFile' as const],
+      filters: [{ name: 'PNG / JPEG 图片', extensions: ['png', 'jpg', 'jpeg'] }]
+    };
     try {
       if (screenshots.active) throw Error('请先完成或关闭当前图片编辑');
-      const choice = await dialog.showOpenDialog(win, {
-        title: '打开图片',
-        properties: ['openFile'],
-        filters: [{ name: 'PNG / JPEG 图片', extensions: ['png', 'jpg', 'jpeg'] }]
-      });
+      const choice = parentWin ? await dialog.showOpenDialog(parentWin, dialogOpts) : await dialog.showOpenDialog(dialogOpts);
       if (choice.canceled || !choice.filePaths[0] || quitting) return { error: null };
       const { image, source } = await readLocalImage(choice.filePaths[0]);
       if (!quitting) await screenshots.openImage(image, 'clipboard', undefined, undefined, undefined, { file: source });
@@ -1346,6 +1480,7 @@ function installIPC() {
       return { error: message };
     } finally {
       nativeDialogs--;
+      mainWindowIdle?.sync();
     }
   });
   ipcMain.handle('shell:image-remove', (event, id?: string) => {
@@ -1392,8 +1527,10 @@ function installIPC() {
   });
   ipcMain.handle('apichat:pin', async (event, _id: string) => {
     assertLocal(event);
-    const [w, h] = win.getContentSize();
-    const image = await win.webContents.capturePage({ x: 0, y: HEADER_HEIGHT, width: w, height: Math.max(1, h - HEADER_HEIGHT) });
+    const current = liveWin();
+    if (!current) return;
+    const [w, h] = current.getContentSize();
+    const image = await current.webContents.capturePage({ x: 0, y: HEADER_HEIGHT, width: w, height: Math.max(1, h - HEADER_HEIGHT) });
     if (!image.isEmpty()) {
       const size = image.getSize();
       await screenshots.pins.put({ source: image, image, annotations: { objects: [], crop: { x: 0, y: 0, ...size }, privacy: [], nextNumber: 1 } });
@@ -1451,6 +1588,7 @@ function installIPC() {
   });
   ipcMain.handle('shell:state', event => {
     if (!recordingPanel.owns(event)) assertLocal(event);
+    if (fromMainFrame(event, liveWin())) mainWindowShellMounted?.();
     const snap = snapshot();
     return settingsWindow?.owns(event) ? { ...snap, settingsSection: settingsWindow.activeSection } : snap;
   });
@@ -1488,7 +1626,7 @@ function installIPC() {
         expand();
         break;
       case 'hide':
-        motion.hide();
+        motion?.hide();
         break;
       case 'settings':
         openSettings();
@@ -1569,7 +1707,9 @@ function installIPC() {
   });
   ipcMain.handle('shell:try-screenshot', async event => {
     assertLocal(event);
-    const image = await win.webContents.capturePage();
+    const current = liveWin();
+    if (!current) throw Error('请先打开主窗口再试');
+    const image = await current.webContents.capturePage();
     if (image.isEmpty()) throw Error('无法读取小窗示例，请重试');
     await screenshots.openImage(image);
   });
@@ -1627,6 +1767,7 @@ async function boot() {
   fontsDir = join(app.getPath('userData'), 'fonts');
   serveFonts(fontsDir);
   serveNoteAssets(resolveNotesFolder());
+  serveClipboardThumbs(join(app.getPath('userData'), 'clipboard-history'));
   images = new Images(join(app.getPath('userData'), 'input-images'));
   const recoveredConfigs: string[] = [];
 
@@ -1673,22 +1814,36 @@ async function boot() {
       .catch(() => {});
   }
 
-  const cursor = screen.getCursorScreenPoint();
-  win = new BrowserWindow({
-    ...placeNear(cursor, screen.getDisplayNearestPoint(cursor).workArea),
-    minWidth: 380,
-    minHeight: 420,
-    frame: false,
-    show: false,
-    backgroundColor: '#FAF9F5',
-    title: 'Lasso',
-    fullscreenable: false,
-    icon: join(app.getAppPath(), 'assets/lasso-icon.png'),
-    webPreferences: { preload: join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true }
+  settingsWindow = new SettingsWindow(snapshot, { isBusy: () => nativeDialogs > 0 });
+  mainWindowIdle = new IdleWindowTimer({
+    delayMs: () => MAIN_WIN_IDLE_MS,
+    isHidden: () => {
+      const current = liveWin();
+      return Boolean(current && !current.isVisible());
+    },
+    isBusy: () =>
+      Boolean(
+        quitting ||
+        winOpening ||
+        winReady ||
+        nativeDialogs > 0 ||
+        state.captureEfficiency.phase === 'countdown' ||
+        (tasks && !tasks.canDestroyHostWindow())
+      ),
+    destroy: () => {
+      const current = liveWin();
+      if (!current || current.isVisible() || winOpening || (tasks && !tasks.canDestroyHostWindow())) return;
+      closePalette(false);
+      tasks?.releaseHostWindowViews();
+      if (!state.expanded) lastWinBounds = current.getBounds();
+      motion?.dispose();
+      motion = null;
+      win = null;
+      winReady = null;
+      current.destroy();
+      console.info('[memory] main launcher window destroyed after idle');
+    }
   });
-  setWindowPresence(win, true);
-  motion = new WindowMotion(win);
-  settingsWindow = new SettingsWindow(snapshot);
 
   const mediaDirectory = join(app.getPath('userData'), 'generated-media');
   mkdirSync(mediaDirectory, { recursive: true, mode: 0o700 });
@@ -1719,52 +1874,46 @@ async function boot() {
   }));
 
   tasks = new TaskManager(
-    win,
+    liveWin,
+    ensureMainWindow,
     secureRemote,
     () => {
       layout();
       publish();
+      mainWindowIdle?.sync();
     },
     () => state.settings,
     () => media.service,
     images,
     event => {
-      if (!win.isDestroyed()) win.webContents.send('apichat:changed', event);
+      const current = liveWin();
+      if (current) current.webContents.send('apichat:changed', event);
     }
   );
-  sealLocal(win.webContents);
-  win.on('resize', layout);
-  win.on('hide', () => closePalette());
-  win.on('close', event => {
-    if (!quitting) {
-      event.preventDefault();
-      setWindowPresence(win, false);
-      motion.hide();
-    } else {
-      tasks.dispose();
-    }
-  });
   app.on('browser-window-blur', (_event, blurred) => {
-    if (blurred === win || blurred.getParentWindow() === win) deferHide();
+    const current = liveWin();
+    if (current && (blurred === current || blurred.getParentWindow() === current)) deferHide();
   });
   app.on('browser-window-focus', (_event, focused) => {
-    if (focused === win || focused.getParentWindow() === win) clearTimeout(blurTimer);
+    const current = liveWin();
+    if (current && (focused === current || focused.getParentWindow() === current)) clearTimeout(blurTimer);
   });
   screen.on('display-removed', () => {
-    if (!win || win.isDestroyed()) return;
-    const area = screen.getDisplayMatching(win.getBounds()).workArea;
-    win.setBounds(state.expanded ? area : fitToWorkArea(win.getBounds(), area));
+    const current = liveWin();
+    if (!current) return;
+    const area = screen.getDisplayMatching(current.getBounds()).workArea;
+    current.setBounds(state.expanded ? area : fitToWorkArea(current.getBounds(), area));
   });
 
   const localMainURL = pathToFileURL(join(__dirname, 'renderer/index.html')).href;
   const localPermission = (contents: WebContents | null, permission: string, details: { isMainFrame: boolean; requestingUrl?: string }) =>
     (permission === 'media' && Boolean(details.requestingUrl?.includes('surface=voice-capsule'))) ||
-    ((contents === win.webContents || contents === settingsWindow.window?.webContents) &&
+    ((Boolean(contents && contents === liveWin()?.webContents) || Boolean(contents && contents === settingsWindow.window?.webContents)) &&
       (permission === 'local-fonts' ||
         (permission === 'clipboard-sanitized-write' &&
           details.isMainFrame &&
           Boolean(details.requestingUrl?.startsWith(localMainURL)) &&
-          contents.mainFrame.url.startsWith(localMainURL))));
+          contents!.mainFrame.url.startsWith(localMainURL))));
   session.defaultSession.setPermissionCheckHandler((contents, permission, _origin, details) => localPermission(contents, permission, details));
   session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => callback(localPermission(contents, permission, details)));
 
@@ -1850,20 +1999,21 @@ async function boot() {
             label: '关闭当前窗口',
             accelerator: 'Command+W',
             click: () => {
-              if (!screenshots?.closeFocused()) motion.hide();
+              if (!screenshots?.closeFocused()) motion?.hide();
             }
           },
           {
             label: '贴图管理…',
-            click: () => Menu.buildFromTemplate(screenshots?.pins.trayItems() || []).popup({ window: BrowserWindow.getFocusedWindow() || win }) // ui-check-ignore: continues the native app menu bar
+            click: () => {
+              const popupWin = BrowserWindow.getFocusedWindow() || liveWin() || undefined;
+              Menu.buildFromTemplate(screenshots?.pins.trayItems() || []).popup(popupWin ? { window: popupWin } : undefined); // ui-check-ignore: continues the native app menu bar
+            }
           },
           { label: '放大 / 还原', click: expand }
         ]
       }
     ])
   );
-
-  await win.loadFile(join(__dirname, 'renderer/index.html'));
 
   island = new NotchIsland({
     onQuickAction: action => {
@@ -1953,11 +2103,15 @@ async function boot() {
   screenshots = new CaptureManager(
     receiveCaptureImage,
     () => {
-      const visible = Boolean(win && !win.isDestroyed() && win.isVisible());
+      const current = liveWin();
+      const visible = Boolean(current && current.isVisible());
       actionBar.hide(true);
       capture.suppress();
       clearSelection(false);
-      motion.hide(true);
+      if (current) {
+        setWindowPresence(current, false);
+        motion?.hide(true);
+      }
       return visible;
     },
     restore => {
@@ -1991,8 +2145,6 @@ async function boot() {
     }
   );
 
-  setImmediate(() => screenshots.warmEditor());
-
   let recordingTrayState: string | undefined;
   recording = new RecordingManager({
     settings: () => state.settings.screenshot.recording,
@@ -2007,9 +2159,10 @@ async function boot() {
       }
       nativeDialogs++;
       try {
-        return await saveRecordingOutput(output, action, state.settings.screenshot, recordingPanel.window ?? win);
+        return await saveRecordingOutput(output, action, state.settings.screenshot, recordingPanel.window ?? liveWin() ?? undefined);
       } finally {
         nativeDialogs--;
+        mainWindowIdle?.sync();
       }
     },
     onChange: recSession => {
@@ -2107,8 +2260,9 @@ async function boot() {
     scheduleCaptureSync(false);
     if (starting) {
       actionBar.hide();
-      setWindowPresence(win, true);
-      motion.show(true);
+      const current = ensureMainWindow();
+      setWindowPresence(current, true);
+      motion?.show(true);
     }
     if (next.error) showWindow();
   });
@@ -2116,11 +2270,15 @@ async function boot() {
   const conflicts = actionShortcuts.configure(state.settings);
   if (conflicts.length) state.notice = conflicts.join('；');
   capture.configure(state.settings);
+  booted = true;
   if (pendingVoiceUrls.length) {
     const url = pendingVoiceUrls.splice(0).at(-1)!;
     voiceUrlActivationUntil = Date.now() + 2000;
     void voiceAssistant?.handleExternalUrl(url).catch(() => {});
-  } else if (!launchInBackground) showWindow();
+  } else if (!launchInBackground) {
+    showWindow();
+    if (winReady) await winReady;
+  }
 }
 
 if (!hasLock) app.quit();
@@ -2130,8 +2288,7 @@ else {
     if (!argv.includes('--background')) showWindow();
   });
   app.on('activate', () => {
-    if (pendingVoiceUrls.length || Date.now() < voiceUrlActivationUntil) return;
-    if (!win || win.isDestroyed()) return;
+    if (!booted || pendingVoiceUrls.length || Date.now() < voiceUrlActivationUntil) return;
     showWindow();
   });
   app.on('window-all-closed', () => {
@@ -2164,6 +2321,7 @@ else {
     webdav?.dispose();
     fileServices?.stop();
     stopCaptureEfficiency?.();
+    mainWindowIdle?.dispose();
     settingsWindow?.dispose();
     media?.dispose();
     motion?.dispose();

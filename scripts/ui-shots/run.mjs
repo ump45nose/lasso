@@ -92,7 +92,7 @@ const loopback=host=>['localhost','127.0.0.1','::1','[::1]'].includes(String(hos
 const localURL=value=>{try{return loopback(new URL(value).hostname);}catch{return false;}};
 const nodeAudit={blocked:[],allowedLocal:[],guards:[]},nodeGuards=[];
 function nodeGate(kind,target,local){if(local){nodeAudit.allowedLocal.push({kind,target});return;}nodeAudit.blocked.push({kind,target});const err=Error('UI shots blocked external runtime access: '+kind);err.code='UI_SHOTS_EXTERNAL_BLOCKED';throw err;}
-function urlTarget(value){const url=new URL(typeof value==='object'&&value?.url?value.url:value);return {target:url.origin,local:['file:','data:','lasso-font:','lasso-note:'].includes(url.protocol)||loopback(url.hostname)};}
+function urlTarget(value){const url=new URL(typeof value==='object'&&value?.url?value.url:value);return {target:url.origin,local:['file:','data:','lasso-font:','lasso-note:','lasso-clip:'].includes(url.protocol)||loopback(url.hostname)};}
 function socketTarget(args){let value=args[0];if(Array.isArray(value))return socketTarget(value);if(value&&typeof value==='object'){if(value.path)return {target:'unix-socket',local:true};const host=value.hostname||value.host||'localhost';return {target:String(host),local:loopback(host)};}if(typeof value==='string'&&!/^\\d+$/.test(value))return {target:'unix-socket',local:true};const host=typeof args[1]==='string'?args[1]:'localhost';return {target:host,local:loopback(host)};}
 function requestTarget(args){const value=args[0];if(typeof value==='string'||value instanceof URL)return urlTarget(value);if(value?.url)return urlTarget(value.url);if(value?.socketPath)return {target:'unix-socket',local:true};const host=value?.hostname||value?.host||'localhost';return {target:String(host),local:loopback(host)};}
 function guard(owner,key,kind,resolve){const original=owner[key];const wrapped=function(...args){const route=resolve(args);nodeGate(kind,route.target,route.local);return Reflect.apply(original,this,args);};owner[key]=wrapped;nodeGuards.push(()=>owner[key]===wrapped);nodeAudit.guards.push(kind);}
@@ -160,9 +160,11 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
 `
   );
 
+  const childEnv = { ...process.env, LASSO_PROFILE: 'lasso-ui-shots', LASSO_DATA_ROOT: runtime, TMPDIR: join(runtime, 'temp') };
+  delete childEnv.ELECTRON_RUN_AS_NODE;
   child = spawn(electron, ['--inspect=127.0.0.1:0', bootstrap], {
     cwd: root,
-    env: { ...process.env, LASSO_PROFILE: 'lasso-ui-shots', LASSO_DATA_ROOT: runtime, TMPDIR: join(runtime, 'temp') },
+    env: childEnv,
     stdio: ['ignore', 'ignore', 'pipe']
   });
   child.on('error', error => {
@@ -203,6 +205,8 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
 
       for (let i = 0; i < 60 && !(find() && find('action-bar') && find('island')); i++) await wait(200);
       if (!find() || !find('action-bar')) throw Error('Main or action-bar window failed to start');
+      const eagerSurfaces = ['translate', 'clipboard', 'edge-notes', 'finder-panel', 'screenshot', 'voice-capsule', 'settings'].filter(s => Boolean(find(s)));
+      if (eagerSurfaces.length) throw Error('Lazy windows must not be prewarmed at boot: ' + eagerSurfaces.join(', '));
 
       const page = async (w, script) => {
         try {
@@ -590,8 +594,18 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
       const { find, page, wait, ready, save, artDataUrl } = global.uiShots;
       const names = [];
 
+      const waitForSurface = async (surface, trigger) => {
+        if (!find(surface)) await trigger();
+        for (let i = 0; i < 60 && !find(surface); i++) await wait(60);
+        const w = find(surface);
+        if (!w) throw Error('Lazy surface failed to open on demand: ' + surface);
+        return w;
+      };
+      const islForOpen = find('island');
+      await ready(islForOpen, `Boolean(window.island)`);
+
       // B3 Translator (default Markdown preview on both source & target, plus edit & fold toggles)
-      const transWin = find('translate');
+      const transWin = await waitForSurface('translate', () => page(islForOpen, `window.island.quickAction('open-translator')`));
       await ready(transWin, `Boolean(window.island && document.querySelector('.sw-win'))`);
       transWin.setSize(488, 520);
       transWin.setOpacity(1);
@@ -960,7 +974,7 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
       isl.hide();
 
       // B5 Dual-Pane Clipboard History (680×480)
-      const clipWin = find('clipboard');
+      const clipWin = await waitForSurface('clipboard', () => page(find('island'), `window.island.quickAction('open-clipboard')`));
       await ready(clipWin, `Boolean(window.island && document.querySelector('.sw-win'))`);
       clipWin.setSize(680, 480);
       clipWin.setOpacity(1);
@@ -968,9 +982,14 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
       const mWin = find();
       const safariIcon = await page(mWin, `window.desktop.appIcon('com.apple.Safari')`);
       const finderIcon = await page(mWin, `window.desktop.appIcon('com.apple.finder')`);
+      const clipThumbId = '11111111-2222-4333-8444-555555555555';
+      const clipThumbsDir = path.join(global.uiShots.app.getPath('userData'), 'clipboard-history', 'thumbs');
+      fs.mkdirSync(clipThumbsDir, { recursive: true });
+      fs.writeFileSync(path.join(clipThumbsDir, `${clipThumbId}.png`), global.uiShots.artImage.toPNG());
+      const clipThumbProtocolUrl = `lasso-clip://thumbs/${clipThumbId}.png`;
       const clipPayload = await page(
         clipWin,
-        `window.island.getClipboardState().then(b => window.__uiShotsFixtures.clipboardState(b, ${JSON.stringify({ safariIcon, finderIcon, thumbnailDataUrl: artDataUrl })}))`
+        `window.island.getClipboardState().then(b => window.__uiShotsFixtures.clipboardState(b, ${JSON.stringify({ safariIcon, finderIcon, thumbnailDataUrl: clipThumbProtocolUrl })}))`
       );
       clipWin.webContents.send('clipboard-history:changed', clipPayload);
       await wait(350);
@@ -993,12 +1012,13 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
       if (await page(clipWin, `Boolean(document.querySelector('[aria-label="确认清空剪贴板历史"]'))`)) throw Error('B5 Clipboard 取消 did not leave the confirmation');
 
       await page(clipWin, `document.querySelectorAll('.sw-crow')[1].click()`);
-      await wait(250);
+      await ready(clipWin, `(() => { const img = document.querySelector('.sw-clip-img'); return Boolean(img && img.src.startsWith('lasso-clip://') && img.complete && img.naturalWidth > 0); })()`);
+      await wait(150);
       names.push(await save(clipWin, 'v4-b5-clipboard-image'));
       clipWin.hide();
 
       // B6 EdgeNotes: formatted content stays editable, including when the window loses focus.
-      const notesWin = find('edge-notes');
+      const notesWin = await waitForSurface('edge-notes', () => page(find('island'), `window.island.quickAction('toggle-notes')`));
       await ready(notesWin, `Boolean(window.island && document.querySelector('.en-stage'))`);
       notesWin.setSize(420, 500);
       notesWin.setOpacity(1);
@@ -1158,7 +1178,7 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
       notesWin.hide();
 
       // B7 Finder Action Panel (400px Ink)
-      const finderWin = find('finder-panel');
+      const finderWin = await waitForSurface('finder-panel', () => page(find('island'), `window.island.quickAction('open-finder-panel')`));
       await ready(finderWin, `Boolean(window.island && document.querySelector('.fp-stage'))`);
       finderWin.setSize(416, 600);
       finderWin.setOpacity(1);
@@ -1201,9 +1221,8 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
       const sel = { x: 180, y: 68, width: 620, height: 320 };
       const shellSettings = (await page(m, 'window.desktop.getState()')).settings;
       const shell = find('screenshot');
-      if (Object.values(shellSettings.screenshot.actions).some(action => action.show) &&
-          (!shell || shell.isVisible() || await page(shell, `Boolean(document.querySelector('.ed, canvas'))`))) {
-        throw Error('B8 editor should prewarm a hidden window without retaining pixels');
+      if (shell) {
+        throw Error('B8 editor must not prewarm a hidden window before capture starts');
       }
       const fullArt = artImage.resize({ width: W, height: H }).toDataURL();
       const shotState = {
@@ -2085,7 +2104,8 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
           lastError: null
         });
         cap.showInactive();
-        await wait(350);
+        await ready(cap, `document.body.textContent.includes('工作日早安叫醒')`);
+        await wait(200);
         names.push(await save(cap, 'v4-voice-capsule'));
 
         voice.previewCapsuleForShots({

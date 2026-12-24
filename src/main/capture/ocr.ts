@@ -22,7 +22,7 @@ export class OCRService {
   private pending: Job | null=null;
   private cache=new Map<string, VisionResult & {bytes:number}>();
   private cacheBytes=0;
-  get busy(){return Boolean(this.active||this.pending);}
+  get busy(){return Boolean((this.active&&!this.active.canceled)||(this.pending&&!this.pending.canceled));}
   constructor(private current:(id:string,revision:number)=>boolean){}
   recognize(input:Input):Promise<OCRResult>{
     const key=createHash('sha256').update(input.png).update(input.mode+Number(input.enhance)).update(JSON.stringify(input.languages)).digest('hex');

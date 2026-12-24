@@ -36,6 +36,66 @@ import { createIslandWindow } from './island-window';
 import { nativeAx, type NativeAx } from './native-ax';
 
 const WIN_W = 540, WIN_H = 760;
+const ISLAND_COLLAPSE_RESIZE_MS = 220;
+
+export function computeIslandWindowSize(params: {
+  mode: IslandMode;
+  fullscreenClock: boolean;
+  hasAlerts: boolean;
+  pomodoroActive: boolean;
+  displayWidth: number;
+  displayHeight: number;
+  geo?: {
+    hasNotch?: boolean;
+    width?: number;
+    height?: number;
+    menuBarHeight?: number;
+    leftSafeWidth?: number;
+    rightSafeWidth?: number;
+  } | null;
+}): { width: number; height: number } {
+  const { mode, fullscreenClock, hasAlerts, pomodoroActive, displayWidth, displayHeight, geo } = params;
+  const hasNotch = Boolean(geo?.hasNotch);
+  const notchW = hasNotch ? Math.round(geo?.width ?? 168) : 0;
+  const notchH = hasNotch ? Math.round(geo?.height ?? 30) : Math.round(geo?.menuBarHeight ?? 28);
+  const menuH = Math.round(geo?.menuBarHeight ?? (hasNotch ? (geo?.height ?? 30) : 28));
+  if (fullscreenClock) {
+    return {
+      width: Math.min(112, displayWidth),
+      height: Math.min(WIN_H, Math.max(44, menuH + 20))
+    };
+  }
+  if (mode === 'board') {
+    return {
+      width: Math.min(WIN_W, displayWidth),
+      height: Math.min(WIN_H, Math.max(520, displayHeight - 40))
+    };
+  }
+  const capsuleW = hasNotch
+    ? Math.min(WIN_W, (Math.ceil(notchW / 2) + Math.min(220, Math.max(140, Math.round(geo?.leftSafeWidth ?? 180))) + 20) * 2)
+    : Math.min(
+        WIN_W,
+        Math.min(160, Math.max(116, Math.round(geo?.leftSafeWidth ?? 132))) +
+          Math.min(88, Math.max(48, Math.round(geo?.rightSafeWidth ?? 56))) +
+          48
+      );
+  if (mode === 'nook-alert' && hasAlerts) {
+    return {
+      width: Math.min(displayWidth, Math.min(WIN_W, Math.max(capsuleW, 444))),
+      height: Math.min(WIN_H, 380)
+    };
+  }
+  if (mode === 'slacking' || (mode === 'focus-hover' && pomodoroActive)) {
+    return {
+      width: Math.min(displayWidth, Math.min(WIN_W, Math.max(capsuleW, 444))),
+      height: Math.min(WIN_H, 260)
+    };
+  }
+  return {
+    width: Math.min(displayWidth, capsuleW),
+    height: Math.min(WIN_H, Math.max(notchH, menuH) + 32)
+  };
+}
 
 const MODES: readonly IslandMode[] = ['idle', 'focus', 'focus-hover', 'slacking', 'nook-alert', 'toast', 'board'];
 const SNAP_SLOTS: readonly SnapSlot[] = [
@@ -588,6 +648,7 @@ export class NotchIsland {
   private nookWatchers = new Map<string, FSWatcher>();
   private nookWatchDebounce: ReturnType<typeof setTimeout> | null = null;
   private lastAnchorX = -1;
+  private collapseResizeTimer: ReturnType<typeof setTimeout> | null = null;
   private lastPublishedMode: IslandMode = 'idle';
   private destroyed = false;
   private mousePassthrough = false;
@@ -613,7 +674,16 @@ export class NotchIsland {
 
     this.fullscreenMode = callbacks.settings().notchFullscreenMode ?? 'hide';
     this.rightClickDismiss = callbacks.settings().notchRightClickDismiss ?? 'single';
-    this.window = createIslandWindow(WIN_W, WIN_H, { focusable: false, fullscreenable: false, enableLargerThanScreen: true });
+    const initialSize = computeIslandWindowSize({
+      mode: 'idle',
+      fullscreenClock: false,
+      hasAlerts: false,
+      pomodoroActive: false,
+      displayWidth: screen.getPrimaryDisplay().bounds.width,
+      displayHeight: screen.getPrimaryDisplay().bounds.height,
+      geo: this.ax.notchGeometry?.(true)
+    });
+    this.window = createIslandWindow(initialSize.width, initialSize.height, { focusable: false, fullscreenable: false, enableLargerThanScreen: true });
     this.setMousePassthrough(true);
     this.window.setAlwaysOnTop(true, 'screen-saver', 2);
     this.applyFullscreenWindowPolicy();
@@ -984,7 +1054,7 @@ export class NotchIsland {
     return true;
   }
 
-  private placeIslandWindow(geo?: ReturnType<NonNullable<NativeAx['notchGeometry']>>) {
+  private placeIslandWindow(geo?: ReturnType<NonNullable<NativeAx['notchGeometry']>>, allowShrink = false) {
     if (this.destroyed || this.window.isDestroyed()) return;
     const primary = screen.getPrimaryDisplay();
     const resolved = geo ?? this.ax.notchGeometry?.(this.isCapsuleActive());
@@ -992,11 +1062,34 @@ export class NotchIsland {
       ? resolved.anchorX
       : primary.bounds.width / 2;
     const targetCenter = primary.bounds.x + centerOffset;
-    const winW = Math.min(WIN_W, primary.bounds.width);
-    const winH = Math.min(WIN_H, Math.max(520, primary.bounds.height - 40));
+    const desired = computeIslandWindowSize({
+      mode: this.islandEnabled || this.mode === 'board' ? this.mode : 'idle',
+      fullscreenClock: this.isFullscreenClock(),
+      hasAlerts: this.alerts.length > 0,
+      pomodoroActive: Boolean(this.pomodoro?.active),
+      displayWidth: primary.bounds.width,
+      displayHeight: primary.bounds.height,
+      geo: resolved
+    });
+    const cur = this.window.getBounds();
+    const wantsShrink = desired.width < cur.width || desired.height < cur.height;
+    let winW = desired.width;
+    let winH = desired.height;
+    if (wantsShrink && !allowShrink) {
+      winW = Math.max(cur.width, desired.width);
+      winH = Math.max(cur.height, desired.height);
+      if (this.collapseResizeTimer) clearTimeout(this.collapseResizeTimer);
+      this.collapseResizeTimer = setTimeout(() => {
+        this.collapseResizeTimer = null;
+        this.placeIslandWindow(undefined, true);
+      }, ISLAND_COLLAPSE_RESIZE_MS);
+      this.collapseResizeTimer.unref?.();
+    } else if (this.collapseResizeTimer) {
+      clearTimeout(this.collapseResizeTimer);
+      this.collapseResizeTimer = null;
+    }
     const x = Math.round(Math.max(primary.bounds.x, Math.min(targetCenter - winW / 2, primary.bounds.x + primary.bounds.width - winW)));
     const y = primary.bounds.y;
-    const cur = this.window.getBounds();
     if (Math.abs(x - this.lastAnchorX) >= 1 || Math.abs(cur.x - x) >= 1 || cur.y !== y || cur.width !== winW || cur.height !== winH) {
       this.lastAnchorX = x;
       this.window.setBounds({ x, y, width: winW, height: winH });
@@ -1633,6 +1726,7 @@ export class NotchIsland {
     if (this.tickTimer) clearInterval(this.tickTimer);
     if (this.toastTimer) clearTimeout(this.toastTimer);
     if (this.copyTimer) clearTimeout(this.copyTimer);
+    if (this.collapseResizeTimer) clearTimeout(this.collapseResizeTimer);
     if (this.nookWatchDebounce) clearTimeout(this.nookWatchDebounce);
     for (const watcher of this.nookWatchers.values()) watcher.close();
     this.nookWatchers.clear();

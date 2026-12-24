@@ -331,7 +331,8 @@ export class TaskManager {
   private timer: ReturnType<typeof setInterval>;
 
   constructor(
-    private window: BrowserWindow,
+    private hostWindow: () => BrowserWindow | null,
+    private ensureHostWindow: () => BrowserWindow,
     private secure: (contents: WebContents) => void,
     private changed: () => void,
     private settings: () => Settings,
@@ -339,9 +340,43 @@ export class TaskManager {
     private images: Images,
     private apiChatChanged: (event: ApiChatEvent) => void
   ) {
-    this.window.on('hide', () => { if (this.active) this.active.lastActivityAt = Date.now(); });
-    this.window.on('minimize', () => { if (this.active) this.active.lastActivityAt = Date.now(); });
+    const initial = this.hostWindow();
+    if (initial && !initial.isDestroyed()) this.bindWindow(initial);
     this.timer = setInterval(() => void this.poll(), 3000);
+  }
+
+  bindWindow(win: BrowserWindow) {
+    win.on('hide', () => { if (this.active) this.active.lastActivityAt = Date.now(); });
+    win.on('minimize', () => { if (this.active) this.active.lastActivityAt = Date.now(); });
+  }
+
+  canDestroyHostWindow(): boolean {
+    if (this.disposed || this.probe || this.catalogs.size > 0) return false;
+    for (const task of this.tasks.values()) {
+      if (
+        task.view ||
+        task.apiChat?.running ||
+        task.controller ||
+        task.loading ||
+        task.preparing ||
+        task.pendingText ||
+        task.image ||
+        task.popups.size > 0
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  releaseHostWindowViews(): void {
+    if (this.warmTimer) {
+      clearTimeout(this.warmTimer);
+      this.warmTimer = null;
+    }
+    for (const target of [...this.standbys.keys()]) {
+      this.discardStandby(target);
+    }
   }
 
   private notify() {
@@ -425,6 +460,8 @@ export class TaskManager {
     for (const [target, standby] of this.standbys) {
       if (!targets.has(target) && !standby.busy) this.discardStandby(target);
     }
+    const win = this.hostWindow();
+    if (!win || win.isDestroyed() || !win.isVisible()) return;
     for (const target of targets) {
       const active = this.active;
       if (active?.target !== target || (!active.loading && !active.preparing)) this.getStandby(target);
@@ -710,7 +747,7 @@ export class TaskManager {
     task.observed = null;
     view.setBackgroundColor('#faf9f5');
     view.setVisible(false);
-    this.window.contentView.addChildView(view);
+    this.ensureHostWindow().contentView.addChildView(view);
     const contents = view.webContents;
     this.secure(contents);
     contents.on('dom-ready', () => {
@@ -1153,7 +1190,8 @@ export class TaskManager {
   }
 
   private isActiveVisible(task: Task) {
-    return task.id === this.activeId && !this.window.isDestroyed() && this.window.isVisible() && !this.window.isMinimized() && !app.isHidden();
+    const win = this.hostWindow();
+    return task.id === this.activeId && Boolean(win && !win.isDestroyed() && win.isVisible() && !win.isMinimized() && !app.isHidden());
   }
 
   private eligible(task: Task) {
@@ -1214,7 +1252,7 @@ export class TaskManager {
     });
     preview.setBounds(view.getBounds());
     preview.setVisible(false);
-    this.window.contentView.addChildView(preview);
+    this.ensureHostWindow().contentView.addChildView(preview);
     this.secure(preview.webContents);
     preview.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     const controller = new AbortController();
@@ -1238,7 +1276,8 @@ export class TaskManager {
       clearTimeout(timeout);
       controller.signal.removeEventListener('abort', stop);
       if (!preview.webContents.isDestroyed()) {
-        if (!this.window.isDestroyed()) this.window.contentView.removeChildView(preview);
+        const win = this.hostWindow();
+        if (win && !win.isDestroyed()) win.contentView.removeChildView(preview);
         preview.webContents.close();
       }
       if (this.probe === probeRef) this.probe = null;
@@ -1284,7 +1323,8 @@ export class TaskManager {
     task.visible = false;
     task.adapter = null;
     if (view) {
-      if (!this.window.isDestroyed()) this.window.contentView.removeChildView(view);
+      const win = this.hostWindow();
+      if (win && !win.isDestroyed()) win.contentView.removeChildView(view);
       view.webContents.close();
     }
   }
@@ -1319,7 +1359,8 @@ export class TaskManager {
     clearInterval(this.timer);
     if (this.probe) {
       this.probe.controller.abort();
-      if (!this.window.isDestroyed()) this.window.contentView.removeChildView(this.probe.preview);
+      const win = this.hostWindow();
+      if (win && !win.isDestroyed()) win.contentView.removeChildView(this.probe.preview);
       this.probe.preview.webContents.close();
       this.probe = null;
     }

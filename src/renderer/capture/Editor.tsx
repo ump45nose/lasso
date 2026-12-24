@@ -71,7 +71,7 @@ import './text-layer.css';
 import './editor.css';
 import { selectedOCRText } from './selected-text';
 import { TextLines } from './TextLines';
-import { captureCanvas, CapturePixels } from './pixels';
+import { captureCanvas, CapturePixels, releaseCanvas } from './pixels';
 
 // Row 1 primary tools (low-frequency effects moved into "更多特效 ▾" per v4 B8B/C)
 const primaryToolGroups: [Tool, string, ReactNode][][] = [
@@ -145,7 +145,13 @@ const ColorLoupe = forwardRef<
   readRef.current = read;
 
   useEffect(() => setCopied(false), [sample?.color, sample?.x, sample?.y, format]);
-  useEffect(() => () => cancelAnimationFrame(frame.current), []);
+  useEffect(() => {
+    const node = pixels.current;
+    return () => {
+      cancelAnimationFrame(frame.current);
+      releaseCanvas(node);
+    };
+  }, []);
   useLayoutEffect(() => {
     const canvas = pixels.current;
     if (!canvas || !sample) return;
@@ -371,6 +377,8 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
     alive.current = true;
     let editor: AnnotationEditor | null = null;
     let canceled = false;
+    let ownedSource: HTMLCanvasElement | null = null;
+    const hostCanvas = canvasRef.current;
     void (async () => {
       let source: HTMLCanvasElement;
       let inputWidth = 0;
@@ -389,6 +397,7 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
         const r = state.imageCrop ?? pixelRect(state.selection!, state.width, state.height, input.width, input.height);
         const full = Boolean(region) || (r.x === 0 && r.y === 0 && r.width === input.width && r.height === input.height);
         source = document.createElement('canvas');
+        ownedSource = source;
         source.width = full ? input.width : r.width;
         source.height = full ? input.height : r.height;
         if (full) source.getContext('2d')!.drawImage(input, 0, 0);
@@ -450,7 +459,11 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
       alive.current = false;
       version.current++;
       engine.current = null;
-      editor?.dispose();
+      if (editor) editor.dispose();
+      else {
+        releaseCanvas(ownedSource);
+        releaseCanvas(hostCanvas);
+      }
     };
   }, []);
 

@@ -148,7 +148,12 @@ export function EdgeNotes() {
         setSaveError(initial.activeSaveError ?? '草稿尚未保存');
       }
     });
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') void flushSave();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       void flushSave();

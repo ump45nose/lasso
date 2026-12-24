@@ -10,15 +10,21 @@ window.addEventListener('message',event=>{
   if(!(data instanceof ArrayBuffer)||data.byteLength!==width*height*4){request.reject(Error('图片像素不完整'));return;}
   request.resolve({width,height,data});
 });
+export function releaseCanvas(canvas:HTMLCanvasElement|null|undefined){
+  if(!canvas)return;
+  canvas.getContext('2d')?.clearRect(0,0,canvas.width,canvas.height);
+  canvas.width=0;
+  canvas.height=0;
+}
 export function clearCapturePixels(){
   for(const request of pending.values())request.reject(Error('截图会话已结束'));pending.clear();
-  for(const image of images.values())void image.then(canvas=>{canvas.width=canvas.height=0;}).catch(()=>{});
+  for(const image of images.values())void image.then(releaseCanvas).catch(()=>{});
   images.clear();
 }
 /** Drop superseded frame canvases once an editor owns its own copy. */
 export function retainCapturePixels(state:ScreenshotState){
   const keep=new Set([state.imageFrame,state.backdropFrame].filter(Boolean).map(id=>state.id+':'+id));
-  for(const [key,task] of images){if(keep.has(key))continue;images.delete(key);void task.then(canvas=>{canvas.width=canvas.height=0;}).catch(()=>{});}
+  for(const [key,task] of images){if(keep.has(key))continue;images.delete(key);void task.then(releaseCanvas).catch(()=>{});}
 }
 export function captureCanvas(state:ScreenshotState,frameId:string):Promise<HTMLCanvasElement>{
   const key=state.id+':'+frameId,existing=images.get(key);if(existing)return existing;
@@ -30,6 +36,6 @@ export function captureCanvas(state:ScreenshotState,frameId:string):Promise<HTML
 }
 export function CapturePixels({state,frameId,className,onReady}:{state:ScreenshotState;frameId:string;className:string;onReady?:()=>void}){
   const canvas=useRef<HTMLCanvasElement>(null);
-  useEffect(()=>{let current=true;const node=canvas.current;void captureCanvas(state,frameId).then(source=>{if(!current||!canvas.current)return;const node=canvas.current;node.width=source.width;node.height=source.height;node.getContext('2d')!.drawImage(source,0,0);onReady?.();}).catch(()=>{if(current)window.screenshot.loadError(state.editId);});return()=>{current=false;if(node)node.width=node.height=0;};},[state.id,frameId]);
+  useEffect(()=>{let current=true;const node=canvas.current;void captureCanvas(state,frameId).then(source=>{if(!current||!canvas.current)return;const node=canvas.current;node.width=source.width;node.height=source.height;node.getContext('2d')!.drawImage(source,0,0);onReady?.();}).catch(()=>{if(current)window.screenshot.loadError(state.editId);});return()=>{current=false;releaseCanvas(node);};},[state.id,frameId]);
   return <canvas ref={canvas} className={className}/>;
 }

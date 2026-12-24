@@ -7,9 +7,11 @@ import { basename, dirname, extname, join, resolve } from 'node:path';
 import { appearanceOf, type FinderActionReq, type FinderMoveTarget, type FinderPanelState, type IslandState, type Settings } from '../shared/contracts';
 import { encodeWebp } from './capture/output';
 import { visionOCR } from './capture/ocr';
+import { IdleWindowTimer } from './idle-sleep';
 import { createIslandWindow } from './island-window';
 
 const FINDER_W = 428, FINDER_H = 548;
+const DEFAULT_FINDER_IDLE_MS = Number(process.env.LASSO_SUITE_IDLE_MS) > 0 ? Number(process.env.LASSO_SUITE_IDLE_MS) : 90_000;
 const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.heic', '.bmp', '.gif', '.tiff']);
 const FILE_TEMPLATES: Record<'md' | 'txt' | 'py' | 'json' | 'sh', string> = {
   md: '# 新建笔记\n\n',
@@ -86,15 +88,25 @@ export interface FinderPanelDeps {
   pinText: (text: string, title?: string) => Promise<void>;
   sendToAi: (paths: string[]) => Promise<void> | void;
   settings: () => Settings;
+  idleMs?: number;
 }
 
 export class FinderPanel {
-  readonly window: BrowserWindow;
+  private win: BrowserWindow | null = null;
+  private ready: Promise<void> | null = null;
+  private busyActions = 0;
+  private quitting = false;
+  private readonly idle: IdleWindowTimer;
   private state: FinderPanelState;
   private cutPaths: string[] = [];
   private summonSeq = 0;
 
+  get window(): BrowserWindow | null {
+    return this.win && !this.win.isDestroyed() ? this.win : null;
+  }
+
   constructor(fonts: IslandState['fonts'], private deps: FinderPanelDeps) {
+    app.on('before-quit', () => { this.quitting = true; });
     const cur = deps.settings();
     this.state = {
       folder: defaultFinderFolder(),
@@ -107,35 +119,72 @@ export class FinderPanel {
       defaultEditor: cur.finderEditor ?? 'Cursor',
       fonts
     };
-    this.state.moveTargets = this.scanMoveTargets();
-    this.window = createIslandWindow(FINDER_W, FINDER_H, { focusable: true });
-    this.window.setAlwaysOnTop(true, 'pop-up-menu');
-    this.window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
-    this.window.on('blur', () => {
-      if (!this.window.isDestroyed()) this.window.hide();
-    });
-    this.window.webContents.on('before-input-event', (event, input) => {
-      if (input.type === 'keyDown' && (input.key === 'Escape' || (input.meta && input.key.toLowerCase() === 'w'))) {
-        event.preventDefault();
-        if (!this.window.isDestroyed()) this.window.hide();
+    this.idle = new IdleWindowTimer({
+      delayMs: () => deps.idleMs ?? DEFAULT_FINDER_IDLE_MS,
+      isHidden: () => Boolean(this.win && !this.win.isDestroyed() && !this.win.isVisible()),
+      isBusy: () => this.busyActions > 0,
+      destroy: () => {
+        const win = this.win;
+        if (!win || win.isVisible() || this.busyActions > 0) return;
+        this.win = null;
+        this.ready = null;
+        if (!win.isDestroyed()) win.destroy();
       }
     });
 
     const { check } = deps;
     ipcMain.handle('finder:state', event => {
       check(event);
+      this.state.cutPaths = [...this.cutPaths];
       return this.state;
     });
     ipcMain.on('finder:close', event => {
       check(event);
-      if (!this.window.isDestroyed()) this.window.hide();
+      this.close();
     });
     ipcMain.handle('island:finder-action', async (event, req: FinderActionReq) => {
       check(event);
       await this.runAction(req);
       return this.state;
     });
-    void this.window.loadFile(join(__dirname, 'renderer/index.html'), { query: { surface: 'finder-panel' } });
+  }
+
+  private async ensureWindow(): Promise<BrowserWindow> {
+    this.idle.cancel();
+    if (!this.win || this.win.isDestroyed()) {
+      const win = createIslandWindow(FINDER_W, FINDER_H, { focusable: true });
+      this.win = win;
+      win.setAlwaysOnTop(true, 'pop-up-menu');
+      win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+      win.on('show', () => this.idle.sync());
+      win.on('hide', () => this.idle.sync());
+      win.on('blur', () => this.close());
+      win.on('closed', () => {
+        if (this.win === win) {
+          this.win = null;
+          this.ready = null;
+          this.idle.cancel();
+        }
+      });
+      win.webContents.on('before-input-event', (event, input) => {
+        if (input.type === 'keyDown' && (input.key === 'Escape' || (input.meta && input.key.toLowerCase() === 'w'))) {
+          event.preventDefault();
+          this.close();
+        }
+      });
+      this.ready = win.loadFile(join(__dirname, 'renderer/index.html'), { query: { surface: 'finder-panel' } }).catch(error => {
+        if (!win.isDestroyed()) win.destroy();
+        throw error;
+      });
+    }
+    await this.ready;
+    return this.win!;
+  }
+
+  close() {
+    this.summonSeq++;
+    if (this.win && !this.win.isDestroyed()) this.win.hide();
+    this.idle.sync();
   }
 
   private scanMoveTargets(): FinderMoveTarget[] {
@@ -172,9 +221,15 @@ export class FinderPanel {
   }
 
   async summon() {
+    if (this.quitting) return;
     const seq = ++this.summonSeq;
-    const ctx = await queryFinderContext();
-    if (seq !== this.summonSeq || this.window.isDestroyed()) return;
+    const cursor = screen.getCursorScreenPoint();
+    this.idle.cancel();
+    const [ctx, win] = await Promise.all([queryFinderContext(), this.ensureWindow()]);
+    if (this.quitting || seq !== this.summonSeq || !win || win.isDestroyed()) {
+      this.idle.sync();
+      return;
+    }
     const images = ctx.selection.filter(path => IMAGE_EXTENSIONS.has(extname(path).toLowerCase()));
     const cur = this.deps.settings();
     this.state = {
@@ -187,14 +242,14 @@ export class FinderPanel {
       defaultTerminal: cur.finderTerminal ?? 'Ghostty',
       defaultEditor: cur.finderEditor ?? 'Cursor'
     };
-    const cursor = screen.getCursorScreenPoint();
     const area = screen.getDisplayNearestPoint(cursor).workArea;
     const x = Math.min(Math.max(area.x + 8, cursor.x - Math.round(FINDER_W / 2)), area.x + area.width - FINDER_W - 8);
     const y = Math.min(Math.max(area.y + 8, cursor.y - 24), area.y + area.height - FINDER_H - 8);
-    this.window.setBounds({ x, y, width: FINDER_W, height: FINDER_H });
-    this.publish();
-    this.window.show();
-    this.window.focus();
+    win.setBounds({ x, y, width: FINDER_W, height: FINDER_H });
+    this.publish(true);
+    win.show();
+    win.focus();
+    this.idle.sync();
   }
 
   updateSettings(settings: Settings) {
@@ -208,12 +263,17 @@ export class FinderPanel {
   }
 
   destroy() {
-    if (!this.window.isDestroyed()) this.window.destroy();
+    this.quitting = true;
+    this.idle.dispose();
+    if (this.win && !this.win.isDestroyed()) this.win.destroy();
+    this.win = null;
+    this.ready = null;
   }
 
-  private publish() {
+  private publish(force = false) {
     this.state.cutPaths = [...this.cutPaths];
-    if (!this.window.isDestroyed()) this.window.webContents.send('finder:changed', this.state);
+    const win = this.window;
+    if (win && (force || win.isVisible())) win.webContents.send('finder:changed', this.state);
   }
 
   private imagePaths(): string[] {
@@ -233,7 +293,8 @@ export class FinderPanel {
   }
 
   private async runAction(action: FinderActionReq) {
-    if (!this.window.isDestroyed()) this.window.hide();
+    this.busyActions++;
+    this.close();
     try {
       const targets = this.state.selection.length ? this.state.selection : [this.state.folder];
       switch (action.kind) {
@@ -329,7 +390,9 @@ export class FinderPanel {
     } catch (error) {
       this.deps.toast(`操作失败：${(error as Error).message}`, 'Error');
     } finally {
+      this.busyActions = Math.max(0, this.busyActions - 1);
       this.publish();
+      this.idle.sync();
     }
   }
 }
