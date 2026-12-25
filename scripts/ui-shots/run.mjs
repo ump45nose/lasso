@@ -736,6 +736,28 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
       }
       names.push(await save(isl, 'v4-b4-island-brand'));
 
+      isl.setSize(554, 64);
+      isl.webContents.send('island:changed', {
+        ...islFixtures.focusCapsule,
+        notch: { hasNotch: true, width: 154, height: 32, menuBarHeight: 32, leftSafeWidth: 180, rightSafeWidth: 0 }
+      });
+      await wait(300);
+      const physicalNotch = await page(isl, `(() => {
+        const wings = document.querySelector('.isl-menubar-wings').getBoundingClientRect();
+        const dot = document.querySelector('.isl-dot-faint');
+        const gap = document.querySelector('.isl-wing-notch-gap').getBoundingClientRect();
+        return { left: wings.left, right: wings.right, width: window.innerWidth, height: window.innerHeight,
+          dotLeft: dot.getBoundingClientRect().left, visible: dot.checkVisibility({ opacityProperty: true, visibilityProperty: true }),
+          gap: gap.width };
+      })()`);
+      if (physicalNotch.width !== 554 || physicalNotch.height !== 64 ||
+          physicalNotch.left < 18 || physicalNotch.right > physicalNotch.width ||
+          physicalNotch.dotLeft < 18 || !physicalNotch.visible || physicalNotch.gap !== 154) {
+        throw Error('B4 Island physical notch geometry mismatch: ' + JSON.stringify(physicalNotch));
+      }
+      names.push(await save(isl, 'v4-b4-island-physical-notch'));
+
+      isl.setSize(520, 64);
       isl.webContents.send('island:changed', islFixtures.focusCapsule);
       await wait(300);
       names.push(await save(isl, 'v4-b4-island-focus'));

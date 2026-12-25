@@ -644,6 +644,32 @@ test('computeIslandWindowSize tightens collapsed NotchIsland bounds and expands 
   assert.equal(nonNotchCollapsed.width, 236);
   assert.equal(nonNotchCollapsed.height, 60);
 
+  const air = { hasNotch: true, width: 154, height: 32, menuBarHeight: 32, leftSafeWidth: 180, rightSafeWidth: 0 };
+  const large = { ...air, width: 200, height: 38, menuBarHeight: 38, leftSafeWidth: 216 };
+  for (const [geo, displayWidth, displayHeight, expectedWidth] of [
+    [air, 1280, 832, 554],
+    [large, 1728, 1117, 672],
+    [air, 500, 832, 500],
+    [{ ...air, leftSafeWidth: 300 }, 1280, 832, 634],
+    [{ ...air, width: 155, leftSafeWidth: 120 }, 1280, 832, 476]
+  ]) {
+    for (const mode of ['idle', 'focus', 'toast', 'focus-hover', 'nook-alert', 'slacking', 'board']) {
+      const { width } = computeIslandWindowSize({
+        mode, fullscreenClock: false, hasAlerts: mode === 'nook-alert', pomodoroActive: mode === 'focus-hover',
+        displayWidth, displayHeight, geo
+      });
+      assert.equal(width, mode === 'board' && displayWidth >= 540 ? Math.max(540, expectedWidth) : expectedWidth,
+        mode + ' on ' + displayWidth + 'pt display, leftSafeWidth=' + geo.leftSafeWidth);
+    }
+  }
+
+  const flat = { fullscreenClock: false, hasAlerts: true, pomodoroActive: false,
+    displayWidth: 1440, displayHeight: 900, geo: { hasNotch: false, menuBarHeight: 32 } };
+  assert.deepEqual(computeIslandWindowSize({ ...flat, mode: 'board' }), { width: 540, height: 760 });
+  assert.deepEqual(computeIslandWindowSize({ ...flat, mode: 'nook-alert' }), { width: 444, height: 380 });
+  assert.deepEqual(computeIslandWindowSize({ ...flat, mode: 'slacking' }), { width: 444, height: 260 });
+  assert.deepEqual(computeIslandWindowSize({ ...flat, mode: 'focus', fullscreenClock: true }), { width: 112, height: 52 });
+
   const notchedCollapsed = computeIslandWindowSize({
     mode: 'focus',
     fullscreenClock: false,
@@ -654,7 +680,7 @@ test('computeIslandWindowSize tightens collapsed NotchIsland bounds and expands 
     geo: { hasNotch: true, width: 168, height: 34, menuBarHeight: 34, leftSafeWidth: 180, rightSafeWidth: 0 }
   });
   assert.equal(notchedCollapsed.height, 66);
-  assert.ok(notchedCollapsed.width >= 520 && notchedCollapsed.width <= 540, 'must preserve full left wing width on notched MacBook');
+  assert.equal(notchedCollapsed.width, 568);
 
   const clockSize = computeIslandWindowSize({
     mode: 'focus',
@@ -687,7 +713,13 @@ test('computeIslandWindowSize tightens collapsed NotchIsland bounds and expands 
     displayHeight: 982,
     geo: { hasNotch: true, width: 168, height: 34, menuBarHeight: 34 }
   });
-  assert.deepEqual(boardSize, { width: 540, height: 760 });
+  assert.deepEqual(boardSize, { width: 568, height: 760 });
+});
+
+test('physical notch limits the left wing to 180pt', () => {
+  const source = readFileSync('native/capture-ax.mm', 'utf8');
+  const branch = source.match(/if \(physicalNotch\)\s*\{([^}]*)\}/);
+  assert.match(branch?.[1] ?? '', /leftSafeWidth = std::clamp\(leftFree, 140\.0, 180\.0\);/);
 });
 
 const internalNotch = { hasNotch: true, width: 168, height: 34, menuBarHeight: 34, leftSafeWidth: 160, rightSafeWidth: 0, anchorX: 756 };

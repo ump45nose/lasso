@@ -66,29 +66,30 @@ export function computeIslandWindowSize(params: {
       height: Math.min(WIN_H, Math.max(44, menuH + 20))
     };
   }
-  if (mode === 'board') {
-    return {
-      width: Math.min(WIN_W, displayWidth),
-      height: Math.min(WIN_H, Math.max(520, displayHeight - 40))
-    };
-  }
+  const leftSafeW = Math.min(220, Math.max(140, Math.round(geo?.leftSafeWidth ?? 180)));
   const capsuleW = hasNotch
-    ? Math.min(WIN_W, (Math.ceil(notchW / 2) + Math.min(220, Math.max(140, Math.round(geo?.leftSafeWidth ?? 180))) + 20) * 2)
+    ? (Math.ceil(notchW / 2) + leftSafeW + 20) * 2
     : Math.min(
         WIN_W,
         Math.min(160, Math.max(116, Math.round(geo?.leftSafeWidth ?? 132))) +
           Math.min(88, Math.max(48, Math.round(geo?.rightSafeWidth ?? 56))) +
           48
       );
+  if (mode === 'board') {
+    return {
+      width: Math.min(displayWidth, Math.max(WIN_W, capsuleW)),
+      height: Math.min(WIN_H, Math.max(520, displayHeight - 40))
+    };
+  }
   if (mode === 'nook-alert' && hasAlerts) {
     return {
-      width: Math.min(displayWidth, Math.min(WIN_W, Math.max(capsuleW, 444))),
+      width: Math.min(displayWidth, Math.max(capsuleW, 444)),
       height: Math.min(WIN_H, 380)
     };
   }
   if (mode === 'slacking' || (mode === 'focus-hover' && pomodoroActive)) {
     return {
-      width: Math.min(displayWidth, Math.min(WIN_W, Math.max(capsuleW, 444))),
+      width: Math.min(displayWidth, Math.max(capsuleW, 444)),
       height: Math.min(WIN_H, 260)
     };
   }

@@ -2228,7 +2228,7 @@ static napi_value notchGeometry(napi_env e, napi_callback_info info) {
         // Approach 1 (Hardware Notch Display with active cutout): lock to physical notch center, expand left wing only (0px on right).
         hasNotch = true;
         double leftFree = (notchLeftX - 6.0) - (leftMenuRightX + 12.0);
-        leftSafeWidth = std::clamp(leftFree, 140.0, 216.0);
+        leftSafeWidth = std::clamp(leftFree, 140.0, 180.0);
         rightSafeWidth = 0.0;
         anchorX = ((notchLeftX + notchRightX) / 2.0) - frame.origin.x;
       } else {
