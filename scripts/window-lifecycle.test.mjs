@@ -690,6 +690,103 @@ test('computeIslandWindowSize tightens collapsed NotchIsland bounds and expands 
   assert.deepEqual(boardSize, { width: 540, height: 760 });
 });
 
+const internalNotch = { hasNotch: true, width: 168, height: 34, menuBarHeight: 34, leftSafeWidth: 160, rightSafeWidth: 0, anchorX: 756 };
+const externalNotch = { hasNotch: false, width: 156, height: 28, menuBarHeight: 28, leftSafeWidth: 132, rightSafeWidth: 56, anchorX: 960 };
+
+function createTestIsland(t) {
+  const screen = new EventEmitter();
+  const bounds = { x: 0, y: 0, width: 1512, height: 982 };
+  screen.getPrimaryDisplay = () => ({ bounds });
+  let geometry = internalNotch;
+  let anchorChanged;
+  let reads = 0;
+  const ax = {
+    notchGeometry: () => { reads++; return { ...geometry }; },
+    startIslandAnchorWatch: cb => { anchorChanged = cb; }
+  };
+  class Panel {
+    destroy() {}
+    fitOnScreen() {}
+    latestFailure() { return null; }
+  }
+  const deps = {
+    app: { getPath: () => tempRoot },
+    ipcMain: { handle: noop, on: noop, removeHandler: noop },
+    screen,
+    defaultPomodoroSettings: () => ({}),
+    nativeAx: () => ax,
+    createIslandWindow: (width, height) => new FakeBrowserWindow({ width, height }),
+    EdgeNotes: Panel, FinderPanel: Panel, TranslatorPanel: Panel, ClipboardHistoryPanel: Panel
+  };
+  const { code } = esbuild.transformSync(readFileSync('src/main/island.ts', 'utf8'), { loader: 'ts', format: 'cjs' });
+  const mod = { exports: {} };
+  const load = name => name.startsWith('node:') ? require(name) : deps;
+  new Function('module', 'require', '__dirname', 'process', code)(mod, load, process.cwd(), {
+    env: { LASSO_NOOK_CACHE_DIR: join(tempRoot, 'missing', 'nook') }
+  });
+  const island = new mod.exports.NotchIsland({ settings: () => ({}) });
+  t.after(() => island.destroy());
+  const win = island.window;
+  win.emit('ready-to-show');
+  const sent = win.webContents.sent;
+  assert.deepEqual(sent.at(-1).payload.notch, internalNotch);
+  function update(event, next, changed = true) {
+    geometry = next;
+    sent.length = 0;
+    reads = 0;
+    if (event === 'anchor') anchorChanged();
+    else screen.emit(event);
+    assert.equal(reads, 1, event + ' must measure geometry once');
+    assert.deepEqual(sent.map(message => message.channel), changed ? ['island:changed'] : [], event);
+    if (changed) assert.deepEqual(sent[0].payload.notch, next);
+    const rect = win.getBounds();
+    assert.equal(rect.x + rect.width / 2, bounds.x + next.anchorX);
+    assert.equal(rect.y, bounds.y);
+  }
+  return { bounds, island, win, update };
+}
+
+test('NotchIsland publishes matching geometry and bounds when the primary display switches in either direction', t => {
+  const { bounds, win, update } = createTestIsland(t);
+  const initial = win.getBounds();
+  bounds.width = 1920;
+  update('display-added', externalNotch);
+  assert.deepEqual(win.getBounds(), { x: 842, y: 0, width: 236, height: 60 });
+  bounds.width = 1512;
+  update('display-metrics-changed', internalNotch);
+  assert.deepEqual(win.getBounds(), initial);
+  bounds.width = 1920;
+  update('display-metrics-changed', externalNotch);
+  bounds.width = 1512;
+  update('display-removed', internalNotch);
+  assert.deepEqual(win.getBounds(), initial);
+});
+
+test('NotchIsland repositions on native anchor callbacks and only publishes changed notch fields', async t => {
+  const { island, win, update } = createTestIsland(t);
+  update('anchor', internalNotch, false);
+  let geo = { ...internalNotch, anchorX: 710 };
+  update('anchor', geo);
+  win.setPosition(0, 10);
+  update('anchor', geo, false);
+  for (const field of ['hasNotch', 'width', 'height', 'menuBarHeight', 'leftSafeWidth', 'rightSafeWidth']) {
+    geo = { ...geo, [field]: externalNotch[field] };
+    update('anchor', geo);
+    update('anchor', geo, false);
+  }
+  update('anchor', internalNotch);
+
+  // Anchor callbacks during board collapse must not cancel the 220ms exit-animation resize delay.
+  island.openBoard();
+  assert.equal(win.getBounds().height, 760);
+  island.closeBoard();
+  assert.equal(win.getBounds().height, 760);
+  update('anchor', internalNotch, false);
+  assert.equal(win.getBounds().height, 760);
+  await delay(260);
+  assert.equal(win.getBounds().height, 66);
+});
+
 test('Main TaskManager, CaptureManager, VoiceGeminiWebChannel and VoiceAssistant recreate windows on demand after idle destruction', async () => {
   FakeBrowserWindow.instances.length = 0;
 

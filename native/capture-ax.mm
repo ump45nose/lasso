@@ -1356,6 +1356,7 @@ static napi_value frontmostApp(napi_env e, napi_callback_info) {
 
 static pid_t g_cached_front_pid = 0;
 static double g_cached_menu_time = 0.0;
+static NSRect g_cached_menu_frame = {};
 static double g_cached_left_menu_right = 320.0;
 
 enum class BlockerMode {
@@ -1380,6 +1381,11 @@ static id g_blocker_screen_params_obs = nil;
 static id g_blocker_unlock_obs = nil;
 static napi_threadsafe_function g_island_anchor_tsfn = nullptr;
 static BlockerMode g_blocker_mode = BlockerMode::None;
+static struct {
+  bool onSecondary;
+  double length;
+  double restoringUntil;
+} g_blocker_suspension = {};
 static bool g_blocker_wanted = false;
 static NSRect g_blocker_screen_frame = {};
 static double g_blocker_capsule_w = 188.0;
@@ -1396,6 +1402,7 @@ static bool g_blocker_pending_bypass = false;
 static int g_blocker_seq = 0;
 static int g_blocker_calib_gen = 0;
 static int g_blocker_verify_gen = 0;
+static int g_island_screen_params_gen = 0;
 
 static void startBlockerCalibration(double screenOriginX, double screenTopY, double screenWidth,
                                     double screenCenterX, double capsuleW, double leftMenuRightX);
@@ -1407,7 +1414,8 @@ static double measureLeftMenuRightX(NSRect frame, double screenWidth) {
   if (!AXIsProcessTrusted()) return leftMenuRightX;
   NSRunningApplication* front = [[NSWorkspace sharedWorkspace] frontmostApplication];
   pid_t frontPid = front ? front.processIdentifier : 0;
-  if (frontPid > 0 && frontPid == g_cached_front_pid && (now - g_cached_menu_time) < 2.5) {
+  if (frontPid > 0 && frontPid == g_cached_front_pid && NSEqualRects(frame, g_cached_menu_frame) &&
+      (now - g_cached_menu_time) < 2.5) {
     return g_cached_left_menu_right;
   }
   if (frontPid > 0) {
@@ -1443,6 +1451,7 @@ static double measureLeftMenuRightX(NSRect frame, double screenWidth) {
     CFRelease(appRef);
     g_cached_front_pid = frontPid;
     g_cached_menu_time = now;
+    g_cached_menu_frame = frame;
     g_cached_left_menu_right = leftMenuRightX;
   }
   return leftMenuRightX;
@@ -1517,6 +1526,7 @@ static void detachBlockerEnvObserversOnMain() {
     g_blocker_app_term_obs = nil;
   }
   if (g_blocker_screen_params_obs) {
+    g_island_screen_params_gen++;
     [[NSNotificationCenter defaultCenter] removeObserver:g_blocker_screen_params_obs];
     g_blocker_screen_params_obs = nil;
   }
@@ -1552,7 +1562,15 @@ static void ensureBlockerEnvObserversOnMain() {
     }
   }];
   g_blocker_screen_params_obs = [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification*) {
-    scheduleBlockerVerifyOrRecalibOnMain(450, true);
+    g_cached_front_pid = 0;
+    if (g_blocker_wanted) scheduleBlockerVerifyOrRecalibOnMain(450, true);
+    // A physical notch has no blocker. Re-read NSScreen after it settles even in that case.
+    int gen = ++g_island_screen_params_gen;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 450 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+      if (gen != g_island_screen_params_gen) return;
+      g_cached_front_pid = 0;
+      notifyIslandAnchorChanged();
+    });
   }];
   g_blocker_unlock_obs = [[NSDistributedNotificationCenter defaultCenter] addObserverForName:@"com.apple.screenIsUnlocked" object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification*) {
     scheduleBlockerVerifyOrRecalibOnMain(800, true);
@@ -1593,6 +1611,7 @@ static void resetBlockerSlotOnMain() {
   g_blocker_verify_gen++;
   g_blocker_wanted = false;
   g_blocker_mode = BlockerMode::None;
+  g_blocker_suspension = {};
   g_blocker_fail_retries = 0;
   g_blocker_pending_reset = false;
   g_blocker_pending_bypass = false;
@@ -1653,6 +1672,34 @@ static bool isBlockerOnDifferentScreen(NSRect primaryFrame) {
   NSWindow* win = g_island_blocker_item.button.window;
   if (!win || !win.screen) return false;
   return !NSEqualRects(win.screen.frame, primaryFrame);
+}
+
+// The same status item follows menu bar focus. Keep its observers and calibrated position
+// while releasing the slot on secondary screens. Setting length can synchronously notify us.
+static bool handleActiveBlockerScreenChange(NSRect targetFrame, double capsuleW) {
+  if (isBlockerOnDifferentScreen(targetFrame)) {
+    if (!g_blocker_suspension.onSecondary) {
+      double length = g_island_blocker_item.length;
+      g_blocker_suspension.length = length >= 8.0 ? length : std::max(8.0, capsuleW - 16.0);
+      g_blocker_suspension.onSecondary = true;
+      g_island_blocker_item.length = 0.001;
+      hideBlockerWindow();
+    }
+    return true;
+  }
+  if (!g_blocker_suspension.onSecondary) return false;
+  if (g_island_blocker_item.button.window.screen) {
+    g_blocker_suspension.onSecondary = false;
+    g_blocker_suspension.restoringUntil = CFAbsoluteTimeGetCurrent() + 0.6;
+    g_blocker_fail_retries = 0;
+    g_island_blocker_item.length = g_blocker_suspension.length;
+    hideBlockerWindow();
+    scheduleBlockerVerifyOrRecalibOnMain(300, false, true);
+  } else if (g_blocker_fail_retries < 3) {
+    g_blocker_fail_retries++;
+    scheduleBlockerVerifyOrRecalibOnMain(500, false, true);
+  }
+  return true;
 }
 
 static void pollBlockerFrame(int gen, double screenOriginX, double screenTopY, double screenWidth,
@@ -1719,23 +1766,21 @@ static void attachBlockerWindowObservers(int gen, double screenOriginX, double s
     }
 
     if (g_blocker_mode != BlockerMode::Active) return;
+    if (handleActiveBlockerScreenChange(targetFrame, capsuleW)) return;
 
-    double elapsed = CFAbsoluteTimeGetCurrent() - g_blocker_last_calib_time;
-    if (!valid) {
-      // On multi-display separate Spaces, focus moving to a secondary screen moves NSStatusBarWindow
-      // onto that screen. Ignore while on another screen; only recover if invalid on primary screen.
-      if (!isBlockerOnDifferentScreen(targetFrame)) {
-        int delayMs = std::max(700, (int)std::ceil((6.1 - elapsed) * 1000.0));
-        scheduleBlockerVerifyOrRecalibOnMain(delayMs, false);
+    double now = CFAbsoluteTimeGetCurrent();
+    double elapsed = now - g_blocker_last_calib_time;
+    if (!valid || bf.size.width < capsuleW - 8.0) {
+      if (now < g_blocker_suspension.restoringUntil) {
+        int remainingMs = std::max(50, (int)std::ceil((g_blocker_suspension.restoringUntil - now) * 1000.0));
+        scheduleBlockerVerifyOrRecalibOnMain(remainingMs, false, true);
+        return;
       }
-      return;
-    }
-
-    if (bf.size.width < capsuleW - 8.0) {
       int delayMs = std::max(700, (int)std::ceil((6.1 - elapsed) * 1000.0));
       scheduleBlockerVerifyOrRecalibOnMain(delayMs, false);
       return;
     }
+    g_blocker_suspension.restoringUntil = 0.0;
 
     double nextAnchor = NSMidX(bf) - screenOriginX;
     if (std::abs(nextAnchor - g_blocker_slot_anchor_x) >= 0.5) {
@@ -1873,8 +1918,8 @@ static void runBlockerCalibStep(int gen, int step, double lo, double hi, double 
         return;
       }
       if (step < 8 && (hi - lo) >= 2.0) {
-        // Probe was likely pushed off-bar to the left; back off rightwards.
-        runBlockerCalibStep(gen, step + 1, lo, mid, bestPos, bestScore, true,
+        // A hidden status-bar separator can push the probe offscreen without any visible overlap.
+        runBlockerCalibStep(gen, step + 1, lo, mid, bestPos, bestScore, sawLeftOfRightEdge,
                             screenOriginX, screenTopY, screenWidth, capsuleLeft, capsuleRight, leftMenuRightX, probeWidth);
         return;
       }
@@ -1883,7 +1928,7 @@ static void runBlockerCalibStep(int gen, int step, double lo, double hi, double 
         pollBlockerFrame(gen, screenOriginX, screenTopY, screenWidth, 0.0, 0.0, 0, ^(NSRect finalBf, bool finalValid) {
           if (gen != g_blocker_calib_gen) return;
           if (finalValid) {
-            finalizeBlockerWidth(gen, bestPos, screenOriginX, screenTopY, screenWidth, capsuleLeft, capsuleRight, probeWidth, true, finalBf);
+            finalizeBlockerWidth(gen, bestPos, screenOriginX, screenTopY, screenWidth, capsuleLeft, capsuleRight, probeWidth, sawLeftOfRightEdge, finalBf);
           } else {
             commitSettledBlocker(gen, bestPos, screenOriginX, screenTopY, screenWidth, capsuleW, capsuleRight, NSZeroRect, false);
           }
@@ -1941,6 +1986,7 @@ static void startBlockerCalibration(double screenOriginX, double screenTopY, dou
   onMain(^{
     int gen = ++g_blocker_calib_gen;
     g_blocker_verify_gen++;
+    g_blocker_suspension = {};
     g_blocker_pending_reset = false;
     g_blocker_pending_bypass = false;
     g_blocker_last_calib_time = CFAbsoluteTimeGetCurrent();
@@ -1976,7 +2022,7 @@ static void startBlockerCalibration(double screenOriginX, double screenTopY, dou
           double estCenter = rightEdge - capsuleW * 0.5;
           double estLeft = rightEdge - capsuleW;
           if (std::abs(estCenter - screenCenterX) <= 24.0 && estLeft >= leftMenuRightX + 8.0 && rightEdge <= capsuleRight + 2.0) {
-            finalizeBlockerWidth(gen, cachedPos, screenOriginX, screenTopY, screenWidth, capsuleLeft, capsuleRight, probeWidth, true, bf);
+            finalizeBlockerWidth(gen, cachedPos, screenOriginX, screenTopY, screenWidth, capsuleLeft, capsuleRight, probeWidth, rightEdge < capsuleRight - 2.0, bf);
             return;
           }
         }
@@ -2068,20 +2114,18 @@ static void scheduleBlockerVerifyOrRecalibOnMain(int delayMs, bool resetRetries,
     }
 
     if (g_blocker_mode == BlockerMode::Active) {
-      if (!valid) {
-        if (isBlockerOnDifferentScreen(frame)) return;
-        if (effectiveReset || effectiveBypass || (now - g_blocker_last_calib_time) >= 6.0) {
-          recalibrate();
-        }
-        return;
-      }
+      if (handleActiveBlockerScreenChange(frame, capsuleW)) return;
       hideBlockerWindow();
-      if (bf.size.width < capsuleW - 8.0) {
-        if (effectiveReset || effectiveBypass || (now - g_blocker_last_calib_time) >= 6.0) {
+      if (!valid || bf.size.width < capsuleW - 8.0) {
+        if (now < g_blocker_suspension.restoringUntil) {
+          int remainingMs = std::max(50, (int)std::ceil((g_blocker_suspension.restoringUntil - now) * 1000.0));
+          scheduleBlockerVerifyOrRecalibOnMain(remainingMs, false, true);
+        } else if (effectiveReset || effectiveBypass || (now - g_blocker_last_calib_time) >= 6.0) {
           recalibrate();
         }
         return;
       }
+      g_blocker_suspension.restoringUntil = 0.0;
       double nextAnchor = NSMidX(bf) - frame.origin.x;
       if (std::abs(nextAnchor - g_blocker_slot_anchor_x) >= 0.5) {
         g_blocker_slot_anchor_x = nextAnchor;

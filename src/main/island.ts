@@ -4,6 +4,7 @@ import { execFile } from 'node:child_process';
 import { existsSync, readFileSync, watch, type FSWatcher } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import type {
   IslandAlertItem,
   IslandMenuAction,
@@ -650,13 +651,15 @@ export class NotchIsland {
   private lastAnchorX = -1;
   private collapseResizeTimer: ReturnType<typeof setTimeout> | null = null;
   private lastPublishedMode: IslandMode = 'idle';
+  private lastPublishedNotch: IslandState['notch'];
   private destroyed = false;
   private mousePassthrough = false;
   private pointerInside = false;
   private outsideClickWatching = false;
 
   private readonly onDisplayMetricsChanged = () => {
-    this.placeIslandWindow();
+    if (this.destroyed) return;
+    this.publish('display');
     this.notes.fitOnScreen();
   };
 
@@ -741,7 +744,7 @@ export class NotchIsland {
       ax: this.ax
     });
 
-    this.ax.startIslandAnchorWatch?.(() => this.placeIslandWindow());
+    this.ax.startIslandAnchorWatch?.(() => this.publish('anchor'));
     this.placeWindows();
     screen.on('display-metrics-changed', this.onDisplayMetricsChanged);
     screen.on('display-added', this.onDisplayMetricsChanged);
@@ -1106,10 +1109,10 @@ export class NotchIsland {
     return 'idle';
   }
 
-  private snapshot(): IslandState {
+  private snapshot(allowShrink = false, resolvedGeo?: ReturnType<NonNullable<NativeAx['notchGeometry']>>): IslandState {
     const active = this.isCapsuleActive();
-    const geo = this.ax.notchGeometry?.(active);
-    this.placeWindows(geo);
+    const geo = resolvedGeo ?? this.ax.notchGeometry?.(active);
+    this.placeIslandWindow(geo, allowShrink);
     return {
       mode: this.islandEnabled ? this.mode : 'idle',
       fullscreenClock: this.isFullscreenClock(),
@@ -1186,16 +1189,26 @@ export class NotchIsland {
     }
   }
 
-  private publish() {
+  private publish(source: 'state' | 'display' | 'anchor' = 'state') {
+    if (this.destroyed || this.window.isDestroyed()) return;
     const modeChanged = this.mode !== this.lastPublishedMode;
     this.lastPublishedMode = this.mode;
     this.syncOutsideClickWatch();
     if ((this.mode === 'idle' || this.mode === 'focus' || this.mode === 'toast') && (modeChanged || !this.isCapsuleActive())) {
       this.syncMousePassthrough();
     }
-    if (!this.window.isDestroyed()) {
-      this.window.webContents.send('island:changed', this.snapshot());
-    }
+    const geo = this.ax.notchGeometry?.(this.isCapsuleActive());
+    const displayShapeChanged =
+      source === 'display' ||
+      (source === 'anchor' &&
+        Boolean(this.lastPublishedNotch) &&
+        Boolean(geo) &&
+        Boolean(geo?.hasNotch) !== this.lastPublishedNotch!.hasNotch);
+    // Only snap bounds immediately on display switches; preserve the 220ms mode-collapse animation on anchor callbacks.
+    const state = this.snapshot(displayShapeChanged, geo);
+    if (source === 'anchor' && isDeepStrictEqual(state.notch, this.lastPublishedNotch)) return;
+    this.lastPublishedNotch = state.notch;
+    this.window.webContents.send('island:changed', state);
   }
 
   refreshMenuState() {
