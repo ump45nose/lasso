@@ -7,7 +7,7 @@ svg.sk .skm { stroke: var(--sk-accent); stroke-width: 4.2; opacity: .9; }
 /* On solid clay the accent turns ink so it never melts into the fill behind it. Add new solid-clay states here. */
 .l-btn.primary svg.sk, .l-send-btn svg.sk, .ab-fast-btn.primary svg.sk, .ed-primary svg.sk, .ed-mi-save svg.sk, .sw-btn.pri svg.sk,
 .ab-bar button.on svg.sk, .ab-menu button.on svg.sk,
-.l-record-control .l-btn:hover svg.sk, .l-rec-ib:hover:not(:disabled) svg.sk, .ed-tool[aria-pressed="true"]:hover:not(:disabled) svg.sk, .ed-mi:hover svg.sk, .ed-mi.active svg.sk,
+.l-record-control .l-btn:hover svg.sk, .l-rec-ib:hover:not(:disabled) svg.sk, .ed-tool:hover:not(:disabled) svg.sk, .ed-text:hover:not(:disabled) svg.sk, .ed-mi:hover svg.sk, .ed-mi.active svg.sk,
 .pin-bar button:hover svg.sk, .pin-thumbnail-actions button:hover svg.sk, .scroll-controls .l-btn:hover:not(:disabled) svg.sk,
 .isl-review-pill:hover svg.sk, .isl-ib:hover:not(:disabled) svg.sk, .isl-ink-btn:hover svg.sk, .isl-task-focus svg.sk, .isl-pomo-step:hover:not(:disabled) svg.sk,
 .isl-tool-btn:hover:not(:disabled) svg.sk, .isl-chip:hover:not(:disabled) svg.sk, .isl-toggle-pill:hover svg.sk, .isl-pin-row:hover svg.sk,

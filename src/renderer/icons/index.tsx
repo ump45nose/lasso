@@ -62,6 +62,7 @@ import {
   KeyRound as LKeyRound,
   Keyboard as LKeyboard,
   Languages as LLanguages,
+  Laptop as LLaptop,
   LayoutDashboard as LLayoutDashboard,
   Lightbulb as LLightbulb,
   ListChecks as LListChecks,
@@ -90,6 +91,7 @@ import {
   Plug as LPlug,
   Plus as LPlus,
   Power as LPower,
+  QrCode as LQrCode,
   Redo2 as LRedo2,
   RefreshCw as LRefreshCw,
   RotateCcw as LRotateCcw,
@@ -100,11 +102,13 @@ import {
   ScanText as LScanText,
   Scissors as LScissors,
   Search as LSearch,
+  Send as LSend,
   Settings as LSettings,
   Settings2 as LSettings2,
   Sigma as LSigma,
   Slash as LSlash,
   SlidersHorizontal as LSlidersHorizontal,
+  Smartphone as LSmartphone,
   Sparkles as LSparkles,
   Square as LSquare,
   SquareDashed as LSquareDashed,
@@ -123,6 +127,7 @@ import {
   Video as LVideo,
   Volume2 as LVolume2,
   VolumeX as LVolumeX,
+  Wifi as LWifi,
   X as LX,
   Zap as LZap,
   ZoomIn as LZoomIn,
@@ -284,6 +289,11 @@ export const Zap = make('Zap', LZap, contentSketches.Zap);
 export const Plug = make('Plug', LPlug, contentSketches.Plug);
 export const KeyRound = make('KeyRound', LKeyRound, contentSketches.KeyRound);
 export const Pin = make('Pin', LPin, contentSketches.Pin);
+export const Laptop = make('Laptop', LLaptop, contentSketches.Laptop);
+export const Smartphone = make('Smartphone', LSmartphone, contentSketches.Smartphone);
+export const Wifi = make('Wifi', LWifi, contentSketches.Wifi);
+export const QrCode = make('QrCode', LQrCode, contentSketches.QrCode);
+export const Send = make('Send', LSend, contentSketches.Send);
 export const Crop = make('Crop', LCrop, editorSketches.Crop);
 export const Scan = make('Scan', LScan, editorSketches.Scan);
 export const ScanLine = make('ScanLine', LScanLine, editorSketches.ScanLine);

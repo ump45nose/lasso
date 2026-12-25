@@ -1,9 +1,18 @@
+import type { LanSyncSnapshot } from '../shared/lan-sync';
 import { contextBridge, ipcRenderer } from 'electron';
 import type { ApiChatEvent, DesktopAPI, PaletteEvent, ShellState } from '../shared/contracts';
 import type { RecordingSessionState } from '../shared/recording';
 import { on, pinWorkspaceCalls } from './bridge';
 
 const api: DesktopAPI = {
+  lanSyncSnapshot: () => ipcRenderer.invoke('lan:snapshot'),
+  lanSyncSavePrefs: patch => ipcRenderer.invoke('lan:prefs', patch),
+  lanSyncConnectAddress: address => ipcRenderer.invoke('lan:connect', address),
+  lanSyncStartPairing: id => ipcRenderer.invoke('lan:pair', id),
+  lanSyncRespondPairing: (id, accept) => ipcRenderer.invoke('lan:respond', id, accept),
+  lanSyncRemovePeer: id => ipcRenderer.invoke('lan:remove', id),
+  lanSyncRefreshMobileToken: () => ipcRenderer.invoke('lan:refresh-mobile'),
+  onLanSync: callback => on<LanSyncSnapshot>('lan:changed', callback),
   saveGeneral: options => ipcRenderer.invoke('shell:general-settings', options),
   saveActionBarConfig: config => ipcRenderer.invoke('shell:action-bar-config', config),
   saveSuiteSettings: patch => ipcRenderer.invoke('shell:suite-settings', patch),

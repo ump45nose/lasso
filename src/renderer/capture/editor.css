@@ -140,6 +140,9 @@ html:has(.ed), body:has(.ed) { overflow: hidden; overscroll-behavior: none; }
 }
 .ed-dock.up .ed-ink-menu, .ed-dock.menu-up .ed-ink-menu { top: auto; bottom: calc(100% + 8px); }
 .ed-ai-menu { min-width: 268px; }
+.ed-peer-menu { min-width: 224px; }
+.ed-peer-btn-lbl { max-width: 120px; overflow: hidden; text-overflow: ellipsis; }
+.ed-mi-lbl { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .ed-recognize-menu { width: 264px; overflow-y: auto; }
 .ed-recognize-menu > * { flex-shrink: 0; }
 .ed-mh { font-size: 11px; color: rgba(250, 249, 245, 0.5); padding: 6px 9px 3px; white-space: nowrap; }

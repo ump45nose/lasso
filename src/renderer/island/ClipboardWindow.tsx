@@ -1,15 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, LayoutGroup, motion } from 'motion/react';
 import {
+  ChevronDown,
   FileText,
   Folder,
   Image as ImageIcon,
   Languages,
+  Laptop,
   Lock,
   LockOpen,
   NotebookPen,
   Pin,
   Search,
+  Send,
   Sparkles,
   Star,
   Trash2,
@@ -17,7 +20,7 @@ import {
 } from '../icons';
 import type { ClipboardWindowState, IslandAPI } from '../../shared/contracts';
 import { useAppearance } from '../fonts';
-import { ease, fade, Glide, pop, Segmented, useSurfaceReveal } from '../motion';
+import { dropdown, ease, fade, Glide, pop, Segmented, useSurfaceReveal } from '../motion';
 import './suite-windows.css';
 
 declare global {
@@ -60,6 +63,7 @@ export function ClipboardWindow() {
   const [filter, setFilter] = useState<ClipFilter>('all');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
+  const [peerMenuOpen, setPeerMenuOpen] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [actError, setActError] = useState<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -101,21 +105,27 @@ export function ClipboardWindow() {
         if (filter === 'image' && entry.kind !== 'image') return false;
         if (filter === 'files' && entry.kind !== 'files') return false;
         if (filter === 'fav' && !entry.favorite) return false;
-        return !q || [entry.text, entry.preview, entry.sourceAppName, entry.sourceBundleId].some(s => s.toLowerCase().includes(q));
+        return !q || [entry.text, entry.preview, entry.sourceAppName, entry.sourceBundleId, entry.originDeviceName ?? ''].some(s => s.toLowerCase().includes(q));
       })
       .sort((a, b) => Number(b.favorite) - Number(a.favorite));
   }, [state?.entries, query, filter]);
 
   const activeId = filtered.length ? (selectedId && filtered.some(item => item.id === selectedId) ? selectedId : filtered[0].id) : null;
   const selected = filtered.find(item => item.id === activeId) ?? null;
+  const onlinePeers = state?.onlinePeers ?? [];
   const totalCount = state?.entries.length ?? 0;
   const clearableCount = (state?.entries ?? []).filter(entry => !entry.favorite).length;
   const favoriteCount = totalCount - clearableCount;
+
+  useEffect(() => {
+    setPeerMenuOpen(false);
+  }, [activeId, onlinePeers.length]);
 
   const runAct = useCallback(
     async (req: Parameters<IslandAPI['clipboardAct']>[0], okMsg?: string) => {
       setActError(null);
       setConfirmClear(false);
+      setPeerMenuOpen(false);
       const res = await window.island.clipboardAct(req);
       if (res.error) setActError(res.error);
       else if (okMsg) flashNotice(okMsg);
@@ -127,7 +137,8 @@ export function ClipboardWindow() {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
-        if (confirmClear) setConfirmClear(false);
+        if (peerMenuOpen) setPeerMenuOpen(false);
+        else if (confirmClear) setConfirmClear(false);
         else window.island.closeClipboard();
       } else if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'w') {
         event.preventDefault();
@@ -166,7 +177,7 @@ export function ClipboardWindow() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeId, confirmClear, filtered, runAct, selected]);
+  }, [activeId, confirmClear, filtered, peerMenuOpen, runAct, selected]);
 
   if (!state) return null;
 
@@ -183,7 +194,7 @@ export function ClipboardWindow() {
               type="search"
               className="sw-search-in"
               aria-label="搜索剪贴板历史"
-              placeholder="搜索内容、文件名或来源应用"
+              placeholder="搜索内容、文件名、应用或设备"
               value={query}
               onChange={e => {
                 setQuery(e.target.value);
@@ -268,7 +279,13 @@ export function ClipboardWindow() {
           </div>
         )}
 
-        <div className="sw-clip-body" onPointerDown={() => confirmClear && setConfirmClear(false)}>
+        <div
+          className="sw-clip-body"
+          onPointerDown={() => {
+            if (confirmClear) setConfirmClear(false);
+            if (peerMenuOpen) setPeerMenuOpen(false);
+          }}
+        >
           <LayoutGroup id="clip-list">
             <div ref={listRef} className="sw-clip-list" role="listbox" aria-label="剪贴板条目">
               {filtered.map((entry, idx) => {
@@ -316,6 +333,12 @@ export function ClipboardWindow() {
                       )}
                     </span>
 
+                    {entry.originDeviceName && (
+                      <span className="sw-crow-origin" title={`来自 ${entry.originDeviceName}`}>
+                        {entry.originDeviceName}
+                      </span>
+                    )}
+
                     <button
                       type="button"
                       className={'sw-crow-star' + (entry.favorite ? ' on' : '')}
@@ -362,6 +385,14 @@ export function ClipboardWindow() {
                         <span>
                           来源<b>{selected.sourceAppName || '未知应用'}</b>
                         </span>
+                        {selected.originDeviceName && (
+                          <span>
+                            设备
+                            <b>
+                              <span className="sw-clip-origin-pill">来自 {selected.originDeviceName}</span>
+                            </b>
+                          </span>
+                        )}
                         <span>
                           尺寸
                           <b className="mono">
@@ -390,6 +421,14 @@ export function ClipboardWindow() {
                         <span>
                           来源<b>{selected.sourceAppName || '未知应用'}</b>
                         </span>
+                        {selected.originDeviceName && (
+                          <span>
+                            设备
+                            <b>
+                              <span className="sw-clip-origin-pill">来自 {selected.originDeviceName}</span>
+                            </b>
+                          </span>
+                        )}
                         <span>
                           复制于<b>{formatRelativeTime(selected.createdAt)}</b>
                         </span>
@@ -427,10 +466,12 @@ export function ClipboardWindow() {
                   <kbd className="sw-kbd">↵</kbd>粘贴
                 </span>
                 <span className="sw-keyhint">
-                  <kbd className="sw-kbd">⌘↵</kbd>纯文本粘贴
+                  <kbd className="sw-kbd">⌘↵</kbd>
+                  {onlinePeers.length > 0 ? '纯文本' : '纯文本粘贴'}
                 </span>
                 <span className="sw-keyhint">
-                  <kbd className="sw-kbd">⌘C</kbd>仅复制
+                  <kbd className="sw-kbd">⌘C</kbd>
+                  {onlinePeers.length > 0 ? '复制' : '仅复制'}
                 </span>
               </motion.span>
             )}
@@ -438,6 +479,67 @@ export function ClipboardWindow() {
 
           <span className="grow" />
           <div className="sw-foot-tools">
+            {onlinePeers.length > 0 && selected && selected.kind !== 'files' && (
+              onlinePeers.length === 1 ? (
+                <button
+                  type="button"
+                  className="sw-btn ghost sm sk-wiggle sw-send-peer-btn"
+                  title={`发送到 ${onlinePeers[0].deviceName}`}
+                  onClick={() =>
+                    void runAct(
+                      { action: 'send-peer', id: selected.id, peerId: onlinePeers[0].deviceId },
+                      `已发送到 ${onlinePeers[0].deviceName}`
+                    )
+                  }
+                >
+                  <Send size={13} />
+                  <span className="sw-send-peer-lbl">发到 {onlinePeers[0].deviceName}</span>
+                </button>
+              ) : (
+                <div className="sw-peer-wrap" onClick={e => e.stopPropagation()}>
+                  <button
+                    type="button"
+                    className={'sw-btn ghost sm sk-wiggle sw-send-peer-btn' + (peerMenuOpen ? ' open' : '')}
+                    aria-expanded={peerMenuOpen}
+                    aria-haspopup="menu"
+                    onClick={() => setPeerMenuOpen(o => !o)}
+                  >
+                    <Send size={13} />
+                    <span className="sw-send-peer-lbl">发到设备</span>
+                    <ChevronDown size={11} />
+                  </button>
+                  <AnimatePresence>
+                    {peerMenuOpen && (
+                      <motion.div
+                        key="clip-peer-menu"
+                        className="sw-menu sw-peer-menu"
+                        role="menu"
+                        aria-label="选择目标设备"
+                        {...dropdown(true)}
+                      >
+                        {onlinePeers.map(peer => (
+                          <button
+                            key={peer.deviceId}
+                            type="button"
+                            role="menuitem"
+                            className="sw-mi"
+                            onClick={() =>
+                              void runAct(
+                                { action: 'send-peer', id: selected.id, peerId: peer.deviceId },
+                                `已发送到 ${peer.deviceName}`
+                              )
+                            }
+                          >
+                            <Laptop size={13} className="sw-muted-ic" />
+                            <span className="sw-peer-name">{peer.deviceName}</span>
+                          </button>
+                        ))}
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+                </div>
+              )
+            )}
             <button
               type="button"
               className="sw-btn ghost sm sk-wiggle"

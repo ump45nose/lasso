@@ -1,3 +1,5 @@
+import type { LanPeerTarget } from '../shared/lan-sync';
+import type { ClipSync, ClipInfo, ClipState } from './lan-sync/clipboard';
 import { app, clipboard, ClipboardItem, ipcMain, nativeImage, protocol, screen } from 'electron';
 import type { BrowserWindow, IpcMainEvent, IpcMainInvokeEvent, NativeImage, Point } from 'electron';
 import { execFileSync } from 'node:child_process';
@@ -443,10 +445,108 @@ export class ClipboardHistoryPanel {
     return hash;
   }
 
+  sync?: ClipSync;
+
+  setOnlinePeers(peers: LanPeerTarget[]) {
+    this.state.onlinePeers = peers;
+    this.publish();
+  }
+
+  syncKey(entry: ClipboardEntry, manual = false): string | undefined {
+    if (entry.kind === 'files' || isSensitiveCopy(entry.sourceBundleId, false)) return;
+    if (entry.kind === 'image' && (entry.imageBytes ?? 0) > (manual ? 100 : 10) * 1024 * 1024) return;
+    if (entry.syncKey) return entry.syncKey;
+    const digest = entry.kind === 'image' ? this.imageHash(entry) : createHash('sha256').update(entry.text).digest('hex');
+    if (digest) return entry.syncKey = entry.kind + ':' + digest;
+  }
+
+  syncEntries(limit: number, favorites = true) {
+    const result = new Map<string, ClipboardEntry>();
+    let ordinary = 0;
+    for (const entry of this.state.entries) {
+      const key = this.syncKey(entry);
+      if (!key) continue;
+      const existing = result.get(key);
+      if (existing) {
+        if (entry.favorite && !existing.favorite) {
+          result.set(key, {
+            ...existing,
+            favorite: true,
+            updatedAt: Math.max(existing.updatedAt ?? existing.createdAt, entry.updatedAt ?? entry.createdAt)
+          });
+        }
+        continue;
+      }
+      const include = entry.favorite ? favorites : ordinary < limit;
+      if (!entry.favorite && ordinary < limit) ordinary++;
+      if (include) result.set(key, entry);
+    }
+    return result;
+  }
+
+  entriesForSyncKeys(keys: ReadonlySet<string>): Map<string, ClipboardEntry[]> {
+    const map = new Map<string, ClipboardEntry[]>();
+    for (const entry of this.state.entries) {
+      const key = this.syncKey(entry);
+      if (!key || !keys.has(key)) continue;
+      const list = map.get(key);
+      if (list) list.push(entry);
+      else map.set(key, [entry]);
+    }
+    return map;
+  }
+
+  hasFavoriteSyncKey(key: string): boolean {
+    return this.state.entries.some(entry => entry.favorite && this.syncKey(entry) === key);
+  }
+
+  async syncBytes(entry: ClipboardEntry, thumbnail = false): Promise<Buffer> {
+    if (entry.kind === 'text') return Buffer.from(entry.text);
+    if (!entry.imagePath) throw Error('不支持发送这条记录');
+    if (thumbnail && entry.imageThumbnail) {
+      const thumb = await readClipboardThumbFile(this.thumbsDir, entry.imageThumbnail, name => this.pendingThumbs.get(name));
+      if (thumb) return thumb.bytes;
+    }
+    return this.pendingImages.get(entry.id) ?? readFile(entry.imagePath);
+  }
+
+  mergeSyncStates(changes: Map<string, ClipState>, persist = true) {
+    let changed = false;
+    const maxLocalByKey = new Map<string, number>();
+    for (const entry of this.state.entries) {
+      const key = this.syncKey(entry);
+      if (!key || !changes.has(key)) continue;
+      const t = entry.updatedAt ?? entry.createdAt;
+      maxLocalByKey.set(key, Math.max(maxLocalByKey.get(key) ?? 0, t));
+    }
+    const starredKeys = new Set<string>();
+    this.state.entries = this.state.entries.filter(entry => {
+      const key = this.syncKey(entry);
+      const state = key ? changes.get(key) : undefined;
+      if (!key || !state || state.updatedAt < (maxLocalByKey.get(key) ?? 0)) return true;
+      changed = true;
+      entry.updatedAt = state.updatedAt;
+      if (state.deletedAt) return false;
+      const nextFav = state.favorite && !starredKeys.has(key);
+      if (nextFav) starredKeys.add(key);
+      entry.favorite = nextFav;
+      return true;
+    });
+    if (changed && persist) { void this.persist().catch(() => {}); this.publish(); }
+  }
+
+  async receiveSync(info: ClipInfo, bytes: Buffer, write: boolean) {
+    const entry = info.syncKey.startsWith('image:')
+      ? this.recordImage(bytes, undefined, info)
+      : this.recordText(bytes.toString(), info);
+    if (!entry) throw Error('剪贴板内容无效');
+    if (write && this.state.entries[0] === entry) await this.writeEntry(entry);
+  }
+
   private pushEntry(entry: ClipboardEntry, png?: Buffer, thumb?: { fileName: string; bytes: Buffer }): ClipboardEntry {
     if (png) this.imageHashes.set(entry.id, createHash('sha256').update(png).digest('hex'));
     const head = this.state.entries[0];
-    if (head && head.kind === entry.kind && Math.abs(entry.createdAt - head.createdAt) < 1000) {
+    if (!entry.originDeviceId && head && head.kind === entry.kind && Math.abs(entry.createdAt - head.createdAt) < 1000) {
       if ((entry.kind === 'text' && head.text === entry.text) || (entry.kind === 'image' && this.imageHash(head) === this.imageHash(entry))) {
         this.imageHashes.delete(entry.id);
         return head;
@@ -454,7 +554,14 @@ export class ClipboardHistoryPanel {
     }
     if (png) this.pendingImages.set(entry.id, png);
     if (thumb) this.pendingThumbs.set(thumb.fileName, thumb.bytes);
-    this.state.entries = this.retained([entry, ...this.state.entries]);
+    if (entry.originDeviceId) {
+      if (entry.syncKey && this.hasFavoriteSyncKey(entry.syncKey)) entry.favorite = true;
+      const rest = this.state.entries.filter(item => this.syncKey(item) !== entry.syncKey);
+      this.state.entries = this.retained([entry, ...rest].sort((a, b) => b.createdAt - a.createdAt));
+    } else {
+      this.state.entries = this.retained([entry, ...this.state.entries]);
+      this.sync?.copied(entry);
+    }
     void this.persist().catch(() => {});
     this.publish();
     return entry;
@@ -466,7 +573,7 @@ export class ClipboardHistoryPanel {
     this.recordImage(png);
   }
 
-  private recordImage(png: Buffer, previewTitle?: string): ClipboardEntry | null {
+  private recordImage(png: Buffer, previewTitle?: string, info?: ClipInfo): ClipboardEntry | null {
     if (this.quitting) return null;
     const image = nativeImage.createFromBuffer(png);
     if (image.isEmpty()) return null;
@@ -489,12 +596,13 @@ export class ClipboardHistoryPanel {
       sourceAppName: 'Lasso',
       sourceAppIcon: applicationIcon('local.mac-ai-prompt'),
       createdAt: Date.now(),
-      favorite: false
+      favorite: false,
+      ...info
     };
     return this.pushEntry(entry, png, { fileName: thumbName, bytes: thumbBytes });
   }
 
-  recordText(text: string): ClipboardEntry | null {
+  recordText(text: string, info?: ClipInfo): ClipboardEntry | null {
     if (this.quitting || !text.trim()) return null;
     const entry: ClipboardEntry = {
       id: randomUUID(),
@@ -507,7 +615,8 @@ export class ClipboardHistoryPanel {
       sourceAppName: 'Lasso',
       sourceAppIcon: applicationIcon('local.mac-ai-prompt'),
       createdAt: Date.now(),
-      favorite: false
+      favorite: false,
+      ...info
     };
     return this.pushEntry(entry);
   }
@@ -614,7 +723,9 @@ export class ClipboardHistoryPanel {
         return { error: null };
       }
       if (req.action === 'clear-all') {
+        const removed = this.state.entries.filter(e => !e.favorite);
         this.state.entries = this.state.entries.filter(e => e.favorite);
+        this.sync?.reconcileKeys(removed);
         const saved = this.persist();
         this.publish();
         await saved;
@@ -622,7 +733,10 @@ export class ClipboardHistoryPanel {
       }
       const entry = this.state.entries.find(item => item.id === req.id);
       if (!entry) throw Error('剪贴板条目不存在');
-      if (req.action === 'copy' || req.action === 'paste' || req.action === 'paste-plain') {
+      if (req.action === 'send-peer') {
+        if (!this.sync) throw Error('未启用局域网同步');
+        await this.sync.manual(entry, req.peerId);
+      } else if (req.action === 'copy' || req.action === 'paste' || req.action === 'paste-plain') {
         if ((req.action === 'paste' || req.action === 'paste-plain') && !this.targetPid) throw Error('没有可回贴的原应用');
         if (req.action === 'paste-plain') {
           ++this.writing;
@@ -638,11 +752,13 @@ export class ClipboardHistoryPanel {
       } else if (req.action === 'toggle-fav') {
         entry.favorite = !entry.favorite;
         this.state.entries = this.retained(this.state.entries);
+        this.sync?.reconcileKeys([entry]);
         const saved = this.persist();
         this.publish();
         await saved;
       } else if (req.action === 'delete') {
         this.state.entries = this.state.entries.filter(item => item.id !== entry.id);
+        this.sync?.reconcileKeys([entry]);
         const saved = this.persist();
         this.publish();
         await saved;

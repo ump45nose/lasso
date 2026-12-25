@@ -30,6 +30,8 @@
 .pin-preset-mi span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; text-align: left; }
 .pin-preset-mi small { margin-left: auto; font-size: 11px; color: rgba(250, 249, 245, 0.5); }
 .pin-preset-mi:hover small { color: #FFFFFF; }
+.pin-peer-head { font-size: 11px; color: rgba(250, 249, 245, 0.5); padding: 5px 9px 2px; }
+.pin-peer-sep { height: 1px; background: rgba(250, 249, 245, 0.12); margin: 4px 6px; }
 .pin-option-row { display: flex; flex-wrap: wrap; gap: 1px; }
 .pin-control { display: flex; align-items: center; gap: 7px; padding: 3px 6px; min-height: 28px; font-size: 12px; }
 .pin-control > span:first-child { min-width: 36px; flex-shrink: 0; }

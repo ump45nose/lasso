@@ -42,6 +42,8 @@ import {
   normalizeSuiteSettings
 } from './settings';
 import { normalizeTranslationSettings, type ApiConnectionInput, type TranslationSettings } from '../shared/media';
+import { LanSyncService } from './lan-sync';
+import type { LanSyncPreferences, LanSyncResult } from '../shared/lan-sync';
 import { WebDavSyncService } from './sync-webdav';
 import type { WebDavConfigInput, WebDavSyncDirection } from '../shared/history-sync';
 import { fontExtensions, importFont, registerFontScheme, removeFont, serveFonts, validateFonts } from './fonts';
@@ -132,6 +134,7 @@ let recording: RecordingManager | undefined;
 let recordingPanel: RecordingPanel;
 let actionShortcuts: ActionShortcuts;
 let webdav: WebDavSyncService;
+let lanSync: LanSyncService;
 let media: MediaWindow;
 let intelligence: IntelligenceService;
 let voiceAssistant: VoiceAssistant | undefined;
@@ -826,14 +829,14 @@ function persistSettings(next: Settings) {
   nativeTheme.themeSource = next.themeMode === 'system' ? 'system' : 'light';
   writeSettings(settingsPath, next);
   state.settings = next;
-  if (changed) webdav?.scheduleAutoSync();
+  if (changed) { webdav?.scheduleAutoSync(); lanSync?.configChanged(); }
 }
 
 function persistPresets(next: Preset[]) {
   const changed = JSON.stringify(next) !== JSON.stringify(state.presets);
   writePresets(presetsPath, next, media.service.connections());
   state.presets = next;
-  if (changed) webdav?.scheduleAutoSync();
+  if (changed) { webdav?.scheduleAutoSync(); lanSync?.configChanged(); }
   tasks.warmPreferred();
   publish();
 }
@@ -1352,6 +1355,22 @@ function installIPC() {
       nativeDialogs--;
     }
   });
+  const lanAction = async (event: IpcMainInvokeEvent, run: () => void | Promise<void>): Promise<LanSyncResult> => {
+    assertLocal(event);
+    try {
+      await run();
+      return { snapshot: lanSync.snapshot(), error: null };
+    } catch (error) {
+      return { snapshot: lanSync.snapshot(), error: (error as Error).message };
+    }
+  };
+  ipcMain.handle('lan:snapshot', event => { assertLocal(event); return lanSync.snapshot(); });
+  ipcMain.handle('lan:prefs', (event, patch: Partial<LanSyncPreferences>) => lanAction(event, () => lanSync.savePrefs(patch)));
+  ipcMain.handle('lan:connect', (event, address: string) => lanAction(event, () => lanSync.connectAddress(address)));
+  ipcMain.handle('lan:pair', (event, id: string) => lanAction(event, () => lanSync.startPairing(id)));
+  ipcMain.handle('lan:respond', (event, id: string, accept: boolean) => lanAction(event, () => lanSync.respondPairing(id, accept)));
+  ipcMain.handle('lan:remove', (event, id: string) => lanAction(event, () => lanSync.removePeer(id)));
+  ipcMain.handle('lan:refresh-mobile', event => lanAction(event, () => lanSync.refreshMobileToken()));
   ipcMain.handle('shell:webdav-config', event => {
     assertLocal(event);
     return webdav.config();
@@ -2136,6 +2155,8 @@ async function boot() {
       fastText: triggerFastText,
       noteText: text => appendNoteText(text, '截图 OCR'),
       presets: editorPresetList,
+      onlinePeers: () => lanSync?.onlinePeers() ?? [],
+      sendImage: (bytes, pin, peerId) => lanSync.sendImage(bytes, pin, peerId),
       onStartRecording: async bounds => {
         await recordingPanel.show();
         if (bounds) {
@@ -2191,6 +2212,39 @@ async function boot() {
     writePresets: persistPresets
   });
   webdav.scheduleAutoSync();
+
+  let previousPeers = '[]';
+  const decodeLanImage = (bytes: Buffer) => {
+    const image = nativeImage.createFromBuffer(bytes);
+    if (image.isEmpty()) throw Error('无法打开收到的图片');
+    return image;
+  };
+  lanSync = new LanSyncService({
+    root: app.getPath('userData'), downloads: app.getPath('downloads'), notes: resolveNotesFolder(),
+    history: island.clipboardHistory, config: webdav,
+    discovery: (globalThis as { uiShotsNode?: unknown }).uiShotsNode ? false : undefined,
+    pin: bytes => pinImage(decodeLanImage(bytes)),
+    normalizeImage: bytes => decodeLanImage(bytes).toPNG(),
+    refreshNotes: () => island.notes.refreshFromSync(),
+    toast: (text, badge = '局域网') => island.toast(text, badge),
+    publish: snapshot => {
+      if (quitting) return;
+      for (const win of [liveWin(), settingsWindow?.window]) {
+        if (win && !win.isDestroyed()) win.webContents.send('lan:changed', snapshot);
+      }
+      const peers = lanSync.onlinePeers();
+      const key = JSON.stringify(peers);
+      if (key !== previousPeers) {
+        previousPeers = key;
+        island.clipboardHistory.setOnlinePeers(peers);
+        island.finder.setOnlinePeers(peers);
+        screenshots.peersChanged();
+      }
+    }
+  });
+  island.notes.onNotesChanged = () => lanSync.notesChanged();
+  island.finder.sendToPeer = (paths, id) => lanSync.sendFiles(paths, id);
+  void lanSync.start().catch(error => island.toast(error.message, '局域网', 'error'));
 
   voiceAssistant = new VoiceAssistant({
     secretBox: createLocalSecrets(app.getPath('userData')),
@@ -2306,6 +2360,7 @@ else {
     recordingShutdown = Promise.all([
       recording?.dispose().catch(error => console.error('[recording] 退出保存失败', error)),
       screenshots?.history.close(),
+      lanSync?.dispose(),
       island?.clipboardHistory.flush()
     ]).then(() => {}).finally(() => {
       screenshots?.dispose();

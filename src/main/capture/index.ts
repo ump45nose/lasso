@@ -423,9 +423,10 @@ export class CaptureManager {
   }
   /** State notifications carry metadata; immutable pixels are read once by frame reference. */
   private editorState(){
-    if(this.state)Object.assign(this.state,editorSettings(this.settings(),this.appearance(),this.external.presets?.()),{regionPresets:this.settings().regionPresets});
+    if(this.state)Object.assign(this.state,editorSettings(this.settings(),this.appearance(),this.external.presets?.()),{onlinePeers:this.external.onlinePeers?.(),regionPresets:this.settings().regionPresets});
     return this.state;
   }
+  peersChanged(){this.pins.peersChanged();if(!this.suspended)this.publish();}
   private publish(){if(this.state&&this.win&&!this.win.isDestroyed())this.win.webContents.send('screenshot:changed',this.editorState());}
   private saveAnnotationMemory(memory:AnnotationStyleMemory){
     validateAnnotationMemory(memory);
@@ -931,7 +932,11 @@ export class CaptureManager {
         else image=(await this.originalImage()).crop(crop);
       }else image=contentImage(result?.image??flattened,mode,this.state?.pixelScale);
       this.acceptVersion(id,frame.revision);
-      if(action==='image')await this.receive(image,typeof presetId==='string'&&presetId?presetId:undefined);
+      if(action==='send-peer'||action==='pin-peer'){
+        if(!this.external.sendImage)throw Error('局域网同步未启用');
+        await this.external.sendImage(image.toPNG(),action==='pin-peer',presetId);
+      }
+      else if(action==='image')await this.receive(image,typeof presetId==='string'&&presetId?presetId:undefined);
       else if(action==='pin'){
         if(this.state?.pinId&&!this.pins.contains(this.state.pinId)){
           this.state.pinId=undefined;this.editorKey=null;this.publish();

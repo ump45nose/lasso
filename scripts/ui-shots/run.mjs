@@ -1015,6 +1015,41 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
       await ready(clipWin, `(() => { const img = document.querySelector('.sw-clip-img'); return Boolean(img && img.src.startsWith('lasso-clip://') && img.complete && img.naturalWidth > 0); })()`);
       await wait(150);
       names.push(await save(clipWin, 'v4-b5-clipboard-image'));
+
+      const clipLanPayload = {
+        ...clipPayload,
+        onlinePeers: [{ deviceId: 'peer-air', deviceName: 'MacBook Air' }],
+        entries: clipPayload.entries.map((entry, idx) =>
+          idx === 0 ? { ...entry, originDeviceId: 'peer-air', originDeviceName: 'MacBook Air' } : entry
+        )
+      };
+      clipWin.webContents.send('clipboard-history:changed', clipLanPayload);
+      await wait(250);
+      await page(clipWin, `document.querySelectorAll('.sw-crow')[0]?.click()`);
+      await wait(200);
+      const clipLanOk = await page(
+        clipWin,
+        `(() => {
+          const originRow = document.querySelector('.sw-crow-origin')?.textContent?.trim() || '';
+          const metaText = document.querySelector('.sw-clip-meta')?.textContent || '';
+          const sendBtn = document.querySelector('.sw-send-peer-btn');
+          const foot = document.querySelector('.sw-clip-foot');
+          const hints = document.querySelector('.sw-foot-hints');
+          const fr = foot?.getBoundingClientRect();
+          const toolsRect = document.querySelector('.sw-foot-tools')?.getBoundingClientRect();
+          return (
+            originRow.includes('MacBook Air') &&
+            metaText.includes('MacBook Air') &&
+            Boolean(sendBtn && sendBtn.textContent.includes('发到 MacBook Air') && !sendBtn.disabled) &&
+            Boolean(hints && hints.scrollWidth <= hints.clientWidth + 1) &&
+            document.documentElement.scrollWidth <= innerWidth &&
+            Boolean(fr && toolsRect && toolsRect.right <= fr.right + 1)
+          );
+        })()`
+      );
+      if (!clipLanOk) throw Error('v4-b5-clipboard-lan-peer: missing origin badge, send button, or overflowed');
+      names.push(await save(clipWin, 'v4-b5-clipboard-lan-peer'));
+      clipWin.webContents.send('clipboard-history:changed', clipPayload);
       clipWin.hide();
 
       // B6 EdgeNotes: formatted content stays editable, including when the window loses focus.
@@ -1945,6 +1980,119 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
           );
           if (!gesturesOK) throw Error('B9 shortcuts pane missing trackpad gesture group or formatted labels');
           names.push(await save(sw, 'v4-b9-8b-shortcuts-gestures'));
+
+          const baseLanSnap = await page(sw, `window.desktop.lanSyncSnapshot()`);
+          await page(
+            sw,
+            `[...document.querySelectorAll('.l-set-subnav button')].find(b => b.textContent.trim() === '跨设备与同步')?.click()`
+          );
+          await wait(300);
+          const lanQrSvg =
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 41 41" shape-rendering="crispEdges"><path fill="white" d="M0 0h41v41H0z"/><path d="M4 4h1v1h-1zM5 4h1v1h-1zM6 4h1v1h-1zM7 4h1v1h-1zM8 4h1v1h-1zM9 4h1v1h-1zM10 4h1v1h-1zM13 4h1v1h-1zM16 4h1v1h-1zM18 4h1v1h-1zM19 4h1v1h-1zM22 4h1v1h-1zM23 4h1v1h-1zM25 4h1v1h-1zM26 4h1v1h-1zM27 4h1v1h-1zM30 4h1v1h-1zM31 4h1v1h-1zM32 4h1v1h-1zM33 4h1v1h-1zM34 4h1v1h-1zM35 4h1v1h-1zM36 4h1v1h-1zM4 5h1v1h-1zM10 5h1v1h-1zM14 5h1v1h-1zM15 5h1v1h-1zM16 5h1v1h-1zM17 5h1v1h-1zM19 5h1v1h-1zM23 5h1v1h-1zM26 5h1v1h-1zM27 5h1v1h-1zM28 5h1v1h-1zM30 5h1v1h-1zM36 5h1v1h-1zM4 6h1v1h-1zM6 6h1v1h-1zM7 6h1v1h-1zM8 6h1v1h-1zM10 6h1v1h-1zM12 6h1v1h-1zM13 6h1v1h-1zM14 6h1v1h-1zM16 6h1v1h-1zM20 6h1v1h-1zM22 6h1v1h-1zM24 6h1v1h-1zM30 6h1v1h-1zM32 6h1v1h-1zM33 6h1v1h-1zM34 6h1v1h-1zM36 6h1v1h-1zM4 7h1v1h-1zM6 7h1v1h-1zM7 7h1v1h-1zM8 7h1v1h-1zM10 7h1v1h-1zM13 7h1v1h-1zM14 7h1v1h-1zM15 7h1v1h-1zM18 7h1v1h-1zM19 7h1v1h-1zM20 7h1v1h-1zM23 7h1v1h-1zM24 7h1v1h-1zM26 7h1v1h-1zM30 7h1v1h-1zM32 7h1v1h-1zM33 7h1v1h-1zM34 7h1v1h-1zM36 7h1v1h-1zM4 8h1v1h-1zM6 8h1v1h-1zM7 8h1v1h-1zM8 8h1v1h-1zM10 8h1v1h-1zM14 8h1v1h-1zM18 8h1v1h-1zM19 8h1v1h-1zM20 8h1v1h-1zM23 8h1v1h-1zM24 8h1v1h-1zM26 8h1v1h-1zM27 8h1v1h-1zM30 8h1v1h-1zM32 8h1v1h-1zM33 8h1v1h-1zM34 8h1v1h-1zM36 8h1v1h-1zM4 9h1v1h-1zM10 9h1v1h-1zM13 9h1v1h-1zM19 9h1v1h-1zM20 9h1v1h-1zM22 9h1v1h-1zM23 9h1v1h-1zM24 9h1v1h-1zM27 9h1v1h-1zM28 9h1v1h-1zM30 9h1v1h-1zM36 9h1v1h-1zM4 10h1v1h-1zM5 10h1v1h-1zM6 10h1v1h-1zM7 10h1v1h-1zM8 10h1v1h-1zM9 10h1v1h-1zM10 10h1v1h-1zM12 10h1v1h-1zM14 10h1v1h-1zM16 10h1v1h-1zM18 10h1v1h-1zM20 10h1v1h-1zM22 10h1v1h-1zM24 10h1v1h-1zM26 10h1v1h-1zM28 10h1v1h-1zM30 10h1v1h-1zM31 10h1v1h-1zM32 10h1v1h-1zM33 10h1v1h-1zM34 10h1v1h-1zM35 10h1v1h-1zM36 10h1v1h-1zM12 11h1v1h-1zM13 11h1v1h-1zM14 11h1v1h-1zM16 11h1v1h-1zM17 11h1v1h-1zM19 11h1v1h-1zM21 11h1v1h-1zM22 11h1v1h-1zM23 11h1v1h-1zM24 11h1v1h-1zM25 11h1v1h-1zM28 11h1v1h-1zM4 12h1v1h-1zM5 12h1v1h-1zM6 12h1v1h-1zM8 12h1v1h-1zM9 12h1v1h-1zM10 12h1v1h-1zM11 12h1v1h-1zM12 12h1v1h-1zM14 12h1v1h-1zM15 12h1v1h-1zM17 12h1v1h-1zM18 12h1v1h-1zM19 12h1v1h-1zM21 12h1v1h-1zM22 12h1v1h-1zM24 12h1v1h-1zM25 12h1v1h-1zM27 12h1v1h-1zM28 12h1v1h-1zM29 12h1v1h-1zM30 12h1v1h-1zM34 12h1v1h-1zM6 13h1v1h-1zM14 13h1v1h-1zM15 13h1v1h-1zM17 13h1v1h-1zM18 13h1v1h-1zM21 13h1v1h-1zM22 13h1v1h-1zM24 13h1v1h-1zM30 13h1v1h-1zM31 13h1v1h-1zM33 13h1v1h-1zM34 13h1v1h-1zM36 13h1v1h-1zM5 14h1v1h-1zM8 14h1v1h-1zM9 14h1v1h-1zM10 14h1v1h-1zM13 14h1v1h-1zM17 14h1v1h-1zM18 14h1v1h-1zM20 14h1v1h-1zM21 14h1v1h-1zM22 14h1v1h-1zM26 14h1v1h-1zM30 14h1v1h-1zM36 14h1v1h-1zM5 15h1v1h-1zM8 15h1v1h-1zM9 15h1v1h-1zM11 15h1v1h-1zM15 15h1v1h-1zM17 15h1v1h-1zM18 15h1v1h-1zM20 15h1v1h-1zM21 15h1v1h-1zM22 15h1v1h-1zM23 15h1v1h-1zM25 15h1v1h-1zM26 15h1v1h-1zM27 15h1v1h-1zM28 15h1v1h-1zM32 15h1v1h-1zM33 15h1v1h-1zM35 15h1v1h-1zM5 16h1v1h-1zM8 16h1v1h-1zM9 16h1v1h-1zM10 16h1v1h-1zM16 16h1v1h-1zM17 16h1v1h-1zM18 16h1v1h-1zM20 16h1v1h-1zM21 16h1v1h-1zM25 16h1v1h-1zM30 16h1v1h-1zM36 16h1v1h-1zM4 17h1v1h-1zM5 17h1v1h-1zM6 17h1v1h-1zM9 17h1v1h-1zM15 17h1v1h-1zM16 17h1v1h-1zM17 17h1v1h-1zM18 17h1v1h-1zM20 17h1v1h-1zM21 17h1v1h-1zM29 17h1v1h-1zM30 17h1v1h-1zM31 17h1v1h-1zM34 17h1v1h-1zM36 17h1v1h-1zM5 18h1v1h-1zM9 18h1v1h-1zM10 18h1v1h-1zM11 18h1v1h-1zM14 18h1v1h-1zM15 18h1v1h-1zM16 18h1v1h-1zM20 18h1v1h-1zM29 18h1v1h-1zM32 18h1v1h-1zM33 18h1v1h-1zM35 18h1v1h-1zM36 18h1v1h-1zM4 19h1v1h-1zM5 19h1v1h-1zM6 19h1v1h-1zM7 19h1v1h-1zM8 19h1v1h-1zM11 19h1v1h-1zM16 19h1v1h-1zM17 19h1v1h-1zM21 19h1v1h-1zM23 19h1v1h-1zM25 19h1v1h-1zM29 19h1v1h-1zM30 19h1v1h-1zM31 19h1v1h-1zM32 19h1v1h-1zM33 19h1v1h-1zM35 19h1v1h-1zM4 20h1v1h-1zM7 20h1v1h-1zM8 20h1v1h-1zM10 20h1v1h-1zM11 20h1v1h-1zM12 20h1v1h-1zM14 20h1v1h-1zM15 20h1v1h-1zM17 20h1v1h-1zM21 20h1v1h-1zM22 20h1v1h-1zM23 20h1v1h-1zM25 20h1v1h-1zM30 20h1v1h-1zM31 20h1v1h-1zM35 20h1v1h-1zM36 20h1v1h-1zM5 21h1v1h-1zM7 21h1v1h-1zM8 21h1v1h-1zM9 21h1v1h-1zM12 21h1v1h-1zM14 21h1v1h-1zM15 21h1v1h-1zM17 21h1v1h-1zM21 21h1v1h-1zM22 21h1v1h-1zM25 21h1v1h-1zM30 21h1v1h-1zM31 21h1v1h-1zM34 21h1v1h-1zM36 21h1v1h-1zM4 22h1v1h-1zM9 22h1v1h-1zM10 22h1v1h-1zM11 22h1v1h-1zM17 22h1v1h-1zM18 22h1v1h-1zM28 22h1v1h-1zM30 22h1v1h-1zM33 22h1v1h-1zM35 22h1v1h-1zM36 22h1v1h-1zM4 23h1v1h-1zM5 23h1v1h-1zM6 23h1v1h-1zM9 23h1v1h-1zM11 23h1v1h-1zM12 23h1v1h-1zM13 23h1v1h-1zM15 23h1v1h-1zM17 23h1v1h-1zM18 23h1v1h-1zM19 23h1v1h-1zM20 23h1v1h-1zM21 23h1v1h-1zM22 23h1v1h-1zM25 23h1v1h-1zM26 23h1v1h-1zM33 23h1v1h-1zM35 23h1v1h-1zM6 24h1v1h-1zM9 24h1v1h-1zM10 24h1v1h-1zM11 24h1v1h-1zM16 24h1v1h-1zM17 24h1v1h-1zM20 24h1v1h-1zM21 24h1v1h-1zM22 24h1v1h-1zM24 24h1v1h-1zM25 24h1v1h-1zM26 24h1v1h-1zM30 24h1v1h-1zM31 24h1v1h-1zM33 24h1v1h-1zM35 24h1v1h-1zM36 24h1v1h-1zM6 25h1v1h-1zM8 25h1v1h-1zM9 25h1v1h-1zM11 25h1v1h-1zM14 25h1v1h-1zM15 25h1v1h-1zM16 25h1v1h-1zM17 25h1v1h-1zM20 25h1v1h-1zM21 25h1v1h-1zM22 25h1v1h-1zM24 25h1v1h-1zM30 25h1v1h-1zM31 25h1v1h-1zM33 25h1v1h-1zM36 25h1v1h-1zM4 26h1v1h-1zM6 26h1v1h-1zM7 26h1v1h-1zM9 26h1v1h-1zM10 26h1v1h-1zM11 26h1v1h-1zM12 26h1v1h-1zM13 26h1v1h-1zM14 26h1v1h-1zM15 26h1v1h-1zM16 26h1v1h-1zM20 26h1v1h-1zM21 26h1v1h-1zM24 26h1v1h-1zM25 26h1v1h-1zM31 26h1v1h-1zM32 26h1v1h-1zM33 26h1v1h-1zM34 26h1v1h-1zM35 26h1v1h-1zM36 26h1v1h-1zM5 27h1v1h-1zM6 27h1v1h-1zM7 27h1v1h-1zM11 27h1v1h-1zM12 27h1v1h-1zM16 27h1v1h-1zM17 27h1v1h-1zM19 27h1v1h-1zM20 27h1v1h-1zM21 27h1v1h-1zM25 27h1v1h-1zM26 27h1v1h-1zM27 27h1v1h-1zM29 27h1v1h-1zM31 27h1v1h-1zM33 27h1v1h-1zM35 27h1v1h-1zM4 28h1v1h-1zM6 28h1v1h-1zM7 28h1v1h-1zM8 28h1v1h-1zM9 28h1v1h-1zM10 28h1v1h-1zM14 28h1v1h-1zM15 28h1v1h-1zM18 28h1v1h-1zM21 28h1v1h-1zM25 28h1v1h-1zM26 28h1v1h-1zM28 28h1v1h-1zM29 28h1v1h-1zM30 28h1v1h-1zM31 28h1v1h-1zM32 28h1v1h-1zM33 28h1v1h-1zM12 29h1v1h-1zM13 29h1v1h-1zM15 29h1v1h-1zM21 29h1v1h-1zM26 29h1v1h-1zM28 29h1v1h-1zM32 29h1v1h-1zM33 29h1v1h-1zM34 29h1v1h-1zM35 29h1v1h-1zM36 29h1v1h-1zM4 30h1v1h-1zM5 30h1v1h-1zM6 30h1v1h-1zM7 30h1v1h-1zM8 30h1v1h-1zM9 30h1v1h-1zM10 30h1v1h-1zM12 30h1v1h-1zM13 30h1v1h-1zM17 30h1v1h-1zM20 30h1v1h-1zM22 30h1v1h-1zM24 30h1v1h-1zM26 30h1v1h-1zM27 30h1v1h-1zM28 30h1v1h-1zM30 30h1v1h-1zM32 30h1v1h-1zM33 30h1v1h-1zM34 30h1v1h-1zM35 30h1v1h-1zM36 30h1v1h-1zM4 31h1v1h-1zM10 31h1v1h-1zM12 31h1v1h-1zM14 31h1v1h-1zM15 31h1v1h-1zM19 31h1v1h-1zM21 31h1v1h-1zM22 31h1v1h-1zM24 31h1v1h-1zM25 31h1v1h-1zM27 31h1v1h-1zM28 31h1v1h-1zM32 31h1v1h-1zM33 31h1v1h-1zM4 32h1v1h-1zM6 32h1v1h-1zM7 32h1v1h-1zM8 32h1v1h-1zM10 32h1v1h-1zM12 32h1v1h-1zM13 32h1v1h-1zM16 32h1v1h-1zM19 32h1v1h-1zM21 32h1v1h-1zM22 32h1v1h-1zM24 32h1v1h-1zM25 32h1v1h-1zM28 32h1v1h-1zM29 32h1v1h-1zM30 32h1v1h-1zM31 32h1v1h-1zM32 32h1v1h-1zM33 32h1v1h-1zM36 32h1v1h-1zM4 33h1v1h-1zM6 33h1v1h-1zM7 33h1v1h-1zM8 33h1v1h-1zM10 33h1v1h-1zM13 33h1v1h-1zM14 33h1v1h-1zM15 33h1v1h-1zM16 33h1v1h-1zM17 33h1v1h-1zM21 33h1v1h-1zM22 33h1v1h-1zM24 33h1v1h-1zM25 33h1v1h-1zM29 33h1v1h-1zM32 33h1v1h-1zM33 33h1v1h-1zM35 33h1v1h-1zM4 34h1v1h-1zM6 34h1v1h-1zM7 34h1v1h-1zM8 34h1v1h-1zM10 34h1v1h-1zM12 34h1v1h-1zM13 34h1v1h-1zM14 34h1v1h-1zM15 34h1v1h-1zM16 34h1v1h-1zM18 34h1v1h-1zM22 34h1v1h-1zM24 34h1v1h-1zM26 34h1v1h-1zM27 34h1v1h-1zM28 34h1v1h-1zM29 34h1v1h-1zM32 34h1v1h-1zM35 34h1v1h-1zM36 34h1v1h-1zM4 35h1v1h-1zM10 35h1v1h-1zM12 35h1v1h-1zM13 35h1v1h-1zM14 35h1v1h-1zM16 35h1v1h-1zM17 35h1v1h-1zM18 35h1v1h-1zM21 35h1v1h-1zM22 35h1v1h-1zM23 35h1v1h-1zM24 35h1v1h-1zM25 35h1v1h-1zM26 35h1v1h-1zM28 35h1v1h-1zM29 35h1v1h-1zM30 35h1v1h-1zM31 35h1v1h-1zM32 35h1v1h-1zM33 35h1v1h-1zM35 35h1v1h-1zM4 36h1v1h-1zM5 36h1v1h-1zM6 36h1v1h-1zM7 36h1v1h-1zM8 36h1v1h-1zM9 36h1v1h-1zM10 36h1v1h-1zM12 36h1v1h-1zM13 36h1v1h-1zM14 36h1v1h-1zM15 36h1v1h-1zM18 36h1v1h-1zM20 36h1v1h-1zM21 36h1v1h-1zM25 36h1v1h-1zM26 36h1v1h-1zM28 36h1v1h-1zM31 36h1v1h-1zM35 36h1v1h-1zM36 36h1v1h-1z"/></svg>';
+          sw.setSize(760, 1060);
+          sw.webContents.send('lan:changed', {
+            selfDeviceId: baseLanSnap?.selfDeviceId || 'self-mac-pro',
+            fingerprintShort: baseLanSnap?.fingerprintShort || 'A4:19:7C:0E:55:B2',
+            listeningPort: 51234,
+            prefs: {
+              enabled: true,
+              deviceName: 'MacBook Pro · 工作室',
+              recentLimit: 30,
+              autoWriteClipboard: true,
+              syncClipboard: true,
+              syncNotes: true,
+              syncPresets: false,
+              receiveDirectory: '/Users/demo/Downloads',
+              mobileWebEnabled: true
+            },
+            trustedPeers: [
+              {
+                deviceId: 'peer-air',
+                deviceName: 'MacBook Air',
+                fingerprint: 'B8:42:9D:10:6E:C1:3F:A9:77:01:22:33',
+                address: '192.168.1.22:51234',
+                pairedAt: Date.now() - 86400_000 * 3,
+                lastConnectedAt: Date.now() - 30_000,
+                connected: true
+              },
+              {
+                deviceId: 'peer-studio',
+                deviceName: 'Mac Studio',
+                fingerprint: 'C3:7F:1A:88:4B:D0:91:E2:44:55:66:77',
+                address: '192.168.1.35:51234',
+                pairedAt: Date.now() - 86400_000 * 12,
+                lastConnectedAt: Date.now() - 3600_000 * 5,
+                connected: false
+              }
+            ],
+            discoveredPeers: [
+              {
+                deviceId: 'peer-air',
+                deviceName: 'MacBook Air',
+                host: '192.168.1.22',
+                port: 51234,
+                paired: true,
+                connected: true,
+                lastSeenAt: Date.now()
+              },
+              {
+                deviceId: 'peer-mini',
+                deviceName: 'Mac mini',
+                host: '192.168.1.48',
+                port: 51234,
+                paired: false,
+                connected: false,
+                lastSeenAt: Date.now()
+              }
+            ],
+            activePairing: {
+              sessionId: 'pair-shot-1',
+              peerDeviceId: 'peer-mini',
+              peerDeviceName: 'Mac mini',
+              code: '482915',
+              direction: 'incoming',
+              expiresAt: Date.now() + 90_000
+            },
+            mobileWeb: {
+              enabled: true,
+              url: 'http://192.168.1.18:51235/mobile/8a4f2c91e0b73d56a1c84e2f90ab34cd',
+              qrSvg: lanQrSvg
+            },
+            lastError: null
+          });
+          await ready(sw, `(() => { const img = document.querySelector('.l-lan-qr-img'); return Boolean(img && img.src.startsWith('data:image/svg+xml;utf8,') && img.complete && img.naturalWidth > 0); })()`);
+          await page(sw, `(() => { const b = document.querySelector('.l-set-pane-body'); if (b) b.scrollTop = 0; })()`);
+          await wait(250);
+          const lanSyncOk = await page(
+            sw,
+            `(() => {
+              const txt = document.body.textContent || '';
+              return (
+                document.documentElement.scrollWidth <= innerWidth &&
+                txt.includes('482 915') &&
+                txt.includes('确认配对') &&
+                txt.includes('MacBook Air') &&
+                txt.includes('已连接') &&
+                txt.includes('Mac Studio') &&
+                txt.includes('离线') &&
+                txt.includes('Mac mini') &&
+                txt.includes('192.168.1.48:51234') &&
+                txt.includes('http://192.168.1.18:51235/mobile/8a4f2c91e0b73d56a1c84e2f90ab34cd')
+              );
+            })()`
+          );
+          if (!lanSyncOk) throw Error('v4-b9-8c-shortcuts-lan-sync: missing expected LAN sync cards or horizontal overflow');
+          names.push(await save(sw, 'v4-b9-8c-shortcuts-lan-sync'));
+          await page(sw, `document.querySelector('.l-lan-qr')?.scrollIntoView({ block: 'end' })`);
+          await wait(200);
+          names.push(await save(sw, 'v4-b9-8d-shortcuts-lan-sync-mobile'));
+          sw.setSize(760, 560);
+          if (baseLanSnap) sw.webContents.send('lan:changed', baseLanSnap);
+          await page(
+            sw,
+            `[...document.querySelectorAll('.l-set-subnav button')].find(b => b.textContent.trim() === '全局与局部快捷键')?.click()`
+          );
+          await wait(200);
         }
       }
 

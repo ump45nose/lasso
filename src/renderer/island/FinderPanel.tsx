@@ -17,6 +17,7 @@ import {
   ScanText,
   Scissors,
   Search,
+  Send,
   Sparkles,
   SquareTerminal,
   TextSelect,
@@ -65,7 +66,7 @@ export function FinderPanel() {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [moveFilter, setMoveFilter] = useState('');
   const [pathStyle, setPathStyle] = useState<'posix' | 'quoted' | 'filename'>('posix');
-  const [openMenu, setOpenMenu] = useState<'path' | 'editor' | 'terminal' | null>(null);
+  const [openMenu, setOpenMenu] = useState<'path' | 'editor' | 'terminal' | 'peer' | null>(null);
   const [menuHover, setMenuHover] = useState<string | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
   useAppearance(state?.fonts);
@@ -112,6 +113,7 @@ export function FinderPanel() {
   const repoTargets = filteredTargets.filter(t => t.kind === 'repo');
   const worktreeTargets = filteredTargets.filter(t => t.kind === 'worktree');
   const selCount = state.selection.length;
+  const onlinePeers = state.onlinePeers ?? [];
   const pathStyleLabel = PATH_STYLES.find(([id]) => id === pathStyle)?.[1] ?? 'POSIX';
 
   async function run(req: FinderActionReq) {
@@ -344,6 +346,70 @@ export function FinderPanel() {
               <Trash2 size={15} />
               <span>{confirmDelete ? `确认彻底删除 ${selCount} 项？` : '彻底删除'}</span>
             </button>
+
+            {selCount > 0 && onlinePeers.length > 0 && (
+              onlinePeers.length === 1 ? (
+                <div className="fp-act-wrap span-2">
+                  <button
+                    type="button"
+                    className="fp-act sk-wiggle"
+                    onClick={() => void run({ kind: 'send-to-peer', peerId: onlinePeers[0].deviceId })}
+                  >
+                    <Send size={15} />
+                    <span className="trunc">发送到 {onlinePeers[0].deviceName}</span>
+                    <span className="r">直传 {selCount} 项</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="fp-act-wrap span-2" onClick={e => e.stopPropagation()}>
+                  <button
+                    type="button"
+                    className="fp-act sk-wiggle"
+                    aria-expanded={openMenu === 'peer'}
+                    onClick={() => {
+                      setMenuHover(null);
+                      setOpenMenu(m => (m === 'peer' ? null : 'peer'));
+                    }}
+                  >
+                    <Send size={15} />
+                    <span className="trunc">发送到在线设备</span>
+                    <span className={'r' + (openMenu === 'peer' ? ' open' : '')}>
+                      {onlinePeers.length} 台
+                      <ChevronDown size={11} className="fp-caret" />
+                    </span>
+                  </button>
+                  <AnimatePresence>
+                    {openMenu === 'peer' && (
+                      <LayoutGroup id="fp-peer-menu">
+                        <motion.div
+                          key="peer-menu"
+                          className="fp-pop-menu"
+                          role="menu"
+                          aria-label="选择目标设备"
+                          style={{ transformOrigin: 'top right' }}
+                          {...dropdown()}
+                          onPointerLeave={() => setMenuHover(null)}
+                        >
+                          {onlinePeers.map(peer => (
+                            <button
+                              key={peer.deviceId}
+                              type="button"
+                              role="menuitem"
+                              className={'fp-pop-mi' + (menuHover === peer.deviceId ? ' on' : '')}
+                              onPointerEnter={() => setMenuHover(peer.deviceId)}
+                              onClick={() => void run({ kind: 'send-to-peer', peerId: peer.deviceId })}
+                            >
+                              {menuHover === peer.deviceId && <Glide id="fp-pop-row" className="fp-pop-glide" />}
+                              <span className="fp-pop-lbl">{peer.deviceName}</span>
+                            </button>
+                          ))}
+                        </motion.div>
+                      </LayoutGroup>
+                    )}
+                  </AnimatePresence>
+                </div>
+              )
+            )}
           </div>
         </section>
 

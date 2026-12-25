@@ -1,3 +1,4 @@
+import type { LanPeerTarget } from '../../shared/lan-sync';
 import { clipboard, ipcMain, shell, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron';
 import type { CaptureFrame, CaptureRect, EditorPresetSummary, OCRRequest, OCRResult, ScreenshotAPI } from '../../shared/capture';
 import type { Settings } from '../../shared/contracts';
@@ -26,6 +27,8 @@ export interface EditorSession {
   recognized?(result: OCRResult): void;
 }
 export interface EditorExternal {
+  onlinePeers?: () => LanPeerTarget[];
+  sendImage?: (bytes: Buffer, pin: boolean, peerId?: string) => Promise<void>;
   fastText?: (text: string, bounds?: CaptureRect) => Promise<void> | void;
   noteText?: (text: string) => Promise<void> | void;
   presets?: () => EditorPresetSummary[];

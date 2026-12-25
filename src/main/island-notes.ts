@@ -307,6 +307,7 @@ export class EdgeNotes {
       let file = `${id}.md`;
       for (let suffix = 2; existsSync(join(this.state.notesDir, file)); suffix++) file = `${id}-${suffix}.md`;
       writeFileSync(join(this.state.notesDir, file), `# ${title?.trim().replace(/\.md$/i, '') || file.slice(0, -3)}\n\n`, { encoding: 'utf8', flag: 'wx' });
+      this.onNotesChanged?.();
       this.state.activeFile = file;
       this.reload();
       this.publish();
@@ -337,6 +338,7 @@ export class EdgeNotes {
       }
       try {
         renameSync(sourcePath, targetPath);
+        this.onNotesChanged?.();
       } catch (error) {
         return { error: error instanceof Error ? error.message : '重命名失败' };
       }
@@ -360,6 +362,7 @@ export class EdgeNotes {
       if (!file) throw new Error('便签不存在');
       if (file === SCRATCHPAD) throw new Error('不能删除 Scratchpad.md');
       unlinkSync(join(this.state.notesDir, file));
+      this.onNotesChanged?.();
       if (this.saveErrors.delete(file)) this.deps.onDraftStatus();
       this.drafts.delete(file);
       if (this.state.activeFile === file) this.state.activeFile = SCRATCHPAD;
@@ -450,6 +453,7 @@ export class EdgeNotes {
       check(event);
       if (!payload || !(payload.bytes instanceof Uint8Array)) throw new Error('图片数据无效');
       const saved = saveImageBufferToAssets(this.state.notesDir, payload.bytes);
+      this.onNotesChanged?.();
       return { relativePath: saved.relativePath };
     });
     ipcMain.handle('notes:paste-clipboard-image', async event => {
@@ -457,6 +461,7 @@ export class EdgeNotes {
       const bytes = await readClipboardImagePayload();
       if (!bytes) return null;
       const saved = saveImageBufferToAssets(this.state.notesDir, bytes);
+      this.onNotesChanged?.();
       return { relativePath: saved.relativePath };
     });
     ipcMain.handle('notes:copy-image', async (event, src: string) => {
@@ -653,6 +658,7 @@ export class EdgeNotes {
   appendScratchpadImage(imagePath: string, alt = '', sourceApp?: string) {
     if (!existsSync(imagePath)) throw new Error('图片文件不存在');
     const saved = saveImageBufferToAssets(this.state.notesDir, readFileSync(imagePath));
+    this.onNotesChanged?.();
     const safeAlt = alt.replace(/[\[\]\r\n]/g, ' ').trim();
     this.appendScratchpad(`![${safeAlt}](${saved.relativePath})`, sourceApp);
   }
@@ -680,6 +686,7 @@ export class EdgeNotes {
     if (this.state.activeFile === file) this.state.content = content;
     try {
       writeFileAtomic(join(this.state.notesDir, file), content);
+      this.onNotesChanged?.();
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       const reason = code === 'ENOSPC' ? '磁盘空间不足' : code === 'EACCES' || code === 'EPERM' || code === 'EROFS' ? '这个位置没有写入权限' : code === 'ENOENT' ? '保存位置不存在' : '无法写入文件，请检查保存位置';
@@ -695,6 +702,15 @@ export class EdgeNotes {
     if (this.saveErrors.delete(file)) this.deps.onDraftStatus();
     this.publish(appendedExcerpt);
     this.idle.sync();
+  }
+
+  onNotesChanged?: () => void;
+
+  refreshFromSync() {
+    const previous = this.state.content;
+    this.reload();
+    if (this.state.activeFile === SCRATCHPAD && previous !== this.state.content) this.state.scratchpadRevision++;
+    this.publish(undefined, true);
   }
 
   private reload() {

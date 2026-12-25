@@ -24,6 +24,7 @@ import {
   Highlighter,
   Image as ImageIcon,
   Languages,
+  Laptop,
   Minus,
   MousePointer2,
   MoveUpRight,
@@ -36,6 +37,7 @@ import {
   RotateCw,
   ScanLine,
   ScanText,
+  Send,
   Sigma,
   Slash,
   Sparkles,
@@ -273,6 +275,7 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
   const [moreOpen, setMoreOpen] = useState(false);
   const [recognizeOpen, setRecognizeOpen] = useState(false);
   const [aiOpen, setAiOpen] = useState(false);
+  const [peerOpen, setPeerOpen] = useState(false);
   const [ocrAiOpen, setOcrAiOpen] = useState(false);
   const [ocrConfirm, setOcrConfirm] = useState<{ id: string; text: string } | null>(null);
   useEffect(() => { if (!ocrAiOpen) setOcrConfirm(null); }, [ocrAiOpen]);
@@ -588,6 +591,7 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
     setMoreOpen(false);
     setRecognizeOpen(false);
     setAiOpen(false);
+    setPeerOpen(false);
     setOcrAiOpen(false);
     setRegionPanelOpen(false);
   };
@@ -820,7 +824,7 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
         editor.applyCrop(next, false);
       } else if (e.key === 'Escape') {
         e.preventDefault();
-        if (moreOpen || recognizeOpen || aiOpen || formatOpen || ocrAiOpen || styleOpen || adjustOpen) {
+        if (moreOpen || recognizeOpen || aiOpen || peerOpen || formatOpen || ocrAiOpen || styleOpen || adjustOpen) {
           closeMenus();
           setStyleOpen(false);
           setAdjustOpen(false);
@@ -856,7 +860,7 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
       window.removeEventListener('compositionstart', compositionStart);
       window.removeEventListener('compositionend', compositionEnd);
     };
-  }, [tool, format, contentMode, ready, ratio, state.editorShortcuts, moreOpen, recognizeOpen, aiOpen, formatOpen, ocrAiOpen, styleOpen, adjustOpen]);
+  }, [tool, format, contentMode, ready, ratio, state.editorShortcuts, moreOpen, recognizeOpen, aiOpen, peerOpen, formatOpen, ocrAiOpen, styleOpen, adjustOpen]);
 
   const editor = engine.current;
   const activeCrop = preview || crop;
@@ -1213,6 +1217,7 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
   };
 
   const presets = state.presets ?? [];
+  const onlinePeers = state.onlinePeers ?? [];
   const chatPresets = presets.filter(p => p.kind !== 'image');
   const confirmedPreset = ocrConfirm?.text === selectedText ? chatPresets.find(p => p.id === ocrConfirm?.id) : undefined;
   const imagePresets = presets.filter(p => p.kind === 'image');
@@ -1325,7 +1330,7 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
       onContextMenu={e => {
         e.preventDefault();
         if (busy) return;
-        if (formatOpen || recognizeOpen || moreOpen || aiOpen || ocrAiOpen || adjustOpen || styleOpen) {
+        if (formatOpen || recognizeOpen || moreOpen || aiOpen || peerOpen || ocrAiOpen || adjustOpen || styleOpen) {
           closeMenus();
           setAdjustOpen(false);
           setStyleOpen(false);
@@ -1518,6 +1523,7 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
               setMoreOpen(false);
               setRecognizeOpen(false);
               setAiOpen(false);
+              setPeerOpen(false);
             }
             setRegionPanelOpen(open);
           }}
@@ -1715,7 +1721,7 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
           )}
 
           {/* Row 2: Output Actions */}
-          <div className={'ed-bar' + (recognizeOpen || formatOpen || aiOpen ? ' menu-open' : '')} role="toolbar" aria-label="输出">
+          <div className={'ed-bar' + (recognizeOpen || formatOpen || aiOpen || peerOpen ? ' menu-open' : '')} role="toolbar" aria-label="输出">
             {/* Primary solid clay CTA first: 复制, then 保存 / 贴图 */}
             <button type="button" className="ed-primary" disabled={!ready || busy} onClick={() => void output('copy')}>
               <Copy />
@@ -1802,6 +1808,78 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
             >
               <Pin />
             </button>
+
+            {onlinePeers.length > 0 && (
+              <div className="ed-menu-anchor">
+                <button
+                  type="button"
+                  className={'ed-text' + (peerOpen ? ' act' : '')}
+                  aria-label="发送到在线设备"
+                  aria-expanded={peerOpen}
+                  disabled={!ready || busy}
+                  onClick={() => {
+                    const next = !peerOpen;
+                    closeMenus();
+                    setPeerOpen(next);
+                  }}
+                >
+                  <Send />
+                  <span className="ed-peer-btn-lbl">{onlinePeers.length === 1 ? `发到 ${onlinePeers[0].deviceName}` : '发到设备'}</span>
+                  {peerOpen ? <ChevronUp /> : <ChevronDown />}
+                </button>
+                <AnimatePresence>
+                  {peerOpen && (
+                    <motion.div key="peer-menu" className="ed-ink-menu ed-peer-menu" role="menu" aria-label="发送到在线设备" {...dropdown(menuUp || up)}>
+                      {onlinePeers.length === 1 ? (
+                        <>
+                          <div className="ed-mh">{onlinePeers[0].deviceName}</div>
+                          <button type="button" role="menuitem" className="ed-mi" onClick={() => void output('send-peer', onlinePeers[0].deviceId)}>
+                            <Copy />
+                            <span>发送到对方剪贴板</span>
+                          </button>
+                          <button type="button" role="menuitem" className="ed-mi" onClick={() => void output('pin-peer', onlinePeers[0].deviceId)}>
+                            <Pin />
+                            <span>贴到对方桌面</span>
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <div className="ed-mh">发送到对方剪贴板</div>
+                          {onlinePeers.map(peer => (
+                            <button
+                              key={'send-' + peer.deviceId}
+                              type="button"
+                              role="menuitem"
+                              className="ed-mi"
+                              onClick={() => void output('send-peer', peer.deviceId)}
+                            >
+                              <Laptop />
+                              <span className="ed-mi-lbl">{peer.deviceName}</span>
+                              <span className="ed-mi-r">剪贴板</span>
+                            </button>
+                          ))}
+                          <div className="ed-msep" />
+                          <div className="ed-mh">贴到对方桌面</div>
+                          {onlinePeers.map(peer => (
+                            <button
+                              key={'pin-' + peer.deviceId}
+                              type="button"
+                              role="menuitem"
+                              className="ed-mi"
+                              onClick={() => void output('pin-peer', peer.deviceId)}
+                            >
+                              <Pin />
+                              <span className="ed-mi-lbl">{peer.deviceName}</span>
+                              <span className="ed-mi-r">贴图</span>
+                            </button>
+                          ))}
+                        </>
+                      )}
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+              </div>
+            )}
 
 
             <span className="ed-sep" />

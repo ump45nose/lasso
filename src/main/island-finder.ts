@@ -270,6 +270,13 @@ export class FinderPanel {
     this.ready = null;
   }
 
+  sendToPeer?: (paths: string[], id?: string) => Promise<void>;
+
+  setOnlinePeers(peers: FinderPanelState['onlinePeers']) {
+    this.state.onlinePeers = peers;
+    this.publish();
+  }
+
   private publish(force = false) {
     this.state.cutPaths = [...this.cutPaths];
     const win = this.window;
@@ -298,6 +305,10 @@ export class FinderPanel {
     try {
       const targets = this.state.selection.length ? this.state.selection : [this.state.folder];
       switch (action.kind) {
+        case 'send-to-peer':
+          if (!this.sendToPeer) throw Error('局域网同步未启用');
+          await this.sendToPeer([...this.state.selection], action.peerId);
+          break;
         case 'new-file': {
           if (!action.name || basename(action.name) !== action.name || action.name === '.' || action.name === '..') throw new Error('文件名无效');
           const path = uniqueDestPath(this.state.folder, action.name), ext = extname(path).slice(1);

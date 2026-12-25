@@ -11,6 +11,7 @@
   "description": "Mac 上不打断当前工作的 AI 小窗",
   "main": "dist/main.cjs",
   "scripts": {
+    "test:lan-sync": "node --test scripts/lan-sync.test.mjs",
     "test:translation": "node --test scripts/selection-markdown.test.mjs",
     "test:voice": "node --test scripts/voice.test.mjs",
     "test:lifecycle": "node --test scripts/window-lifecycle.test.mjs",

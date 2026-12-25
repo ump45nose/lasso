@@ -91,7 +91,7 @@ export class PinManager {
       borderWidth:isValidPinBorderWidth(savedWorkspace?.borderWidth)?savedWorkspace.borderWidth:defaults.borderWidth,
       borderColor:isValidPinBorderColor(savedWorkspace?.borderColor)?savedWorkspace.borderColor.toUpperCase():defaults.borderColor
     };
-    ipcMain.handle('pin:state',e=>{const pin=this.owner(e);pin.state.presets=this.options.presets?.();return pin.state;});
+    ipcMain.handle('pin:state',e=>{const pin=this.owner(e);pin.state.onlinePeers=this.options.onlinePeers?.();pin.state.presets=this.options.presets?.();return pin.state;});
     ipcMain.handle('pin:action',(e,action:PinAction,presetId?:string)=>{const pin=this.owner(e);return result(()=>this.action(pin,action,presetId));});
     for(const [channel,apply] of Object.entries({
       'pin:set-opacity':(pin:Pin,value:unknown)=>this.setOpacity(pin,value),
@@ -117,7 +117,7 @@ export class PinManager {
       const size=pin.document.source.getSize(),data=pin.document.source.toBitmap();
       if(data.byteLength!==size.width*size.height*4)throw Error('图片像素不完整');
       const settings=this.options.preferences();
-      return {editId:pin.state.editId,width:size.width,height:size.height,bgra:data,annotations:pin.document.annotations,pixelScale:pin.document.pixelScale,saveFormat:settings.format,...editorSettings(settings,this.options.generalSettings(),this.options.presets?.())};
+      return {onlinePeers:this.options.onlinePeers?.(),editId:pin.state.editId,width:size.width,height:size.height,bgra:data,annotations:pin.document.annotations,pixelScale:pin.document.pixelScale,saveFormat:settings.format,...editorSettings(settings,this.options.generalSettings(),this.options.presets?.())};
     });
     ipcMain.handle('pin:editor-export',(e,frame:CaptureFrame,action:ExportAction,format:ScreenshotOutputFormat,contentMode?:ScreenshotExportContentMode,presetId?:string)=>{const pin=this.owner(e);return result(()=>this.exportEdit(pin,frame,action,format,contentMode,presetId));});
     const session=(e:IpcMainEvent|IpcMainInvokeEvent):EditorSession=>{const pin=this.owner(e);return {
@@ -359,7 +359,8 @@ export class PinManager {
     if(pin.normalBounds)pin.normalBounds=fitToWorkArea(pin.normalBounds,area);
     pin.win.setBounds(pin.state.thumbnail?thumbnailBounds(bounds,area,pin.borderInset):fitToWorkArea(bounds,area));this.changed();
   }};
-  private publish(pin:Pin){pin.state.presets=this.options.presets?.();if(!pin.win.isDestroyed())pin.win.webContents.send('pin:changed',pin.state);}
+  peersChanged(){for(const pin of this.pins.values())this.publish(pin);}
+  private publish(pin:Pin){pin.state.onlinePeers=this.options.onlinePeers?.();pin.state.presets=this.options.presets?.();if(!pin.win.isDestroyed())pin.win.webContents.send('pin:changed',pin.state);}
   private animationWeight(payload:PinContentPayload,size:{width:number;height:number}){
     if(!payload.frames)return 0;
     if(payload.kind!=='image'||!payload.frames.length||!Number.isFinite(payload.frameDelayMs)||payload.frameDelayMs!<1||payload.loop!==true)throw Error('动态贴图帧参数无效');
@@ -507,6 +508,10 @@ export class PinManager {
     }
     this.publish(pin);this.recognize(pin);this.changed();
   }
+  private async sendPeer(image:NativeImage,action:'send-peer'|'pin-peer',peerId?:string){
+    if(!this.options.sendImage)throw Error('局域网同步未启用');
+    await this.options.sendImage(image.toPNG(),action==='pin-peer',peerId);
+  }
   private async exportEdit(pin:Pin,frame:CaptureFrame,action:ExportAction,format:ScreenshotOutputFormat,contentMode?:ScreenshotExportContentMode,presetId?:string){
     const preferences=this.options.preferences(),mode=exportMode(action,format,contentMode??preferences.exportContentMode);
     this.assertEditor(pin,frame?.id,frame?.revision);
@@ -515,7 +520,8 @@ export class PinManager {
     pin.editorRevision=frame.revision;this.options.suppress();
     if(action==='copy'&&preferences.copyMode==='image'&&mode==='result'&&frame.png instanceof Uint8Array&&!preferences.cornerRadius&&!preferences.borderWidth){await copyPng(assertPng(frame.png,frame.outputSize?.width??crop.width,frame.outputSize?.height??crop.height));if(historyDocument)await this.options.recordHistory(historyDocument,pin.state.id);this.showPin(pin);return;}
     const image=mode==='original'?pin.document.source.crop(crop):contentImage(historyDocument?.image??decodeFrameImage(frame),mode,pin.document.pixelScale);
-    if(action==='image')await this.options.image(image,typeof presetId==='string'&&presetId?presetId:undefined);
+    if(action==='send-peer'||action==='pin-peer')await this.sendPeer(image,action,presetId);
+    else if(action==='image')await this.options.image(image,typeof presetId==='string'&&presetId?presetId:undefined);
     else if(action==='pin'){
       const annotations=validateAnnotations(frame.annotations,pin.document.source,frame.crop);
       const next={...pin.document,image,annotations},bytes=this.weight(next);
@@ -571,6 +577,10 @@ export class PinManager {
     if(['save','quick-save','copy-file','copy-path'].includes(action)){await this.exportPin(pin,action as 'save'|'quick-save'|'copy-file'|'copy-path');return;}
     if(action==='recognize'){if(pin.state.kind!=='image')throw Error('只有图片贴图支持识字');pin.state.revision++;pin.state.lines=[];pin.state.status='正在识别文字…';this.publish(pin);this.recognize(pin);return;}
     if(action==='edit'){this.beginEdit(pin);return;}
+    if(action==='send-peer'||action==='pin-peer'){
+      if(pin.state.kind!=='image')throw Error('请选择图片贴图');
+      return this.sendPeer(pin.document.image,action,presetId);
+    }
     if(action==='image'){await this.options.image(pin.document.image,typeof presetId==='string'&&presetId?presetId:undefined);return;}
     if(action==='copy'){
       const payload=pin.state.payload;

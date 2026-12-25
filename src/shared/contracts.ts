@@ -1,3 +1,4 @@
+import type { LanPeerTarget, LanSyncPreferences, LanSyncResult, LanSyncSnapshot } from './lan-sync';
 import type { RecordingAction, RecordingSessionState } from './recording';
 import type { RegionConfiguration, RegionPreset } from './capture-regions';
 import type { ScreenshotSettings } from './screenshot-settings';
@@ -257,6 +258,14 @@ export type PaletteScope = 'all' | 'tasks' | 'new';
 export interface PaletteEvent { scope: PaletteScope | null; backdrop: string | null }
 
 export interface DesktopAPI {
+  lanSyncSnapshot(): Promise<LanSyncSnapshot>;
+  lanSyncSavePrefs(patch: Partial<LanSyncPreferences>): Promise<LanSyncResult>;
+  lanSyncConnectAddress(address: string): Promise<LanSyncResult>;
+  lanSyncStartPairing(peerDeviceId: string): Promise<LanSyncResult>;
+  lanSyncRespondPairing(sessionId: string, accept: boolean): Promise<LanSyncResult>;
+  lanSyncRemovePeer(deviceId: string): Promise<LanSyncResult>;
+  lanSyncRefreshMobileToken(): Promise<LanSyncResult>;
+  onLanSync(callback: (snapshot: LanSyncSnapshot) => void): () => void;
   launcherPermissions(): Promise<{ accessibility: boolean; screen: boolean }>;
   requestScreenPermission(): Promise<boolean>;
   trySelection(text: string): Promise<void>;
@@ -581,6 +590,10 @@ export interface TranslatorWindowState {
 }
 
 export interface ClipboardEntry {
+  originDeviceId?: string;
+  originDeviceName?: string;
+  syncKey?: string;
+  updatedAt?: number;
   id: string;
   kind: 'text' | 'image' | 'files';
   text: string;
@@ -600,6 +613,7 @@ export interface ClipboardEntry {
   favorite: boolean;
 }
 export interface ClipboardWindowState {
+  onlinePeers?: LanPeerTarget[];
   entries: ClipboardEntry[];
   pinnedOnTop: boolean;
   fonts: Appearance;
@@ -642,6 +656,7 @@ export type FinderMoveTarget = {
   kind: 'common' | 'repo' | 'worktree';
 };
 export type FinderPanelState = {
+  onlinePeers?: LanPeerTarget[];
   folder: string;
   selection: string[];
   imageCount: number;
@@ -653,6 +668,7 @@ export type FinderPanelState = {
   fonts: Appearance;
 };
 export type FinderActionReq =
+  | { kind: 'send-to-peer'; peerId?: string }
   | { kind: 'new-file'; name: string; content?: string }
   | { kind: 'copy-paths'; style: 'posix' | 'quoted' | 'filename' }
   | { kind: 'open-terminal'; app?: FinderTerminalApp }
@@ -702,7 +718,7 @@ export interface IslandAPI {
   closeTranslator(): void;
   onTranslatorState(callback: (state: TranslatorWindowState) => void): () => void;
   getClipboardState(): Promise<ClipboardWindowState>;
-  clipboardAct(req: { action: 'paste' | 'paste-plain' | 'copy' | 'toggle-fav' | 'pin' | 'note' | 'translate' | 'ask-ai' | 'delete' | 'clear-all' | 'set-pinned'; id?: string; pinned?: boolean }): Promise<{ error: string | null }>;
+  clipboardAct(req: { action: 'paste' | 'paste-plain' | 'copy' | 'toggle-fav' | 'pin' | 'note' | 'translate' | 'ask-ai' | 'delete' | 'clear-all' | 'set-pinned' | 'send-peer'; peerId?: string; id?: string; pinned?: boolean }): Promise<{ error: string | null }>;
   closeClipboard(): void;
   onClipboardState(callback: (state: ClipboardWindowState) => void): () => void;
   snapWindow(slot: SnapSlot): Promise<void>;

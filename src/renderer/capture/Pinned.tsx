@@ -18,6 +18,7 @@ import {
   Grid2X2,
   Image as ImageIcon,
   Languages,
+  Laptop,
   Lock,
   LockOpen,
   Maximize2,
@@ -32,6 +33,7 @@ import {
   RotateCcw,
   Save,
   ScanText,
+  Send,
   Sparkles,
   TextSelect,
   Type,
@@ -178,6 +180,7 @@ export function Pinned() {
   const [hover, setHover] = useState(false);
   const [options, setOptions] = useState(false);
   const [askOpen, setAskOpen] = useState(false);
+  const [peerOpen, setPeerOpen] = useState(false);
   const [focused, setFocused] = useState(document.hasFocus());
   const [textEditing, setTextEditing] = useState(false);
   const [draft, setDraft] = useState('');
@@ -363,6 +366,7 @@ export function Pinned() {
         pickingColor.current = false;
         setOptions(false);
         setAskOpen(false);
+        setPeerOpen(false);
         return;
       }
       if (e.code === 'Space' && !e.metaKey && !e.ctrlKey && !current.current?.locked) {
@@ -399,12 +403,14 @@ export function Pinned() {
   }, []);
 
   if (!state) return null;
-  if (state.editing && state.editId) return <PinEdit editId={state.editId} pinId={state.id} />;
+  if (state.editing && state.editId) return <PinEdit editId={state.editId} pinId={state.id} onlinePeers={state.onlinePeers} />;
 
   const kind = state.kind || 'image';
   const payload = state.payload;
+  const onlinePeers = state.onlinePeers ?? [];
+  const canSendPeer = kind === 'image' && onlinePeers.length > 0;
   const canSelectText = kind === 'image' && pickText && !moving;
-  const showTools = hover || moving || dragging || options || askOpen || textEditing || Boolean(pickText && text);
+  const showTools = hover || moving || dragging || options || askOpen || peerOpen || textEditing || Boolean(pickText && text);
   const animation = playback.source;
   const image = animation?.frames[playback.frame] ?? state.image;
   const playbackControl = animation && (
@@ -479,6 +485,7 @@ export function Pinned() {
           e.preventDefault();
           setHover(true);
           setAskOpen(false);
+          setPeerOpen(false);
           setOptions(o => {
             if (o) pickingColor.current = false;
             return !o;
@@ -494,6 +501,7 @@ export function Pinned() {
             if (!state.thumbnail && !pickingColor.current) {
               setOptions(false);
               setAskOpen(false);
+              setPeerOpen(false);
             }
           }, 300);
         }}
@@ -705,6 +713,7 @@ export function Pinned() {
                       onClick={() => {
                         if (availablePresets.length > 0) {
                           setOptions(false);
+                          setPeerOpen(false);
                           setAskOpen(o => !o);
                         } else if (kind === 'text') {
                           void outputText(true, payload?.text);
@@ -741,6 +750,20 @@ export function Pinned() {
                       </Tool>
                     </>
                   )}
+                  {canSendPeer && (
+                    <Tool
+                      label="发送到在线设备"
+                      active={peerOpen}
+                      disabled={textEditing}
+                      onClick={() => {
+                        setOptions(false);
+                        setAskOpen(false);
+                        setPeerOpen(o => !o);
+                      }}
+                    >
+                      <Send />
+                    </Tool>
+                  )}
                   <Tool label="锁定贴图" active={state.locked} onClick={() => void action('lock')}>
                     {state.locked ? <Lock /> : <LockOpen />}
                   </Tool>
@@ -749,6 +772,7 @@ export function Pinned() {
                     active={options}
                     onClick={() => {
                       setAskOpen(false);
+                      setPeerOpen(false);
                       setOptions(on => {
                         if (on) pickingColor.current = false;
                         return !on;
@@ -794,6 +818,89 @@ export function Pinned() {
                       <small>{p.kind === 'image' ? '生图' : presetTargetLabels[p.target]}</small>
                     </button>
                   ))}
+                </motion.div>
+              )}
+            </AnimatePresence>
+
+            <AnimatePresence>
+              {showTools && peerOpen && canSendPeer && (
+                <motion.div
+                  key="peer-menu"
+                  className="pin-bar pin-options"
+                  role="menu"
+                  aria-label="发送到在线设备"
+                  initial={{ opacity: 0, y: -6, scale: 0.96 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0, y: -4, transition: { duration: 0.1 } }}
+                  transition={spring}
+                >
+                  {onlinePeers.length === 1 ? (
+                    <>
+                      <div className="pin-peer-head">{onlinePeers[0].deviceName}</div>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="pin-preset-mi"
+                        onClick={() => {
+                          setPeerOpen(false);
+                          void action('send-peer', onlinePeers[0].deviceId).then(ok => ok && setTip(`已发送到 ${onlinePeers[0].deviceName}`));
+                        }}
+                      >
+                        <Copy />
+                        <span>发送到对方剪贴板</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="pin-preset-mi"
+                        onClick={() => {
+                          setPeerOpen(false);
+                          void action('pin-peer', onlinePeers[0].deviceId).then(ok => ok && setTip(`已贴到 ${onlinePeers[0].deviceName}`));
+                        }}
+                      >
+                        <Pin />
+                        <span>贴到对方桌面</span>
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <div className="pin-peer-head">发送到对方剪贴板</div>
+                      {onlinePeers.map(peer => (
+                        <button
+                          key={'send-' + peer.deviceId}
+                          type="button"
+                          role="menuitem"
+                          className="pin-preset-mi"
+                          onClick={() => {
+                            setPeerOpen(false);
+                            void action('send-peer', peer.deviceId).then(ok => ok && setTip(`已发送到 ${peer.deviceName}`));
+                          }}
+                        >
+                          <Laptop />
+                          <span>{peer.deviceName}</span>
+                          <small>剪贴板</small>
+                        </button>
+                      ))}
+                      <div className="pin-peer-sep" />
+                      <div className="pin-peer-head">贴到对方桌面</div>
+                      {onlinePeers.map(peer => (
+                        <button
+                          key={'pin-' + peer.deviceId}
+                          type="button"
+                          role="menuitem"
+                          className="pin-preset-mi"
+                          onClick={() => {
+                            setPeerOpen(false);
+                            void action('pin-peer', peer.deviceId).then(ok => ok && setTip(`已贴到 ${peer.deviceName}`));
+                          }}
+                        >
+                          <Pin />
+                          <span>{peer.deviceName}</span>
+                          <small>贴图</small>
+                        </button>
+                      ))}
+                    </>
+                  )}
                 </motion.div>
               )}
             </AnimatePresence>

@@ -29,6 +29,7 @@ import {
 } from '../shared/shortcuts';
 import { FontSettings } from './FontSettings';
 import { ApiConnectionBindingFields } from './ImageOptionsFields';
+import { LanSyncSettings } from './LanSyncSettings';
 import { AnimatePresence, motion } from 'motion/react';
 import { collapse, Segmented, SelectBox, SubNav, SubPane, useSubNav } from './motion';
 import { Switch } from './Switch';
@@ -1763,7 +1764,7 @@ function ConfigSyncSection({ notify }: { notify: NotifyFn }) {
 
 const shortcutsTabs = [
   ['shortcuts', '全局与局部快捷键'],
-  ['sync', '配置同步与迁移']
+  ['sync', '跨设备与同步']
 ] as const;
 
 export function ShortcutsSyncPane({ state, notify }: { state: ShellState; notify: NotifyFn }) {
@@ -1825,6 +1826,7 @@ export function ShortcutsSyncPane({ state, notify }: { state: ShellState; notify
       </SubPane>
 
       <SubPane scope="shortcuts" id="sync" active={sub === 'sync'}>
+        <LanSyncSettings notify={notify} />
         <ConfigSyncSection notify={notify} />
       </SubPane>
     </>

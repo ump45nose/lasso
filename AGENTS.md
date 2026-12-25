@@ -4,14 +4,15 @@ Lasso 是一个 macOS 菜单栏工具，用 Electron 45、React 19 和 TypeScrip
 
 ## 结构
 
-- `src/main`：主进程，包括窗口、任务、截图（`capture/`）、动作条（`action-bar.ts`）、贴图（`capture/pins.ts`）与内置语音助手（`voice/`，支持三段式日/周复盘会话、晚间复盘邀约、通用中/英语言模式与会话后异步润色卡、本地历史 `voice/history.json`、`lasso://voice-review` URL 协议唤起，以及写入复盘补充后经 `voice-audio-router notify` 发送 `com.yuwk.nook.reviewUpdated` 本机分布式通知）。
-- `src/preload`：各窗口的 contextBridge API；类型在 `src/shared/contracts.ts` 和 `src/shared/capture.ts`。
+- `src/main`：主进程，包括窗口、任务、截图（`capture/`）、动作条（`action-bar.ts`）、贴图（`capture/pins.ts`）、局域网跨设备加密互通（`lan-sync/`，支持 Bonjour 自动发现与手动地址直连、6 位配对码 TLS 1.3 双向证书绑定、最近剪贴板与收藏同步、`EdgeNotes` 便签与插图同步、可移植预设同步、截图/贴图/访达多文件一键投送与同网手机扫码临时互传页）与内置语音助手（`voice/`，支持三段式日/周复盘会话、晚间复盘邀约、通用中/英语言模式与会话后异步润色卡、本地历史 `voice/history.json`、`lasso://voice-review` URL 协议唤起，以及写入复盘补充后经 `voice-audio-router notify` 发送 `com.yuwk.nook.reviewUpdated` 本机分布式通知）。
+- `src/preload`：各窗口的 contextBridge API；类型在 `src/shared/contracts.ts`、`src/shared/capture.ts` 和 `src/shared/lan-sync.ts`。
 - `src/renderer`：一个渲染入口，通过 `?surface=` 区分 screenshot / action-bar / pin / 主窗口。
 - `native/`：Objective-C++ 原生模块（AX、窗口列表、Vision OCR），由 `scripts/build-capture.mjs` 编译。
 
 ## 命令
 
 - `npm run build`：类型检查、UI 规则检查（`scripts/check-ui.mjs`）和构建。改完必须通过。
+- `npm run test:lan-sync`：局域网跨设备配对、TLS 传输、剪贴板/便签/预设同步、文件投送与手机扫码页双实例集成测试。
 - `npm run ui:shots`：用独立配置运行构建产物，把所有界面截图到 `outputs/ui-shots/`。
 - `npm run package`：打包到 `release/`。
 
