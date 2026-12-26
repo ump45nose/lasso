@@ -9,7 +9,7 @@ import type { VisionServiceConfig, VisionServiceInput } from './intelligence';
 import type { CaptureDelay, CaptureEfficiencyState, EfficiencyCaptureMode } from './capture-efficiency';
 import type { EditorShortcutMap, GlobalActionId, IgnoredAppRule } from './shortcuts';
 import type { CaptureHistoryState, PinArrangeMode, PinKind, PinWorkspaceSettings, PinWorkspaceState, WebDavConfig, WebDavConfigInput, WebDavSyncDirection } from './history-sync';
-import type { VoiceAudioOutput, VoiceConfig, VoiceExternalSnapshot, VoiceGeminiCatalog, VoiceGeminiStatus, VoiceLanguage, VoiceMemory, VoiceNewsSnapshot, VoiceSecretKey, VoiceSecretStatus, VoiceSessionRecord, VoiceSnapshot } from './voice';
+import type { VoiceAudioOutput, VoiceConfig, VoiceExternalSnapshot, VoiceGeminiCatalog, VoiceGeminiStatus, VoiceLanguage, VoiceMemory, VoiceNewsSnapshot, VoiceSecretKey, VoiceSecretStatus, VoiceSessionRecord, VoiceSoundCatalog, VoiceSoundScene, VoiceSnapshot } from './voice';
 
 export type Target = 'chatgpt' | 'gemini' | 'api';
 export type WebTarget = 'chatgpt' | 'gemini';
@@ -352,6 +352,10 @@ export interface DesktopAPI {
   removeFont(file: string): Promise<{ error: string | null }>;
   onState(callback: (state: ShellState) => void): () => void;
   // Built-in Voice Assistant
+  voiceSoundCatalog(): Promise<VoiceSoundCatalog>;
+  voicePreviewSound(ruleId: string, scene: VoiceSoundScene): Promise<void>;
+  voiceCancel(): Promise<void>;
+  voiceSnooze(minutes: number): Promise<void>;
   voiceSnapshot(): Promise<VoiceSnapshot>;
   voiceSaveConfig(next: VoiceConfig): Promise<VoiceConfig>;
   voiceSavePersona(markdown: string): Promise<void>;

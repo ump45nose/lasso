@@ -1,4 +1,4 @@
-import type { VoicePlayChunkPayload, VoiceStartListenPayload } from '../../shared/voice';
+import type { VoiceSoundCommand, VoicePlayChunkPayload, VoiceStartListenPayload } from '../../shared/voice';
 
 function encode16kMonoWav(chunks: Float32Array[], sourceSampleRate: number): string {
   const totalSamples = chunks.reduce((sum, c) => sum + c.length, 0);
@@ -72,6 +72,12 @@ export class LassoVoiceAudioEngine {
   private listenStartedAt = 0;
   private lastVoiceAt = 0;
   private lastLevelSentAt = 0;
+
+  private sound: {
+    token: string;
+    stop: (ms: number) => void;
+    duck: (active: boolean) => void;
+  } | null = null;
 
   private playCtx: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
@@ -178,12 +184,71 @@ export class LassoVoiceAudioEngine {
     }
   }
 
+  // Stream from disk instead of decoding an entire overnight track into memory.
+  soundCommand(command: VoiceSoundCommand): void {
+    if (command.kind === 'duck') { this.sound?.duck(command.active); return; }
+    if (command.kind === 'stop') {
+      if (this.sound?.token === command.token) this.sound.stop(command.fadeMs);
+      return;
+    }
+    this.sound?.stop(0);
+    const audio = new Audio(command.url);
+    audio.loop = true;
+    audio.volume = 0;
+    const started = Date.now();
+    let timer: number;
+    let fadeAt = command.fadeAt;
+    let endAt = command.endAt;
+    let fadeVolume: number | undefined;
+    let duck = this.isPlaying ? 0.15 : 1;
+    let target = duck;
+    const finish = (error?: string) => {
+      if (this.sound?.token !== command.token) return;
+      this.sound = null;
+      clearTimeout(timer);
+      audio.onerror = null;
+      audio.pause();
+      audio.removeAttribute('src');
+      audio.load();
+      window.voiceCapsule.soundEnded(command.token, error);
+    };
+    const update = () => {
+      clearTimeout(timer);
+      const now = Date.now();
+      if (endAt !== undefined && now >= endAt) { finish(); return; }
+      const rise = command.fadeInMs ? Math.min(1, Math.max(0, now - started) / command.fadeInMs) : 1;
+      const fall = endAt !== undefined && fadeAt !== undefined && now >= fadeAt
+        ? (endAt - now) / (endAt - fadeAt) : 1;
+      duck += Math.sign(target - duck) * Math.min(0.15, Math.abs(target - duck));
+      audio.volume = (fadeVolume ?? command.volume / 100 * rise * duck) * fall;
+      // No polling during the steady part of a long track.
+      if (duck !== target || fall < 1 || rise < 1) timer = window.setTimeout(update, 30);
+      else if (endAt !== undefined) timer = window.setTimeout(update, (fadeAt ?? endAt) - now);
+    };
+    this.sound = {
+      token: command.token,
+      duck: active => { target = active ? 0.15 : 1; update(); },
+      stop: ms => {
+        if (!ms || audio.paused) { finish(); return; }
+        fadeVolume = audio.volume;
+        fadeAt = Date.now();
+        endAt = fadeAt + ms;
+        clearTimeout(timer);
+        timer = window.setTimeout(update, Math.min(ms, 20));
+      }
+    };
+    audio.onerror = () => finish(audio.error?.message || '无法解码场景声音');
+    update();
+    if (this.sound) void audio.play().catch(error => finish(String(error)));
+  }
+
   enqueueChunk(payload: VoicePlayChunkPayload): void {
     this.playQueue.push(payload);
     if (!this.isPlaying) void this.drainQueue();
   }
 
   stopPlayback(): void {
+    this.sound?.duck(false);
     this.playQueue = [];
     this.isPlaying = false;
     if (this.meterRaf !== null) {
@@ -200,6 +265,7 @@ export class LassoVoiceAudioEngine {
   }
 
   dispose(): void {
+    this.sound?.stop(0);
     this.stopListening(false);
     this.stopPlayback();
     if (this.playCtx) {
@@ -260,6 +326,7 @@ export class LassoVoiceAudioEngine {
               resolve();
             };
             this.currentSource = src;
+            this.sound?.duck(true);
             src.start();
           });
           window.voiceCapsule.sendPlaybackChunkDone(next.chunkId);
@@ -273,6 +340,7 @@ export class LassoVoiceAudioEngine {
         cancelAnimationFrame(this.meterRaf);
         this.meterRaf = null;
       }
+      this.sound?.duck(false);
       window.voiceCapsule.sendPlaybackQueueEmpty();
     }
   }

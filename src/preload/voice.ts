@@ -31,6 +31,8 @@ const api: VoiceCapsuleAPI = {
   onShellState: cb => on<VoiceShellState>('voice:shell-state', cb),
   onStartListen: cb => on<VoiceStartListenPayload>('voice:start-listen', cb),
   onStopListen: cb => on<boolean>('voice:stop-listen', cb),
+  onSound: cb => on('voice:sound', cb),
+  soundEnded: (token, error) => ipcRenderer.send('voice:sound-ended', token, error),
   onPlayChunk: cb => on<VoicePlayChunkPayload>('voice:play-chunk', cb),
   onStopPlayback: cb => {
     const listener = () => cb();

@@ -1790,6 +1790,74 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
 
         if (shotName === 'v4-b9-9-voice') {
           const baseVoiceSnap = await page(sw, `window.desktop.voiceSnapshot()`);
+          await page(sw, `[...document.querySelectorAll('.l-set-subnav button')].find(b => b.textContent.trim() === '定时播报').click()`);
+          await ready(sw, `document.querySelector('.vs-sound-error')?.textContent.includes('catalog.json')`);
+          names.push(await save(sw, 'v4-voice-sounds-empty'));
+
+          // A short silent PCM fixture exercises the real file, loop and stop paths without using an audio device setting.
+          const { fs } = global.uiShots;
+          const { join } = process.mainModule.require('node:path');
+          const soundsDir = globalThis.__lassoVoiceAssistant.storage.soundsDir;
+          const wav = Buffer.alloc(44 + 1600);
+          wav.write('RIFF'); wav.writeUInt32LE(wav.length - 8, 4); wav.write('WAVEfmt ', 8);
+          wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+          wav.writeUInt32LE(8000, 24); wav.writeUInt32LE(16000, 28); wav.writeUInt16LE(2, 32);
+          wav.writeUInt16LE(16, 34); wav.write('data', 36); wav.writeUInt32LE(1600, 40);
+          fs.writeFileSync(join(soundsDir, 'silent.wav'), wav);
+          const entries = [['wake', '林间晨鸟'], ['bedtime', '窗边细雨'], ['night', '远处海浪']];
+          fs.writeFileSync(join(soundsDir, 'catalog.json'), JSON.stringify({
+            version: 1, sounds: entries.map(([scene, title]) => ({
+              id: scene, scene, title, file: 'silent.wav', source: 'https://example.org/silent', license: 'CC0'
+            }))
+          }));
+          await page(sw, `document.querySelector('.vs-sound-error button').click()`);
+          await ready(sw, `!document.querySelector('.vs-sound-error')`);
+          for (const [index, [scene, title]] of entries.entries()) {
+            const selector = `.vs-sound-row [aria-label="${['起床声', '睡前声', '夜间遮噪'][index]}"]`;
+            await page(sw, `document.querySelector('${selector}').scrollIntoView({block:'center'})`);
+            await wait(200);
+            await page(sw, `document.querySelector('${selector}').click()`);
+            await ready(sw, `document.querySelector('.l-select-menu')?.textContent.includes('${title}')`);
+            const labels = await page(sw, `Array.from(document.querySelectorAll('.l-select-opt'), b => b.textContent.trim())`);
+            if (labels.join() !== '关闭,' + title) throw Error('Unexpected scene sound options: ' + labels);
+            await page(sw, `document.querySelectorAll('.l-select-opt')[1].click()`);
+            await ready(sw, `document.querySelector('${selector}').textContent.includes('${title}')`);
+            await wait(200);
+            if (scene === 'bedtime') continue;
+            await page(sw, `document.querySelector('${selector}').closest('.vs-sounds').scrollIntoView({block:'center'})`);
+            if (scene === 'wake') {
+              await page(sw, `document.querySelector('.vs-sound-row .l-btn').click()`);
+              await ready(sw, `document.querySelector('.vs-sound-row .l-btn').textContent === '停止'`);
+              await wait(600);
+              if (!(await page(sw, `window.desktop.voiceSnapshot().then(s => s.playingSound?.preview && !s.soundError)`))) {
+                throw Error('Silent voice sound preview failed');
+              }
+            }
+            if (await page(sw, `[...document.querySelectorAll('.vs-sounds, .vs-sound-row, .vs-sound-fields')].some(el => el.scrollWidth > el.clientWidth + 1)`)) {
+              throw Error('Scene sound controls overflow');
+            }
+            names.push(await save(sw, 'v4-voice-sounds-' + scene));
+            if (scene === 'wake') {
+              await page(sw, `document.querySelector('.vs-sound-row .l-btn').click()`);
+              await ready(sw, `document.querySelector('.vs-sound-row .l-btn').textContent === '试听'`);
+            }
+          }
+          // Exercise immediate playback with a cached, silent opening and no microphone.
+          const voice = globalThis.__lassoVoiceAssistant;
+          const scheduleConfig = voice.storage.getConfig();
+          const bedtime = scheduleConfig.schedules.find(r => r.id === 'bedtime-reminder');
+          bedtime.listenAfterSpeak = false;
+          voice.storage.saveConfig(scheduleConfig);
+          const day = new Date().toLocaleDateString('sv-SE');
+          fs.writeFileSync(join(voice.storage.cacheDir, 'schedule-bedtime-reminder-' + day + '.wav'), wav);
+          await page(sw, `document.querySelector('[data-scene="bedtime"]').closest('.l-set-card').querySelectorAll('.l-btn')[1].click()`);
+          await ready(sw, `document.querySelector('[data-scene="bedtime"]')?.textContent.includes('稍后提醒')`);
+          if (find('voice-capsule').isVisible()) throw Error('Bedtime sound should continue with capsule hidden');
+          names.push(await save(sw, 'v4-voice-sounds-bedtime'));
+          await page(sw, `document.querySelector('[data-scene="bedtime"] .vs-sound-row .l-btn').click()`);
+          await ready(sw, `window.desktop.voiceSnapshot().then(s => !s.playingSound && !s.soundError)`);
+          await page(sw, `window.desktop.voiceSaveConfig(${JSON.stringify(baseVoiceSnap.config)})`);
+          await page(sw, `document.querySelector('.l-set-pane-body').scrollTop = 0`);
           await page(
             sw,
             `[...document.querySelectorAll('.l-set-subnav button')].find(b => b.textContent.trim() === '复盘与记录')?.click()`

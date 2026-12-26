@@ -6,6 +6,10 @@ import type {
   VoiceLanguage,
   VoiceScheduleBrain,
   VoiceScheduleRule,
+  VoiceScheduleSound,
+  VoiceSoundCatalog,
+  VoiceSoundChoice,
+  VoiceSoundScene,
   VoiceSecretKey,
   VoiceSecretStatus,
   VoiceSessionRecord,
@@ -29,6 +33,7 @@ import {
   Trash2
 } from '../icons';
 import { Segmented, SelectBox, SubNav, SubPane, useSubNav } from '../motion';
+import { defaultScheduleSound } from '../../shared/voice';
 import { Switch } from '../Switch';
 import './voice.css';
 
@@ -159,6 +164,101 @@ function SecretRow(props: {
   );
 }
 
+function SoundNumber({ label, value, min = 0, max, change }: {
+  label: string; value: number; min?: number; max: number; change: (n: number) => void;
+}) {
+  return (
+    <label className="vs-sound-number l-set-row-sub">
+      {label}
+      <input className="l-input mono" type="number" min={min} max={max} value={value}
+        onChange={e => change(Math.min(max, Math.max(min, Math.round(Number(e.target.value)))))} />
+    </label>
+  );
+}
+
+function ScheduleSounds({ rule, catalog, playing, patch }: {
+  rule: VoiceScheduleRule;
+  catalog: VoiceSoundCatalog;
+  playing: VoiceSnapshot['playingSound'];
+  patch: (fn: (rule: VoiceScheduleRule) => void) => void;
+}) {
+  const sound = rule.sound;
+  const scene = sound?.scene ?? (rule.id === 'bedtime-reminder' ? 'bedtime' : 'wake');
+  const night = sound?.scene === 'bedtime' ? sound.night : undefined;
+  const change = (fn: (s: VoiceScheduleSound) => void) => patch(r => { if (r.sound) fn(r.sound); });
+  const row = (kind: VoiceSoundScene, choice?: VoiceSoundChoice) => {
+    const label = { wake: '起床声', bedtime: '睡前声', night: '夜间遮噪' }[kind];
+    const entries = catalog.sounds.filter(s => s.scene === kind);
+    const active = playing?.ruleId === rule.id && playing.scene === kind;
+    const missing = choice && !entries.some(s => s.id === choice.id);
+    return (
+      <div className="vs-sound-row">
+        <span className="l-set-row-name">{label}</span>
+        <SelectBox label={label} value={choice?.id ?? ''} placeholder="声音已失效"
+          options={[[ '', entries.length || choice ? '关闭' : '暂无声音' ], ...entries.map(s => [s.id, s.title] as const)]}
+          disabled={!entries.length && !choice}
+          onChange={id => patch(r => {
+            if (kind === 'night') {
+              if (r.sound?.scene !== 'bedtime') return;
+              if (id) r.sound.night = { volume: 12, until: '07:00', ...r.sound.night, id };
+              else delete r.sound.night;
+            } else if (!id) delete r.sound;
+            else r.sound = r.sound ? { ...r.sound, id } : defaultScheduleSound(kind, id);
+          })} />
+        {choice && <SoundNumber label="音量" value={choice.volume} max={100}
+          change={n => change(s => {
+            if (kind !== 'night') s.volume = n;
+            else if (s.scene === 'bedtime' && s.night) s.night.volume = n;
+          })} />}
+        <button type="button" className="l-btn small" disabled={!active && (!choice || missing || !!playing)}
+          onClick={() => void (active ? window.desktop.voiceCancel() : window.desktop.voicePreviewSound(rule.id, kind))}>
+          {active ? '停止' : '试听'}
+        </button>
+        {active && !playing.preview && kind === 'wake' && (
+          <button type="button" className="l-btn small" onClick={() => void window.desktop.voiceSnooze(10)}>10 分钟后再叫醒</button>
+        )}
+      </div>
+    );
+  };
+  return (
+    <div className="l-set-row col vs-sounds" data-scene={scene}>
+      {row(scene, sound)}
+      {sound && <>
+        <div className="vs-sound-fields">
+          {sound.scene === 'wake'
+            ? <SoundNumber label="提前（分）" value={sound.leadMinutes} min={1} max={1439}
+                change={n => change(s => {
+                  if (s.scene !== 'wake') return;
+                  if (s.fadeInSeconds === s.leadMinutes * 60) s.fadeInSeconds = n * 60;
+                  s.leadMinutes = n;
+                })} />
+            : <SoundNumber label="时长（分）" value={sound.durationMinutes} min={1} max={1440}
+                change={n => change(s => { if (s.scene === 'bedtime') s.durationMinutes = n; })} />}
+          <SoundNumber label="淡入（秒）" value={sound.fadeInSeconds} max={86400} change={n => change(s => s.fadeInSeconds = n)} />
+          <SoundNumber label="淡出（秒）" value={sound.fadeOutSeconds} max={86400} change={n => change(s => s.fadeOutSeconds = n)} />
+        </div>
+        <div className="l-set-row-sub">
+          {scene === 'wake' ? '叫醒前渐强，播报时自动压低，对话结束后淡出。' : '对话结束后播放，淡出时间计入总时长。'}
+          音量仅调节场景声。
+        </div>
+        {scene === 'bedtime' && row('night', night)}
+        {night && <div className="vs-sound-fields">
+          <span className="l-set-row-sub">睡前声结束后接着播到</span>
+          {night.until.split(':').map((part, i) => (
+            <SoundNumber key={i} label={i ? '分' : '时'} value={Number(part)} max={i ? 59 : 23}
+              change={n => change(s => {
+                if (s.scene !== 'bedtime' || !s.night) return;
+                const parts = s.night.until.split(':');
+                parts[i] = String(n).padStart(2, '0');
+                s.night.until = parts.join(':');
+              })} />
+          ))}
+        </div>}
+      </>}
+    </div>
+  );
+}
+
 export function VoiceSettingsPane(props: {
   shortcutLabel: string;
   onOpenShortcuts: () => void;
@@ -167,6 +267,9 @@ export function VoiceSettingsPane(props: {
   const [sub, setSub] = useSubNav<VoiceSub>('channels');
   const [snap, setSnap] = useState<VoiceSnapshot | null>(null);
   const [outputs, setOutputs] = useState<VoiceAudioOutput[]>([]);
+  const [sounds, setSounds] = useState<VoiceSoundCatalog>({ sounds: [], error: null });
+  const reloadSounds = () => window.desktop.voiceSoundCatalog().then(setSounds);
+  useEffect(() => { if (sub === 'schedules') void reloadSounds(); }, [sub]);
   const [catalog, setCatalog] = useState<VoiceGeminiCatalog | null>(null);
   const [notice, setNotice] = useState<{ err?: boolean; text: string } | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -815,6 +918,12 @@ export function VoiceSettingsPane(props: {
 
       {/* 3. 定时播报 */}
       <SubPane scope="voice" id="schedules" active={sub === 'schedules'}>
+        {(sounds.error || snap.soundError) && (
+          <div className="vs-notice err vs-sound-error">
+            <span>{sounds.error || snap.soundError}</span>
+            <button type="button" className="l-btn small" onClick={() => void reloadSounds()}>重新读取</button>
+          </div>
+        )}
         {config.schedules.map(rule => {
           const isReviewInvite = rule.actionKind === 'review_invite';
           const patchRule = (fn: (r: VoiceScheduleRule) => void) =>
@@ -1032,6 +1141,7 @@ export function VoiceSettingsPane(props: {
                     </>
                   )}
                 </div>
+                {!isReviewInvite && <ScheduleSounds rule={rule} catalog={sounds} playing={snap.playingSound} patch={patchRule} />}
               </div>
             </div>
           );
