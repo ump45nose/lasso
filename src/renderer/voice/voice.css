@@ -683,3 +683,30 @@ html.voice-capsule-page #root {
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+.vs-sound-row,
+.vs-sound-fields,
+.vs-sound-error,
+.vs-sound-number {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.vs-sound-fields,
+.vs-sound-error {
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+
+.vs-sound-row .l-select-btn {
+  flex: 1;
+}
+
+.vs-sound-row .l-set-row-name {
+  min-width: 58px;
+}
+
+.vs-sound-number .l-input {
+  width: 74px;
+}

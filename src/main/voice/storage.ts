@@ -1,12 +1,16 @@
 import { app } from 'electron';
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join, relative, sep } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   DEFAULT_VOICE_PERSONA,
   defaultVoiceConfig,
   normalizeVoiceConfig,
   type VoiceConfig,
+  type VoiceSoundCatalog,
+  type VoiceSoundEntry,
+  type VoiceSoundScene,
   type VoiceMemory,
   type VoiceSecretKey,
   type VoiceSessionRecord,
@@ -31,6 +35,7 @@ export function isIsolatedShotsEnv(): boolean {
 
 export class VoiceStorage {
   readonly rootDir: string;
+  readonly soundsDir: string;
   readonly cacheDir: string;
   readonly legacySupportDir: string;
   readonly configPath: string;
@@ -47,6 +52,7 @@ export class VoiceStorage {
 
   constructor(private readonly secretBox: SecretBox, baseDir?: string) {
     this.rootDir = baseDir || join(app.getPath('userData'), 'voice');
+    this.soundsDir = join(this.rootDir, 'sounds');
     this.cacheDir = join(this.rootDir, 'cache');
     this.legacySupportDir = join(homedir(), 'Library', 'Application Support', 'VoicePet');
     this.configPath = join(this.rootDir, 'config.json');
@@ -58,11 +64,51 @@ export class VoiceStorage {
 
     mkdirSync(this.rootDir, { recursive: true });
     mkdirSync(this.cacheDir, { recursive: true });
+    try { mkdirSync(this.soundsDir, { recursive: true }); }
+    catch (error) { this.log(`声音目录创建失败 ${error}`); }
 
     this.maybeImportLegacyVoicePet();
     this.config = this.loadConfig();
     this.memory = this.loadMemory();
     this.storedSecrets = this.loadSecrets();
+  }
+
+  private soundPath(file: string): string {
+    if (isAbsolute(file) || file.split(sep).includes('..')) throw new Error('声音路径越界');
+    const root = realpathSync(this.soundsDir);
+    const path = realpathSync(join(root, file));
+    const local = relative(root, path);
+    if (!local || local.startsWith('..' + sep) || isAbsolute(local) || !statSync(path).isFile()) {
+      throw new Error('声音文件必须位于 sounds 目录内');
+    }
+    return path;
+  }
+
+  getSoundCatalog(): VoiceSoundCatalog {
+    try {
+      const data = JSON.parse(readFileSync(this.soundPath('catalog.json'), 'utf8'));
+      if (data?.version !== 1 || !Array.isArray(data.sounds)) throw new Error('清单格式错误');
+      const ids = new Set<string>();
+      for (const entry of data.sounds as VoiceSoundEntry[]) {
+        if (!entry || ![entry.id, entry.title, entry.file, entry.source, entry.license].every(v => typeof v === 'string' && v.trim()) ||
+            ids.has(entry.id) || !['bedtime', 'night', 'wake'].includes(entry.scene) ||
+            !/^https?:\/\//i.test(entry.source) || !/\.(mp3|m4a|wav|ogg)$/i.test(entry.file)) {
+          throw new Error('清单条目无效或声音编号重复');
+        }
+        ids.add(entry.id);
+      }
+      return { sounds: data.sounds, error: null };
+    } catch (error) {
+      this.log(`声音清单读取失败 ${error}`);
+      return { sounds: [], error: '无法读取 voice/sounds/catalog.json，请检查清单是否存在且格式正确。' };
+    }
+  }
+
+  soundUrl(scene: VoiceSoundScene, id: string): string {
+    const catalog = this.getSoundCatalog();
+    const entry = catalog.sounds.find(item => item.id === id && item.scene === scene);
+    if (!entry) throw new Error(catalog.error || '声音已不在对应的场景清单中');
+    return pathToFileURL(this.soundPath(entry.file)).href;
   }
 
   private maybeImportLegacyVoicePet(): void {

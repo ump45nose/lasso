@@ -72,6 +72,7 @@ export function VoiceCapsule() {
         void engine.startListening(payload);
       }),
       window.voiceCapsule.onStopListen(keep => engine.stopListening(keep)),
+      window.voiceCapsule.onSound(command => engine.soundCommand(command)),
       window.voiceCapsule.onPlayChunk(payload => engine.enqueueChunk(payload)),
       window.voiceCapsule.onStopPlayback(() => engine.stopPlayback())
     ];

@@ -20,7 +20,70 @@ export interface VoicePronunciationRule {
   enabled: boolean;
 }
 
+export type VoiceSoundScene = 'bedtime' | 'night' | 'wake';
+export interface VoiceSoundEntry {
+  id: string;
+  file: string;
+  scene: VoiceSoundScene;
+  title: string;
+  source: string;
+  license: string;
+}
+export interface VoiceSoundCatalog {
+  sounds: VoiceSoundEntry[];
+  error: string | null;
+}
+export interface VoiceSoundChoice {
+  id: string;
+  volume: number;
+}
+export type VoiceScheduleSound = VoiceSoundChoice & {
+  fadeInSeconds: number;
+  fadeOutSeconds: number;
+} & (
+  | { scene: 'wake'; leadMinutes: number }
+  | { scene: 'bedtime'; durationMinutes: number; night?: VoiceSoundChoice & { until: string } }
+);
+
+export function defaultScheduleSound(scene: 'wake' | 'bedtime', id: string): VoiceScheduleSound {
+  return scene === 'wake'
+    ? { scene, id, volume: 40, leadMinutes: 10, fadeInSeconds: 600, fadeOutSeconds: 5 }
+    : { scene, id, volume: 30, durationMinutes: 45, fadeInSeconds: 10, fadeOutSeconds: 600 };
+}
+
+function normalizeScheduleSound(rule: VoiceScheduleRule): VoiceScheduleRule {
+  if (!('sound' in rule)) return rule;
+  const { sound, ...rest } = rule;
+  if (rule.actionKind === 'review_invite' || !sound || typeof sound.id !== 'string' || !sound.id.trim() ||
+      (sound.scene !== 'wake' && sound.scene !== 'bedtime')) return rest;
+  const defaults = defaultScheduleSound(sound.scene, sound.id);
+  const limit = (value: number, fallback: number, max: number, min = 0) =>
+    Number.isFinite(value) ? Math.max(min, Math.min(max, Math.round(value))) : fallback;
+  const common = {
+    id: sound.id, volume: limit(sound.volume, defaults.volume, 100),
+    fadeInSeconds: limit(sound.fadeInSeconds, defaults.fadeInSeconds, 86400),
+    fadeOutSeconds: limit(sound.fadeOutSeconds, defaults.fadeOutSeconds, 86400)
+  };
+  if (sound.scene === 'wake') {
+    return { ...rest, sound: { ...common, scene: 'wake', leadMinutes: limit(sound.leadMinutes, 10, 1439, 1) } };
+  }
+  const night = sound.night;
+  return { ...rest, sound: {
+    ...common, scene: 'bedtime', durationMinutes: limit(sound.durationMinutes, 45, 1440, 1),
+    ...(typeof night?.id === 'string' && night.id.trim() ? { night: {
+      id: night.id, volume: limit(night.volume, 12, 100),
+      until: /^([01]\d|2[0-3]):[0-5]\d$/.test(night.until) ? night.until : '07:00'
+    } } : {})
+  } };
+}
+
+export type VoiceSoundCommand =
+  | { kind: 'play'; token: string; url: string; volume: number; fadeInMs: number; fadeAt?: number; endAt?: number }
+  | { kind: 'stop'; token: string; fadeMs: number }
+  | { kind: 'duck'; active: boolean };
+
 export interface VoiceScheduleRule {
+  sound?: VoiceScheduleSound;
   id: string;
   name: string;
   actionKind?: 'broadcast' | 'review_invite';
@@ -221,6 +284,8 @@ export interface VoiceNewsSnapshot {
 }
 
 export interface VoiceSnapshot {
+  playingSound: { ruleId: string; scene: VoiceSoundScene; id: string; preview: boolean } | null;
+  soundError: string | null;
   config: VoiceConfig;
   history: VoiceSessionRecord[];
   personaMarkdown: string;
@@ -279,6 +344,8 @@ export interface VoiceCapsuleAPI {
   onShellState(cb: (state: VoiceShellState) => void): () => void;
   onStartListen(cb: (payload: VoiceStartListenPayload) => void): () => void;
   onStopListen(cb: (keepAudio: boolean) => void): () => void;
+  onSound(cb: (command: VoiceSoundCommand) => void): () => void;
+  soundEnded(token: string, error?: string): void;
   onPlayChunk(cb: (payload: VoicePlayChunkPayload) => void): () => void;
   onStopPlayback(cb: () => void): () => void;
 }
@@ -460,7 +527,7 @@ export function normalizeVoiceConfig(raw: unknown): VoiceConfig {
       },
       pronunciationRules: Array.isArray(incoming.pronunciationRules) ? incoming.pronunciationRules : [],
       schedules: Array.isArray(incoming.schedules)
-        ? [...incoming.schedules, ...base.schedules.filter(s => s.id === 'evening-review-invite' && !incoming.schedules!.some(x => x.id === s.id))]
+        ? [...incoming.schedules.map(normalizeScheduleSound), ...base.schedules.filter(s => s.id === 'evening-review-invite' && !incoming.schedules!.some(x => x.id === s.id))]
         : base.schedules,
       sources: {
         newsEnabled: incoming.sources?.newsEnabled ?? base.sources.newsEnabled,
@@ -764,6 +831,37 @@ export function renderVoiceTemplate(template: string, vars: Record<string, strin
 
 export function formatVoiceDayKey(date: Date): string {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
+/** The lead-in belongs to the alarm date, which can be tomorrow. Prewarm stays independent. */
+export function evaluateDueWakeSound(
+  rules: VoiceScheduleRule[], now: Date, hasTriggered: (id: string, dayKey: string) => boolean
+): { rule: VoiceScheduleRule; target: Date; dayKey: string } | null {
+  for (const rule of rules) {
+    if (!rule.enabled || rule.actionKind === 'review_invite' || rule.sound?.scene !== 'wake') continue;
+    const target = new Date(now);
+    target.setHours(rule.hour, rule.minute, 0, 0);
+    if (target <= now) target.setDate(target.getDate() + 1);
+    if (!rule.daysOfWeek.includes(target.getDay()) || target.getTime() - now.getTime() > rule.sound.leadMinutes * 60_000) continue;
+    const dayKey = formatVoiceDayKey(target);
+    if (!hasTriggered(rule.id, dayKey)) return { rule, target, dayKey };
+  }
+  return null;
+}
+
+export function bedtimeSoundTiming(start: Date, sound: Extract<VoiceScheduleSound, { scene: 'bedtime' }>) {
+  const endAt = start.getTime() + sound.durationMinutes * 60_000;
+  const fadeAt = Math.max(start.getTime(), endAt - sound.fadeOutSeconds * 1000);
+  let nightEndAt: number | null = null;
+  if (sound.night) {
+    const [hour, minute] = sound.night.until.split(':').map(Number);
+    const cutoff = new Date(start);
+    cutoff.setHours(hour, minute, 0, 0);
+    if (cutoff <= start) cutoff.setDate(cutoff.getDate() + 1);
+    // A cutoff already passed during the bedtime track must not add another day.
+    if (cutoff.getTime() > endAt) nightEndAt = cutoff.getTime();
+  }
+  return { fadeAt, endAt, nightEndAt };
 }
 
 export function evaluateDueVoiceSchedules(

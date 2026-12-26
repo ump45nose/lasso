@@ -1008,3 +1008,44 @@ test('English polish accepts a single-letter English word and still skips Chines
   assert.deepEqual(await assistant.retryEnglishPolish(chineseId), { error: '没有可润色的英语会话。' });
   assert.equal(server.requests.length, 2);
 });
+
+test('wake sound uses the target weekday and date across midnight, independently of prewarm', () => {
+  const rule = { ...voice.defaultVoiceConfig().schedules[0], enabled: true, hour: 0, minute: 5,
+    daysOfWeek: [1], sound: { scene: 'wake', id: 'birds', leadMinutes: 10 } };
+  const due = (now, seen = () => false) => voice.evaluateDueWakeSound([rule], now, seen);
+  assert.equal(due(new Date(2026, 10, 29, 23, 54)), null);
+  const start = due(new Date(2026, 10, 29, 23, 55));
+  assert.equal(start.dayKey, '2026-11-30');
+  assert.equal(start.target.getTime(), new Date(2026, 10, 30, 0, 5).getTime());
+  assert.equal(due(new Date(2026, 10, 29, 23, 56), (id, day) => id === rule.id && day === '2026-11-30'), null);
+  assert.equal(due(new Date(2026, 10, 30, 23, 56)), null);
+  const pre = new Date(2026, 10, 30, 0, 1);
+  assert.equal(due(pre).rule.id, rule.id);
+  assert.equal(voice.evaluateDueVoiceSchedules([rule], pre, () => false, () => false).action, 'prewarm');
+  assert.equal(due(new Date(2026, 10, 30, 0, 5)), null);
+  rule.enabled = false;
+  assert.equal(due(pre), null);
+});
+
+test('bedtime fade belongs to total duration and night ends at the next local cutoff after bedtime starts', () => {
+  const start = new Date(2026, 10, 29, 23, 40);
+  const timing = voice.bedtimeSoundTiming(start, { durationMinutes: 45, fadeOutSeconds: 600, night: { until: '07:30' } });
+  assert.equal(timing.fadeAt, new Date(2026, 10, 30, 0, 15).getTime());
+  assert.equal(timing.endAt, new Date(2026, 10, 30, 0, 25).getTime());
+  assert.equal(timing.nightEndAt, new Date(2026, 10, 30, 7, 30).getTime());
+  const short = voice.bedtimeSoundTiming(start, { durationMinutes: 2, fadeOutSeconds: 600, night: { until: '23:41' } });
+  assert.equal(short.fadeAt, start.getTime());
+  assert.equal(short.nightEndAt, null);
+  assert.equal(voice.bedtimeSoundTiming(new Date(2026, 10, 30, 0, 20),
+    { durationMinutes: 45, fadeOutSeconds: 0, night: { until: '06:00' } }).nightEndAt, new Date(2026, 10, 30, 6).getTime());
+});
+
+test('schedules without sound retain legacy due results and have no lead-in', () => {
+  const rules = voice.defaultVoiceConfig().schedules.map(r => ({ ...r, enabled: true }));
+  for (const [minute, action] of [[9, null], [10, null], [15, 'prewarm'], [20, 'trigger'], [35, 'trigger'], [36, null]]) {
+    const now = new Date(2026, 10, 30, 8, minute);
+    assert.equal(voice.evaluateDueWakeSound(rules, now, () => false), null);
+    assert.deepEqual(voice.evaluateDueVoiceSchedules(rules, now, () => false, () => false),
+      action && { action, rule: rules[0], dayKey: '2026-11-30' });
+  }
+});

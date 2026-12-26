@@ -19,6 +19,12 @@ import {
   applyPronunciationForDisplay,
   applyPronunciationForSpeech,
   evaluateDueVoiceSchedules,
+  evaluateDueWakeSound,
+  bedtimeSoundTiming,
+  type VoiceSoundScene,
+  type VoiceSoundChoice,
+  type VoiceScheduleSound,
+  type VoiceSoundCommand,
   formatVoiceDayKey,
   inferIntentFromPlainText,
   inferSnoozeMinutesFromUserSpeech,
@@ -90,6 +96,17 @@ export class VoiceAssistant {
   private invitedReview: VoiceFullReview | null = null;
   private inviteRechecks = new Map<string, { ruleId: string; date: string; retryAtMs: number; graceEndMs: number }>();
   private scheduleTickActive = false;
+  private wakeAttempt: { id: string; target: number } | null = null;
+  private wakePrewarm: string | null = null;
+  private waking: { id: string; dayKey: string; output: string } | null = null;
+  private soundError: string | null = null;
+  private sound: {
+    token: string;
+    info: NonNullable<VoiceSnapshot['playingSound']>;
+    done: Promise<boolean>;
+    finish: (ok: boolean) => void;
+    sent: boolean;
+  } | null = null;
   private audioRestore: Promise<void> = Promise.resolve();
   private audioPreparation: Promise<string> | null = null;
   private polishJobs = new Map<string, { controller: AbortController; task: Promise<{ error: string | null }> }>();
@@ -117,7 +134,7 @@ export class VoiceAssistant {
 
   constructor(private readonly deps: VoiceAssistantDeps) {
     this.storage = new VoiceStorage(deps.secretBox);
-    this.hardware = new VoiceHardwareController();
+    this.hardware = new VoiceHardwareController(message => this.storage.log(message));
     this.geminiWeb = new VoiceGeminiWebChannel(msg => this.storage.log(msg));
     this.sources = new VoiceSourcesClient(this.storage.cacheDir);
     this.lastExternal = this.sources.getCachedExternal();
@@ -138,6 +155,7 @@ export class VoiceAssistant {
         this.shellState.phase !== 'idle' ||
         this.shellState.sessionMode !== 'chat' ||
         this.isPlayingAudio ||
+        this.sound ||
         this.pendingListen ||
         this.activeAbort ||
         this.scheduledSessionActive ||
@@ -200,6 +218,7 @@ export class VoiceAssistant {
       this.schedulerTimer = null;
     }
     this.cancelSession();
+    this.hardware.releaseWakeAssertion();
     for (const job of this.polishJobs.values()) job.controller.abort();
     this.geminiWeb.dispose();
     if (this.capsuleWindow && !this.capsuleWindow.isDestroyed()) this.capsuleWindow.destroy();
@@ -252,7 +271,7 @@ export class VoiceAssistant {
       markMounted = resolve;
     });
     this.capsuleShellMounted = markMounted;
-    const mountTimeoutMs = (globalThis as { uiShotsNode?: boolean }).uiShotsNode ? 150 : 2500;
+    const mountTimeoutMs = 2500;
     const ready = win
       .loadFile(this.deps.rendererFile, { query: { surface: 'voice-capsule' } })
       .then(
@@ -261,14 +280,21 @@ export class VoiceAssistant {
       )
       .finally(() => {
         if (this.capsuleReady === ready) this.capsuleReady = null;
-        if (this.capsuleShellMounted === markMounted) this.capsuleShellMounted = null;
+        if (this.capsuleShellMounted === markMounted) {
+          this.capsuleShellMounted = null;
+          if (this.sound) this.endSound(this.sound.token, '播放窗口未及时就绪');
+        }
         this.capsuleIdle.sync();
       });
     this.capsuleReady = ready;
     win.on('show', () => this.capsuleIdle.sync());
     win.on('hide', () => this.capsuleIdle.sync());
+    win.webContents.on('render-process-gone', () => {
+      if (this.capsuleWindow === win && this.sound) this.endSound(this.sound.token, '播放进程已退出');
+    });
     win.on('closed', () => {
       if (this.capsuleWindow === win) {
+        if (this.sound) this.endSound(this.sound.token, '播放窗口已关闭');
         this.capsuleWindow = null;
         this.capsuleReady = null;
         if (this.capsuleShellMounted === markMounted) this.capsuleShellMounted = null;
@@ -331,6 +357,8 @@ export class VoiceAssistant {
 
   getSnapshot(): VoiceSnapshot {
     return {
+      playingSound: this.sound?.info ?? null,
+      soundError: this.soundError,
       config: this.storage.getConfig(),
       history: this.storage.getHistory(),
       personaMarkdown: this.storage.getPersonaMarkdown(),
@@ -479,6 +507,7 @@ export class VoiceAssistant {
     if (this.review || this.shellState.sessionMode === 'review_invite') { this.cancelSession(); return; }
     const mins = Math.max(1, Math.min(60, Math.round(minutes)));
     const target = new Date(Date.now() + mins * 60_000);
+    if (this.waking) this.storage.markTriggered(this.waking.id, this.waking.dayKey);
     this.snoozeDeadline = target;
     if (ruleId) this.snoozeRuleId = ruleId;
     this.abortCurrentRun();
@@ -495,14 +524,115 @@ export class VoiceAssistant {
     this.notifyAll();
   }
 
+  private playSound(
+    ruleId: string, scene: VoiceSoundScene, choice: VoiceSoundChoice,
+    timing: { fadeInMs: number; fadeAt?: number; endAt?: number }, preview = false
+  ): Promise<boolean> {
+    const token = randomUUID();
+    this.soundError = null;
+    try {
+      const url = this.storage.soundUrl(scene, choice.id);
+      const win = this.ensureCapsuleWindow();
+      let finish!: (ok: boolean) => void;
+      const done = new Promise<boolean>(resolve => { finish = resolve; });
+      this.sound = { token, info: { ruleId, scene, id: choice.id, preview }, done, finish, sent: false };
+      this.notifyAll();
+      const play = () => {
+        if (this.sound?.token !== token) return;
+        if (win.isDestroyed()) { this.endSound(token, '播放窗口已关闭'); return; }
+        const command: VoiceSoundCommand = { kind: 'play', token, url, volume: choice.volume, ...timing };
+        this.sound.sent = true;
+        win.webContents.send('voice:sound', command);
+      };
+      if (this.capsuleReady) void this.capsuleReady.then(play).catch(error => this.endSound(token, String(error)));
+      else play();
+      return done;
+    } catch (error) {
+      this.endSound(token, String(error));
+      return Promise.resolve(false);
+    }
+  }
+
+  private endSound(token: string, error?: string): void {
+    if (this.sound && this.sound.token !== token) return;
+    if (error) {
+      this.storage.log(`场景声音播放失败 ${error}`);
+      this.soundError = '场景声音播放失败，请检查清单和音频文件。';
+    }
+    this.sound?.finish(!error);
+    this.sound = null;
+    this.capsuleIdle.sync();
+    this.notifyAll();
+  }
+
+  private async stopSound(fadeMs = 200): Promise<void> {
+    const sound = this.sound;
+    if (!sound) return;
+    const win = this.capsuleWindow;
+    if (!sound.sent || !win || win.isDestroyed()) { this.endSound(sound.token); return; }
+    const command: VoiceSoundCommand = { kind: 'stop', token: sound.token, fadeMs };
+    win.webContents.send('voice:sound', command);
+    await sound.done;
+  }
+
+  private async playBedtime(ruleId: string, sound: Extract<VoiceScheduleSound, { scene: 'bedtime' }>, ctrl: AbortController) {
+    const { fadeAt, endAt, nightEndAt } = bedtimeSoundTiming(new Date(), sound);
+    try {
+      const ok = await this.playSound(ruleId, 'bedtime', sound, {
+        fadeInMs: sound.fadeInSeconds * 1000, fadeAt, endAt
+      });
+      if (ok && !ctrl.signal.aborted && sound.night && nightEndAt && nightEndAt > Date.now()) {
+        await this.playSound(ruleId, 'night', sound.night, {
+          fadeInMs: 2000, fadeAt: nightEndAt - 2000, endAt: nightEndAt
+        });
+      }
+    } finally {
+      if (this.activeAbort === ctrl) {
+        this.activeAbort = null;
+        await this.restoreScheduledAudio();
+      }
+    }
+  }
+
+  private async startWakeSound(rule: VoiceScheduleRule, dayKey: string, target: Date) {
+    const sound = rule.sound;
+    if (sound?.scene !== 'wake') return;
+    this.cancelSession();
+    this.wakeAttempt = { id: rule.id, target: target.getTime() };
+    const ctrl = new AbortController();
+    this.activeAbort = ctrl;
+    this.scheduledSessionActive = true;
+    this.snoozeRuleId = rule.id;
+    try {
+      const output = await this.prepareScheduledAudio(rule, ctrl.signal);
+      if (ctrl.signal.aborted) return;
+      this.waking = { id: rule.id, dayKey, output };
+      const remaining = target.getTime() - Date.now();
+      void this.playSound(rule.id, 'wake', sound, { fadeInMs: Math.max(0, Math.min(sound.fadeInSeconds * 1000, remaining)) })
+        .then(ok => {
+          // 起床声播放失败时立即释放设备与防休眠，到点按普通叫醒流程重新准备。
+          if (!ok && this.activeAbort === ctrl && this.waking?.id === rule.id) this.cancelSession();
+        });
+    } catch (error) {
+      if (ctrl.signal.aborted) return;
+      this.storage.log(`起床声准备失败 ${error}`);
+      this.cancelSession();
+    }
+  }
+
   private restoreScheduledAudio(): Promise<void> {
+    this.waking = null;
+    const stopped = this.sound ? this.stopSound() : null;
     if (this.scheduledSessionActive) {
       this.scheduledSessionActive = false;
       const preparation = this.audioPreparation;
       this.audioRestore = this.audioRestore.then(async () => {
+        await stopped;
         await preparation?.catch(() => {});
         await this.hardware.restoreAudioSession();
-      }).catch(() => {});
+      }).catch(error => this.storage.log(`恢复音频设备失败 ${error}`)).finally(() => this.capsuleIdle.sync());
+    } else if (stopped) {
+      this.audioRestore = this.audioRestore.then(() => stopped);
     }
     return this.audioRestore;
   }
@@ -1304,6 +1434,7 @@ export class VoiceAssistant {
     }
     this.inviteRechecks.delete(key);
     if (decision !== 'invite' || !full || this.isSessionActive()) return;
+    if (this.scheduledSessionActive || this.sound) this.cancelSession();
     this.invitedReview = full;
     const ctrl = new AbortController(); this.activeAbort = ctrl;
     this.scheduledSessionActive = true;
@@ -1462,21 +1593,23 @@ export class VoiceAssistant {
     );
   }
 
-  async triggerScheduleNow(ruleId: string, isSnoozeRetry = false): Promise<void> {
+  async triggerScheduleNow(ruleId: string, isSnoozeRetry = false, now = new Date()): Promise<void> {
     const cfg = this.storage.getConfig();
     const rule = cfg.schedules.find(s => s.id === ruleId);
     if (!rule) return;
     if (rule.actionKind === 'review_invite') { await this.checkReviewInvite(rule, new Date()); return; }
 
-    this.cancelSession();
+    const dayKey = formatVoiceDayKey(now);
+    const lead = !isSnoozeRetry && this.waking?.id === rule.id && this.waking.dayKey === dayKey ? this.waking : null;
+    if (!lead) this.cancelSession();
+    this.waking = null;
     this.snoozeDeadline = null;
     this.snoozeRuleId = rule.id;
-    const ctrl = new AbortController();
+    const ctrl = lead && this.activeAbort ? this.activeAbort : new AbortController();
     this.activeAbort = ctrl;
     this.scheduledSessionActive = true;
 
-    const now = new Date();
-    const dayKey = formatVoiceDayKey(now);
+    let bedtimeStarted = false;
     this.storage.markTriggered(rule.id, dayKey);
     this.updateShell({
       phase: 'thinking',
@@ -1491,8 +1624,11 @@ export class VoiceAssistant {
     });
 
     try {
-      const output = await this.prepareScheduledAudio(rule, ctrl.signal);
+      const output = lead?.output ?? await this.prepareScheduledAudio(rule, ctrl.signal);
       if (ctrl.signal.aborted) return;
+      if (!lead && rule.sound?.scene === 'wake') {
+        void this.playSound(rule.id, 'wake', rule.sound, { fadeInMs: Math.min(2000, rule.sound.fadeInSeconds * 1000) });
+      }
       this.storage.log(`Schedule triggered: ${rule.name} output=${output} retry=${isSnoozeRetry}`);
 
       let openingAudio: SynthesizedVoiceAudio | null = null;
@@ -1531,7 +1667,9 @@ export class VoiceAssistant {
       } else {
         const fallback = `${cfg.userName}，${rule.name}时间到了，网络刚刚没连上，记得看一下安排哦。`;
         this.updateShell({ phase: 'speaking', level: 0.45, subtitle: fallback });
-        await this.hardware.speakEmergencyFallback(fallback);
+        if (this.sound) this.capsuleWindow?.webContents.send('voice:sound', { kind: 'duck', active: true });
+        await this.hardware.speakEmergencyFallback(fallback, ctrl.signal);
+        if (!ctrl.signal.aborted && this.sound) this.capsuleWindow?.webContents.send('voice:sound', { kind: 'duck', active: false });
       }
       if (ctrl.signal.aborted) return;
 
@@ -1543,13 +1681,20 @@ export class VoiceAssistant {
           signal: ctrl.signal
         });
         if (ctrl.signal.aborted) return;
-        if (!replied && !isSnoozeRetry && rule.retryOnNoReplyMinutes > 0) {
+        if (!replied && !isSnoozeRetry && rule.sound?.scene !== 'bedtime' && rule.retryOnNoReplyMinutes > 0) {
           this.snoozeSession(rule.retryOnNoReplyMinutes, rule.id);
           return;
         }
       }
+      if (rule.sound?.scene === 'bedtime') {
+        this.updateShell({ phase: 'idle', isScheduledSession: false, sessionTitle: '', subtitle: '' });
+        bedtimeStarted = true;
+        void this.playBedtime(rule.id, rule.sound, ctrl);
+        return;
+      }
+      if (rule.sound?.scene === 'wake') await this.stopSound(rule.sound.fadeOutSeconds * 1000);
     } finally {
-      if (this.activeAbort === ctrl) {
+      if (this.activeAbort === ctrl && !bedtimeStarted) {
         await this.restoreScheduledAudio();
         if (this.activeAbort === ctrl) {
           this.activeAbort = null;
@@ -1566,7 +1711,7 @@ export class VoiceAssistant {
     if (this.scheduleTickActive) return;
     this.scheduleTickActive = true;
     try { await this.runScheduleTick(now); }
-    catch { this.storage.log('Voice schedule check failed'); }
+    catch (error) { this.storage.log(`Voice schedule check failed: ${error}`); }
     finally { this.scheduleTickActive = false; }
   }
 
@@ -1578,6 +1723,13 @@ export class VoiceAssistant {
       return;
     }
     const cfg = this.storage.getConfig();
+    if (this.waking && this.wakeAttempt) {
+      const rule = cfg.schedules.find(r => r.id === this.waking?.id);
+      const target = new Date(this.wakeAttempt.target);
+      if (!cfg.enabled || !rule?.enabled || rule.sound?.scene !== 'wake' || !rule.daysOfWeek.includes(target.getDay()) ||
+          target.getHours() !== rule.hour || target.getMinutes() !== rule.minute ||
+          now.getTime() >= target.getTime() + (rule.graceMinutes + 1) * 60_000) this.cancelSession();
+    }
     if (!cfg.enabled || this.isSessionActive()) return;
     this.storage.reloadMemory();
     for (const [key, retry] of this.inviteRechecks) {
@@ -1587,6 +1739,10 @@ export class VoiceAssistant {
       if (rule) await this.checkReviewInvite(rule, now, retry);
       return;
     }
+    const lead = evaluateDueWakeSound(cfg.schedules, now, (id, day) => this.storage.hasTriggered(id, day));
+    if (lead && (this.wakeAttempt?.id !== lead.rule.id || this.wakeAttempt.target !== lead.target.getTime())) {
+      await this.startWakeSound(lead.rule, lead.dayKey, lead.target);
+    }
     const due = evaluateDueVoiceSchedules(
       cfg.schedules,
       now,
@@ -1595,12 +1751,19 @@ export class VoiceAssistant {
     );
     if (!due) return;
     if (due.action === 'prewarm') {
-      await this.prewarmSchedule(due.rule.id, now).catch(err => {
+      const key = `${due.rule.id}:${due.dayKey}`;
+      if (this.wakePrewarm === key) return;
+      const prewarm = this.prewarmSchedule(due.rule.id, now).catch(err => {
         this.storage.log(`Prewarm error: ${err instanceof Error ? err.message : String(err)}`);
       });
+      if (due.rule.sound?.scene === 'wake') {
+        // A slow network request must not block the next lead-in or broadcast tick.
+        this.wakePrewarm = key;
+        void prewarm.finally(() => { if (this.wakePrewarm === key) this.wakePrewarm = null; });
+      } else await prewarm;
     } else {
       if (due.rule.actionKind === 'review_invite') await this.checkReviewInvite(due.rule, now);
-      else await this.triggerScheduleNow(due.rule.id, false);
+      else await this.triggerScheduleNow(due.rule.id, false, now);
     }
   }
 
@@ -1611,6 +1774,26 @@ export class VoiceAssistant {
       if (!this.ownsCapsule(ev)) this.deps.assertLocal(ev);
     };
 
+    ipcMain.handle('voice:sound-catalog', ev => {
+      this.deps.assertLocal(ev);
+      if (this.soundError) {
+        this.soundError = null;
+        this.notifyAll();
+      }
+      return this.storage.getSoundCatalog();
+    });
+    ipcMain.handle('voice:preview-sound', (ev, ruleId: string, scene: VoiceSoundScene) => {
+      this.deps.assertLocal(ev);
+      if (this.sound || this.scheduledSessionActive || this.isSessionActive()) return;
+      const sound = this.storage.getConfig().schedules.find(rule => rule.id === ruleId)?.sound;
+      const choice = sound?.scene === scene ? sound : sound?.scene === 'bedtime' && scene === 'night' ? sound.night : null;
+      if (!choice) return;
+      const endAt = Date.now() + 20_000;
+      void this.playSound(ruleId, scene, choice, { fadeInMs: 250, fadeAt: endAt - 300, endAt }, true);
+    });
+    ipcMain.on('voice:sound-ended', (ev, token: string, error?: string) => {
+      if (this.ownsCapsule(ev) && this.sound?.token === token) this.endSound(token, error);
+    });
     ipcMain.handle('voice:snapshot', ev => {
       assertSettingsOrCapsule(ev);
       return this.getSnapshot();
@@ -1618,6 +1801,13 @@ export class VoiceAssistant {
     ipcMain.handle('voice:save-config', (ev, next: VoiceConfig) => {
       this.deps.assertLocal(ev);
       const saved = this.storage.saveConfig(next);
+      const playing = this.sound?.info;
+      if (playing) {
+        const rule = saved.schedules.find(r => r.id === playing.ruleId);
+        const selected = rule?.sound;
+        const choice = playing.scene === 'night' && selected?.scene === 'bedtime' ? selected.night : selected;
+        if (!saved.enabled || !rule || choice?.id !== playing.id) this.cancelSession();
+      }
       this.syncMetadata();
       return saved;
     });
@@ -1740,6 +1930,10 @@ export class VoiceAssistant {
     });
     ipcMain.handle('voice:cancel', ev => {
       assertSettingsOrCapsule(ev);
+      if (this.sound?.info.preview) return this.stopSound();
+      if (this.waking) this.storage.markTriggered(this.waking.id, this.waking.dayKey);
+      // 用户在已延后状态下点「取消提醒」，同时撤销延后期限。
+      if (this.shellState.phase === 'snoozed') { this.snoozeDeadline = null; this.snoozeRuleId = null; }
       this.cancelSession();
     });
     ipcMain.handle('voice:snooze', (ev, minutes: number) => {
