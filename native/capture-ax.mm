@@ -1,4 +1,5 @@
 #include <node_api.h>
+#include "island-blocker-math.h"
 #import <Cocoa/Cocoa.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <QuartzCore/QuartzCore.h>
@@ -1388,7 +1389,13 @@ static struct {
 } g_blocker_suspension = {};
 static bool g_blocker_wanted = false;
 static NSRect g_blocker_screen_frame = {};
+static bool g_blocker_physical_notch = false;
+static double g_blocker_slot_left = 0.0;
+static double g_blocker_slot_right = 0.0;
 static double g_blocker_capsule_w = 188.0;
+static double g_blocker_target_slot_w = 0.0;
+static double g_blocker_measured_pad = 16.0;
+static bool g_last_good_physical_notch = false;
 static double g_blocker_left_menu_right = 320.0;
 static double g_last_good_pref_pos = 0.0;
 static double g_last_good_screen_w = 0.0;
@@ -1404,8 +1411,6 @@ static int g_blocker_calib_gen = 0;
 static int g_blocker_verify_gen = 0;
 static int g_island_screen_params_gen = 0;
 
-static void startBlockerCalibration(double screenOriginX, double screenTopY, double screenWidth,
-                                    double screenCenterX, double capsuleW, double leftMenuRightX);
 static void scheduleBlockerVerifyOrRecalibOnMain(int delayMs, bool resetRetries, bool bypassCooldown = false);
 
 static double measureLeftMenuRightX(NSRect frame, double screenWidth) {
@@ -1455,6 +1460,54 @@ static double measureLeftMenuRightX(NSRect frame, double screenWidth) {
     g_cached_left_menu_right = leftMenuRightX;
   }
   return leftMenuRightX;
+}
+
+struct PrimaryDisplayGeometry : BlockerTarget {
+  double notchWidth = 156.0;
+  double notchHeight = 28.0;
+  double menuBarHeight = 28.0;
+  double leftSafeWidth = 132.0;
+  double rightSafeWidth = 56.0;
+  double anchorX = 0.0;
+};
+
+static PrimaryDisplayGeometry resolvePrimaryDisplayGeometry(NSScreen* screen, double leftMenuRightX) {
+  PrimaryDisplayGeometry geo{};
+  NSRect frame = screen.frame;
+  geo.menuBarHeight = std::max(24.0, (double)(NSMaxY(frame) - NSMaxY(screen.visibleFrame)));
+  geo.leftMenuRightX = leftMenuRightX;
+  // Slot edges are absolute screen coordinates. The island anchor is display-relative.
+  if (@available(macOS 12.0, *)) {
+    NSEdgeInsets insets = screen.safeAreaInsets;
+    NSRect leftAux = screen.auxiliaryTopLeftArea;
+    NSRect rightAux = screen.auxiliaryTopRightArea;
+    if (insets.top > 0.0 && leftAux.size.width > 0.0 && rightAux.size.width > 0.0) {
+      double notchLeftX = NSMaxX(leftAux);
+      double notchRightX = NSMinX(rightAux);
+      geo.physicalNotch = true;
+      geo.notchWidth = std::max(120.0, notchRightX - notchLeftX);
+      geo.notchHeight = insets.top;
+      geo.menuBarHeight = std::max(geo.menuBarHeight, geo.notchHeight);
+      double leftFree = (notchLeftX - 6.0) - (leftMenuRightX + 12.0);
+      geo.leftSafeWidth = std::clamp(leftFree, 140.0, 180.0);
+      geo.rightSafeWidth = 0.0;
+      geo.anchorX = ((notchLeftX + notchRightX) / 2.0) - frame.origin.x;
+      geo.slotWidth = geo.leftSafeWidth;
+      geo.slotLeft = notchLeftX - geo.slotWidth;
+      geo.slotRight = notchLeftX;
+      return geo;
+    }
+  }
+  geo.anchorX = frame.size.width / 2.0;
+  geo.slotWidth = geo.leftSafeWidth + geo.rightSafeWidth;
+  geo.slotLeft = NSMidX(frame) - geo.slotWidth * 0.5;
+  geo.slotRight = NSMidX(frame) + geo.slotWidth * 0.5;
+  return geo;
+}
+
+static BlockerTarget currentBlockerTarget() {
+  return {g_blocker_physical_notch, g_blocker_slot_left, g_blocker_slot_right,
+          g_blocker_capsule_w, g_blocker_left_menu_right};
 }
 
 static void callIslandAnchorJS(napi_env env, napi_value cb, void*, void*) {
@@ -1564,7 +1617,7 @@ static void ensureBlockerEnvObserversOnMain() {
   g_blocker_screen_params_obs = [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification*) {
     g_cached_front_pid = 0;
     if (g_blocker_wanted) scheduleBlockerVerifyOrRecalibOnMain(450, true);
-    // A physical notch has no blocker. Re-read NSScreen after it settles even in that case.
+    // Re-read the primary display even when the blocker is disabled.
     int gen = ++g_island_screen_params_gen;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 450 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
       if (gen != g_island_screen_params_gen) return;
@@ -1617,6 +1670,11 @@ static void resetBlockerSlotOnMain() {
   g_blocker_pending_bypass = false;
   g_has_blocker_slot_anchor = false;
   g_blocker_screen_frame = NSZeroRect;
+  g_blocker_physical_notch = false;
+  g_blocker_slot_left = g_blocker_slot_right = 0.0;
+  g_blocker_capsule_w = 188.0;
+  g_blocker_target_slot_w = 0.0;
+  g_blocker_measured_pad = 16.0;
   removeBlockerItemOnMain();
   clearBlockerDefaults();
 }
@@ -1658,7 +1716,7 @@ static bool validBlockerWindowFrame(double screenOriginX, double screenTopY, dou
   if (!g_island_blocker_item || !g_island_blocker_item.button || !g_island_blocker_item.button.window) return false;
   NSRect bf = g_island_blocker_item.button.window.frame;
   if (bf.size.height <= 0.0 ||
-      bf.origin.y < screenTopY - 45.0 ||
+      bf.origin.y < screenTopY - 50.0 ||
       bf.origin.y > screenTopY + 4.0 ||
       bf.origin.x <= screenOriginX + 120.0 ||
       NSMaxX(bf) > screenOriginX + screenWidth + 4.0) {
@@ -1676,11 +1734,11 @@ static bool isBlockerOnDifferentScreen(NSRect primaryFrame) {
 
 // The same status item follows menu bar focus. Keep its observers and calibrated position
 // while releasing the slot on secondary screens. Setting length can synchronously notify us.
-static bool handleActiveBlockerScreenChange(NSRect targetFrame, double capsuleW) {
+static bool handleActiveBlockerScreenChange(NSRect targetFrame) {
   if (isBlockerOnDifferentScreen(targetFrame)) {
     if (!g_blocker_suspension.onSecondary) {
       double length = g_island_blocker_item.length;
-      g_blocker_suspension.length = length >= 8.0 ? length : std::max(8.0, capsuleW - 16.0);
+      g_blocker_suspension.length = length >= 8.0 ? length : std::max(8.0, g_blocker_target_slot_w - g_blocker_measured_pad);
       g_blocker_suspension.onSecondary = true;
       g_island_blocker_item.length = 0.001;
       hideBlockerWindow();
@@ -1726,8 +1784,16 @@ static void pollBlockerFrame(int gen, double screenOriginX, double screenTopY, d
   });
 }
 
-static void attachBlockerWindowObservers(int gen, double screenOriginX, double screenTopY,
-                                         double screenWidth, double capsuleW, double capsuleRight) {
+static bool activeBlockerDrifted(NSRect bf) {
+  double midRelX = NSMidX(bf) - g_blocker_screen_frame.origin.x;
+  if (!g_blocker_physical_notch && std::abs(midRelX - g_blocker_slot_anchor_x) >= 0.5) {
+    g_blocker_slot_anchor_x = midRelX;
+    notifyIslandAnchorChanged();
+  }
+  return activeBlockerNeedsRecalib(currentBlockerTarget(), NSMaxX(bf), midRelX, g_blocker_settled_anchor_x);
+}
+
+static void attachBlockerWindowObservers(int gen) {
   detachBlockerWindowObservers();
   if (!g_island_blocker_item || !g_island_blocker_item.button || !g_island_blocker_item.button.window) return;
   NSWindow* win = g_island_blocker_item.button.window;
@@ -1736,7 +1802,7 @@ static void attachBlockerWindowObservers(int gen, double screenOriginX, double s
     if (gen != g_blocker_calib_gen) return;
     hideBlockerWindow();
     NSRect bf = NSZeroRect;
-    bool valid = validBlockerWindowFrame(screenOriginX, screenTopY, screenWidth, &bf);
+    bool valid = validBlockerWindowFrame(targetFrame.origin.x, NSMaxY(targetFrame), targetFrame.size.width, &bf);
 
     if (g_blocker_mode == BlockerMode::NeedsCalib) {
       // Deferred on a secondary display via a 0.001pt invisible sentinel; once focus returns to primary
@@ -1756,9 +1822,9 @@ static void attachBlockerWindowObservers(int gen, double screenOriginX, double s
         }
         return;
       }
-      // Leftmost status bar icons crossed into the capsule zone — carve out a 188pt slot.
+      // Reprobe when the sentinel crosses into the reserved area.
       // Never drop movements during cooldown: schedule for the cooldown deadline instead.
-      if (NSMaxX(bf) <= capsuleRight + 1.0) {
+      if (NSMaxX(bf) <= g_blocker_slot_right + 1.0) {
         int delayMs = std::max(350, (int)std::ceil((2.1 - elapsed) * 1000.0));
         scheduleBlockerVerifyOrRecalibOnMain(delayMs, false);
       }
@@ -1766,11 +1832,11 @@ static void attachBlockerWindowObservers(int gen, double screenOriginX, double s
     }
 
     if (g_blocker_mode != BlockerMode::Active) return;
-    if (handleActiveBlockerScreenChange(targetFrame, capsuleW)) return;
+    if (handleActiveBlockerScreenChange(targetFrame)) return;
 
     double now = CFAbsoluteTimeGetCurrent();
     double elapsed = now - g_blocker_last_calib_time;
-    if (!valid || bf.size.width < capsuleW - 8.0) {
+    if (!valid || bf.size.width < g_blocker_target_slot_w - 8.0) {
       if (now < g_blocker_suspension.restoringUntil) {
         int remainingMs = std::max(50, (int)std::ceil((g_blocker_suspension.restoringUntil - now) * 1000.0));
         scheduleBlockerVerifyOrRecalibOnMain(remainingMs, false, true);
@@ -1782,14 +1848,7 @@ static void attachBlockerWindowObservers(int gen, double screenOriginX, double s
     }
     g_blocker_suspension.restoringUntil = 0.0;
 
-    double nextAnchor = NSMidX(bf) - screenOriginX;
-    if (std::abs(nextAnchor - g_blocker_slot_anchor_x) >= 0.5) {
-      g_blocker_slot_anchor_x = nextAnchor;
-      notifyIslandAnchorChanged();
-    }
-    // Only recalibrate if the slot drifted substantially (> 96pt) AFTER settling (e.g. a wide item
-    // like Nook appeared or closed). Comparing against g_blocker_settled_anchor_x guarantees no loop.
-    if (std::abs(nextAnchor - g_blocker_settled_anchor_x) > 96.0) {
+    if (activeBlockerDrifted(bf)) {
       int delayMs = std::max(650, (int)std::ceil((6.1 - elapsed) * 1000.0));
       scheduleBlockerVerifyOrRecalibOnMain(delayMs, false);
     }
@@ -1800,8 +1859,7 @@ static void attachBlockerWindowObservers(int gen, double screenOriginX, double s
   g_blocker_screen_obs = [nc addObserverForName:NSWindowDidChangeScreenNotification object:win queue:[NSOperationQueue mainQueue] usingBlock:onWindowGeometry];
 }
 
-static void enterSentinelMode(int gen, double screenOriginX, double screenTopY,
-                              double screenWidth, double capsuleW, double capsuleRight) {
+static void enterSentinelMode(int gen) {
   if (gen != g_blocker_calib_gen) return;
   g_last_good_pref_pos = 0.0;
   g_has_blocker_slot_anchor = false;
@@ -1811,15 +1869,14 @@ static void enterSentinelMode(int gen, double screenOriginX, double screenTopY,
     g_island_blocker_item.length = 0.001;
     hideBlockerWindow();
     g_blocker_mode = BlockerMode::Sentinel;
-    attachBlockerWindowObservers(gen, screenOriginX, screenTopY, screenWidth, capsuleW, capsuleRight);
+    attachBlockerWindowObservers(gen);
   } else {
     g_blocker_mode = BlockerMode::NeedsCalib;
   }
   notifyIslandAnchorChanged();
 }
 
-static void deferBlockerForSecondaryScreen(int gen, double screenOriginX, double screenTopY,
-                                           double screenWidth, double capsuleW, double capsuleRight) {
+static void deferBlockerForSecondaryScreen(int gen) {
   if (gen != g_blocker_calib_gen) return;
   g_blocker_last_calib_time = CFAbsoluteTimeGetCurrent();
   g_has_blocker_slot_anchor = false;
@@ -1829,30 +1886,31 @@ static void deferBlockerForSecondaryScreen(int gen, double screenOriginX, double
     // immediately when active display focus returns to primary (even within the same app).
     g_island_blocker_item.length = 0.001;
     hideBlockerWindow();
-    attachBlockerWindowObservers(gen, screenOriginX, screenTopY, screenWidth, capsuleW, capsuleRight);
+    attachBlockerWindowObservers(gen);
   }
   notifyIslandAnchorChanged();
 }
 
-static void commitSettledBlocker(int gen, double prefPos, double screenOriginX, double screenTopY,
-                                 double screenWidth, double capsuleW, double capsuleRight, NSRect settledBf, bool settledValid,
-                                 bool allowDelayedRetry = true) {
+static void commitSettledBlocker(int gen, double prefPos, double desiredSlotW, NSRect settledBf, bool settledValid) {
   if (gen != g_blocker_calib_gen) return;
   g_blocker_last_calib_time = CFAbsoluteTimeGetCurrent();
-  if (settledValid && settledBf.size.width >= capsuleW - 8.0) {
-    g_blocker_slot_anchor_x = NSMidX(settledBf) - screenOriginX;
+  if (settledValid && settledBf.size.width >= desiredSlotW - 8.0) {
+    g_blocker_target_slot_w = desiredSlotW;
+    g_blocker_measured_pad = std::clamp(settledBf.size.width - g_island_blocker_item.length, 0.0, 32.0);
+    g_blocker_slot_anchor_x = NSMidX(settledBf) - g_blocker_screen_frame.origin.x;
     g_blocker_settled_anchor_x = g_blocker_slot_anchor_x;
     g_has_blocker_slot_anchor = true;
     g_last_good_pref_pos = prefPos;
-    g_last_good_screen_w = screenWidth;
+    g_last_good_screen_w = g_blocker_screen_frame.size.width;
+    g_last_good_physical_notch = g_blocker_physical_notch;
     g_blocker_fail_retries = 0;
     g_blocker_mode = BlockerMode::Active;
-    attachBlockerWindowObservers(gen, screenOriginX, screenTopY, screenWidth, capsuleW, capsuleRight);
+    attachBlockerWindowObservers(gen);
   } else {
     removeBlockerItemOnMain();
     g_has_blocker_slot_anchor = false;
     g_blocker_mode = BlockerMode::NeedsCalib;
-    if (allowDelayedRetry && !isScreenLockedOrOffConsole() && g_blocker_fail_retries < 2) {
+    if (!isScreenLockedOrOffConsole() && g_blocker_fail_retries < 2) {
       g_blocker_fail_retries++;
       scheduleBlockerVerifyOrRecalibOnMain(1500, false, true);
     }
@@ -1860,181 +1918,162 @@ static void commitSettledBlocker(int gen, double prefPos, double screenOriginX, 
   notifyIslandAnchorChanged();
 }
 
-static void finalizeBlockerWidth(int gen, double prefPos, double screenOriginX, double screenTopY,
-                                 double screenWidth, double capsuleLeft, double capsuleRight, double probeWidth,
+static void finalizeBlockerWidth(int gen, double prefPos, BlockerTarget target, double probeWidth,
                                  bool sawLeftOfRightEdge, NSRect bf) {
   if (gen != g_blocker_calib_gen) return;
   double rightEdge = NSMaxX(bf);
-  double capsuleW = capsuleRight - capsuleLeft;
-
-  // If every status item already sits to the right of the capsule even when the probe is pushed
-  // all the way left, no menu bar icon overlaps the capsule — keep a 0.001pt invisible far-left
-  // sentinel so NSWindowDidMoveNotification wakes calibration immediately if icons grow leftward.
-  if (!sawLeftOfRightEdge && rightEdge >= capsuleRight + 4.0) {
-    enterSentinelMode(gen, screenOriginX, screenTopY, screenWidth, capsuleW, capsuleRight);
+  auto decision = decideBlockerFinalize(target, rightEdge, sawLeftOfRightEdge);
+  if (decision.enterSentinel) {
+    enterSentinelMode(gen);
     return;
   }
 
-  // Measure the actual NSStatusBarWindow padding (e.g. 16pt on macOS 27) so the reserved window frame
-  // matches capsuleW 1:1 with zero exposed gap and zero neighbor overlap.
-  double pad = std::clamp((double)bf.size.width - probeWidth, 0.0, 32.0);
-  double targetLen = std::max(8.0, std::round(capsuleW - pad));
-  if (g_island_blocker_item && g_island_blocker_item.length != targetLen) {
-    g_island_blocker_item.length = targetLen;
-  }
+  // Subtract the actual window padding so the left edge aligns with the wing.
+  double desiredSlotW = decision.desiredSlotW;
+  double pad = std::clamp(bf.size.width - probeWidth, 0.0, 32.0);
+  double targetLen = std::max(8.0, std::round(desiredSlotW - pad));
+  if (g_island_blocker_item.length != targetLen) g_island_blocker_item.length = targetLen;
 
-  pollBlockerFrame(gen, screenOriginX, screenTopY, screenWidth, capsuleW, rightEdge + 16.0, 0, ^(NSRect settledBf, bool settledValid) {
-    if (gen != g_blocker_calib_gen) return;
-    if (settledValid && g_island_blocker_item && std::abs(settledBf.size.width - capsuleW) >= 2.0) {
-      double adjusted = std::clamp(std::round(g_island_blocker_item.length + (capsuleW - settledBf.size.width)), 8.0, capsuleW);
+  NSRect frame = g_blocker_screen_frame;
+  // Observe a jump across the notch immediately instead of polling for the old right edge.
+  double maxExpectedRight = target.physicalNotch ? 0.0 : rightEdge + 16.0;
+  auto finish = ^(NSRect settledBf, bool settledValid) {
+    if (settledValid && blockerSettledOutsideNotchZone(target, NSMaxX(settledBf))) {
+      enterSentinelMode(gen);
+      return;
+    }
+    commitSettledBlocker(gen, prefPos, desiredSlotW, settledBf, settledValid);
+  };
+  pollBlockerFrame(gen, frame.origin.x, NSMaxY(frame), frame.size.width, desiredSlotW, maxExpectedRight, 0,
+                   ^(NSRect settledBf, bool settledValid) {
+    if (settledValid && !blockerSettledOutsideNotchZone(target, NSMaxX(settledBf)) &&
+        std::abs(settledBf.size.width - desiredSlotW) >= 2.0) {
+      double adjusted = std::clamp(std::round(g_island_blocker_item.length + (desiredSlotW - settledBf.size.width)),
+                                   8.0, desiredSlotW);
       if (std::abs(adjusted - g_island_blocker_item.length) >= 1.0) {
         g_island_blocker_item.length = adjusted;
-        pollBlockerFrame(gen, screenOriginX, screenTopY, screenWidth, capsuleW, rightEdge + 16.0, 4, ^(NSRect finalBf, bool finalValid) {
-          commitSettledBlocker(gen, prefPos, screenOriginX, screenTopY, screenWidth, capsuleW, capsuleRight, finalBf, finalValid);
-        });
+        pollBlockerFrame(gen, frame.origin.x, NSMaxY(frame), frame.size.width, desiredSlotW, maxExpectedRight, 4, finish);
         return;
       }
     }
-    commitSettledBlocker(gen, prefPos, screenOriginX, screenTopY, screenWidth, capsuleW, capsuleRight, settledBf, settledValid);
+    finish(settledBf, settledValid);
   });
 }
 
-static void runBlockerCalibStep(int gen, int step, double lo, double hi, double bestPos, double bestScore,
-                                bool sawLeftOfRightEdge, double screenOriginX, double screenTopY,
-                                double screenWidth, double capsuleLeft, double capsuleRight,
-                                double leftMenuRightX, double probeWidth) {
+static void runBlockerCalibStep(int gen, BlockerTarget target, double probeWidth, BlockerCalibSearch search) {
   if (gen != g_blocker_calib_gen) return;
-  double mid = std::round((lo + hi) * 0.5);
-  double screenCenterX = (capsuleLeft + capsuleRight) * 0.5;
-  double capsuleW = capsuleRight - capsuleLeft;
+  NSRect frame = g_blocker_screen_frame;
+  double mid = search.midpoint();
   createBlockerItemAtPos(mid, probeWidth);
-  pollBlockerFrame(gen, screenOriginX, screenTopY, screenWidth, 0.0, 0.0, 0, ^(NSRect bf, bool valid) {
-    if (gen != g_blocker_calib_gen) return;
-    if (!valid) {
-      if (isBlockerOnDifferentScreen(g_blocker_screen_frame)) {
-        // Active menu bar is currently on a secondary display (separate Spaces); keep a 0.001pt invisible
-        // watcher so returning to primary (even within the same app) wakes calibration immediately.
-        deferBlockerForSecondaryScreen(gen, screenOriginX, screenTopY, screenWidth, capsuleW, capsuleRight);
-        return;
-      }
-      if (step < 8 && (hi - lo) >= 2.0) {
-        // A hidden status-bar separator can push the probe offscreen without any visible overlap.
-        runBlockerCalibStep(gen, step + 1, lo, mid, bestPos, bestScore, sawLeftOfRightEdge,
-                            screenOriginX, screenTopY, screenWidth, capsuleLeft, capsuleRight, leftMenuRightX, probeWidth);
-        return;
-      }
-      if (bestScore < 1e8) {
-        createBlockerItemAtPos(bestPos, probeWidth);
-        pollBlockerFrame(gen, screenOriginX, screenTopY, screenWidth, 0.0, 0.0, 0, ^(NSRect finalBf, bool finalValid) {
-          if (gen != g_blocker_calib_gen) return;
-          if (finalValid) {
-            finalizeBlockerWidth(gen, bestPos, screenOriginX, screenTopY, screenWidth, capsuleLeft, capsuleRight, probeWidth, sawLeftOfRightEdge, finalBf);
-          } else {
-            commitSettledBlocker(gen, bestPos, screenOriginX, screenTopY, screenWidth, capsuleW, capsuleRight, NSZeroRect, false);
-          }
-        });
-      } else {
-        commitSettledBlocker(gen, mid, screenOriginX, screenTopY, screenWidth, capsuleW, capsuleRight, NSZeroRect, false);
-      }
+  pollBlockerFrame(gen, frame.origin.x, NSMaxY(frame), frame.size.width, 0.0, 0.0, 0, ^(NSRect bf, bool valid) {
+    if (!valid && isBlockerOnDifferentScreen(frame)) {
+      deferBlockerForSecondaryScreen(gen);
       return;
     }
-
-    double rightEdge = NSMaxX(bf);
-    double overshoot = rightEdge - capsuleRight;
-    bool nextSawLeft = sawLeftOfRightEdge || (overshoot < -2.0);
-    // Expanding the probe leftward to capsuleW places its center at (rightEdge - capsuleW/2).
-    // Minimize distance to screenCenterX while keeping the expanded left edge clear of app menus.
-    double estimatedCenter = rightEdge - capsuleW * 0.5;
-    double distFromCenter = std::abs(estimatedCenter - screenCenterX);
-    double estimatedLeft = rightEdge - capsuleW;
-    double leftPenalty = (estimatedLeft < leftMenuRightX + 8.0) ? (500.0 + (leftMenuRightX + 8.0 - estimatedLeft) * 4.0) : 0.0;
-    double score = distFromCenter + leftPenalty;
-    double nextBestScore = bestScore;
-    double nextBestPos = bestPos;
-    if (score < nextBestScore - 0.5 || (std::abs(score - nextBestScore) <= 0.5 && mid < nextBestPos)) {
-      nextBestScore = score;
-      nextBestPos = mid;
-    }
-
-    if ((distFromCenter <= 6.0 && leftPenalty == 0.0) || step >= 8 || (hi - lo) < 2.0) {
-      if (std::abs(mid - nextBestPos) >= 1.0) {
-        createBlockerItemAtPos(nextBestPos, probeWidth);
-        pollBlockerFrame(gen, screenOriginX, screenTopY, screenWidth, 0.0, 0.0, 0, ^(NSRect finalBf, bool finalValid) {
-          if (gen != g_blocker_calib_gen) return;
-          if (finalValid) {
-            finalizeBlockerWidth(gen, nextBestPos, screenOriginX, screenTopY, screenWidth, capsuleLeft, capsuleRight, probeWidth, nextSawLeft, finalBf);
-          } else {
-            commitSettledBlocker(gen, nextBestPos, screenOriginX, screenTopY, screenWidth, capsuleW, capsuleRight, NSZeroRect, false);
-          }
-        });
-      } else {
-        finalizeBlockerWidth(gen, mid, screenOriginX, screenTopY, screenWidth, capsuleLeft, capsuleRight, probeWidth, nextSawLeft, bf);
-      }
+    auto next = search;
+    if (next.advance(target, NSMaxX(bf), valid)) {
+      runBlockerCalibStep(gen, target, probeWidth, next);
       return;
     }
-    // Larger Preferred Position pushes the NSStatusItem further left (smaller X); smaller pushes it right.
-    bool pushLeft = (overshoot > 0.0) && (leftPenalty == 0.0);
-    double nextLo = pushLeft ? mid : lo;
-    double nextHi = pushLeft ? hi : mid;
-    runBlockerCalibStep(gen, step + 1, nextLo, nextHi, nextBestPos, nextBestScore, nextSawLeft,
-                        screenOriginX, screenTopY, screenWidth, capsuleLeft, capsuleRight, leftMenuRightX, probeWidth);
+    auto finish = ^(NSRect finalBf, bool finalValid) {
+      if (finalValid) {
+        finalizeBlockerWidth(gen, next.bestPos, target, probeWidth, next.sawLeftOfRightEdge, finalBf);
+      } else if (isBlockerOnDifferentScreen(frame)) {
+        deferBlockerForSecondaryScreen(gen);
+      } else {
+        commitSettledBlocker(gen, next.bestPos, target.slotWidth, NSZeroRect, false);
+      }
+    };
+    // Adjacent items can be less than one Preferred Position unit apart.
+    if (next.bestPos > 0.0 && next.bestPos != mid) {
+      createBlockerItemAtPos(next.bestPos, probeWidth);
+      pollBlockerFrame(gen, frame.origin.x, NSMaxY(frame), frame.size.width, 0.0, 0.0, 0, finish);
+    } else {
+      finish(bf, valid);
+    }
   });
 }
 
-static void startBlockerCalibration(double screenOriginX, double screenTopY, double screenWidth,
-                                    double screenCenterX, double capsuleW, double leftMenuRightX) {
-  onMain(^{
-    int gen = ++g_blocker_calib_gen;
-    g_blocker_verify_gen++;
-    g_blocker_suspension = {};
-    g_blocker_pending_reset = false;
-    g_blocker_pending_bypass = false;
-    g_blocker_last_calib_time = CFAbsoluteTimeGetCurrent();
-    if (isScreenLockedOrOffConsole()) {
-      g_blocker_mode = BlockerMode::NeedsCalib;
-      g_has_blocker_slot_anchor = false;
-      removeBlockerItemOnMain();
-      notifyIslandAnchorChanged();
-      return;
-    }
-    g_blocker_mode = BlockerMode::Calibrating;
-    clearBlockerDefaults();
-    const double probeWidth = 16.0;
-    double capsuleLeft = screenCenterX - capsuleW * 0.5;
-    double capsuleRight = screenCenterX + capsuleW * 0.5;
-    double lo = 20.0;
-    double hi = std::max(lo + 200.0, screenWidth * 0.88);
-
-    // Fast path: reuse the last verified Preferred Position for this screen width when still near center
-    // (e.g., returning from fullscreen) so menu bar icons do not shuffle unnecessarily.
-    if (g_last_good_pref_pos >= lo && g_last_good_pref_pos <= hi &&
-        std::abs(g_last_good_screen_w - screenWidth) < 1.0) {
-      double cachedPos = g_last_good_pref_pos;
-      createBlockerItemAtPos(cachedPos, probeWidth);
-      pollBlockerFrame(gen, screenOriginX, screenTopY, screenWidth, 0.0, 0.0, 0, ^(NSRect bf, bool valid) {
-        if (gen != g_blocker_calib_gen) return;
-        if (!valid && isBlockerOnDifferentScreen(g_blocker_screen_frame)) {
-          deferBlockerForSecondaryScreen(gen, screenOriginX, screenTopY, screenWidth, capsuleW, capsuleRight);
+static void startBlockerCalibration(NSRect frame, BlockerTarget target) {
+  int gen = ++g_blocker_calib_gen;
+  g_blocker_verify_gen++;
+  g_blocker_suspension = {};
+  g_blocker_pending_reset = false;
+  g_blocker_pending_bypass = false;
+  g_blocker_last_calib_time = CFAbsoluteTimeGetCurrent();
+  g_blocker_physical_notch = target.physicalNotch;
+  g_blocker_slot_left = target.slotLeft;
+  g_blocker_slot_right = target.slotRight;
+  g_blocker_capsule_w = target.slotWidth;
+  g_blocker_left_menu_right = target.leftMenuRightX;
+  if (isScreenLockedOrOffConsole()) {
+    g_blocker_mode = BlockerMode::NeedsCalib;
+    g_has_blocker_slot_anchor = false;
+    removeBlockerItemOnMain();
+    notifyIslandAnchorChanged();
+    return;
+  }
+  g_blocker_mode = BlockerMode::Calibrating;
+  clearBlockerDefaults();
+  double probeWidth = blockerCalibProbeWidth(target, g_blocker_measured_pad);
+  BlockerCalibSearch search(frame.size.width);
+  double cachedPos = g_last_good_pref_pos;
+  if (cachedPos >= search.lo && cachedPos <= search.hi &&
+      g_last_good_physical_notch == target.physicalNotch &&
+      std::abs(g_last_good_screen_w - frame.size.width) < 1.0) {
+    createBlockerItemAtPos(cachedPos, probeWidth);
+    pollBlockerFrame(gen, frame.origin.x, NSMaxY(frame), frame.size.width, 0.0, 0.0, 0, ^(NSRect bf, bool valid) {
+      if (!valid && isBlockerOnDifferentScreen(frame)) {
+        deferBlockerForSecondaryScreen(gen);
+        return;
+      }
+      if (valid) {
+        double rightEdge = NSMaxX(bf);
+        bool reusable = target.physicalNotch
+          ? rightEdge <= target.slotRight + 6.0 && target.slotRight - rightEdge <= 24.0 && rightEdge > target.slotLeft + 16.0
+          : std::abs(rightEdge - target.slotWidth * 0.5 - NSMidX(frame)) <= 24.0 &&
+            rightEdge - target.slotWidth >= target.leftMenuRightX + 8.0 && rightEdge <= target.slotRight + 2.0;
+        if (reusable) {
+          finalizeBlockerWidth(gen, cachedPos, target, probeWidth, rightEdge < target.slotRight - 2.0, bf);
           return;
         }
-        if (valid) {
-          double rightEdge = NSMaxX(bf);
-          double estCenter = rightEdge - capsuleW * 0.5;
-          double estLeft = rightEdge - capsuleW;
-          if (std::abs(estCenter - screenCenterX) <= 24.0 && estLeft >= leftMenuRightX + 8.0 && rightEdge <= capsuleRight + 2.0) {
-            finalizeBlockerWidth(gen, cachedPos, screenOriginX, screenTopY, screenWidth, capsuleLeft, capsuleRight, probeWidth, rightEdge < capsuleRight - 2.0, bf);
-            return;
-          }
-        }
-        runBlockerCalibStep(gen, 1, lo, hi, screenWidth * 0.5, 1e9, false,
-                            screenOriginX, screenTopY, screenWidth, capsuleLeft, capsuleRight, leftMenuRightX, probeWidth);
-      });
-      return;
-    }
+      }
+      runBlockerCalibStep(gen, target, probeWidth, search);
+    });
+    return;
+  }
+  runBlockerCalibStep(gen, target, probeWidth, search);
+}
 
-    runBlockerCalibStep(gen, 1, lo, hi, screenWidth * 0.5, 1e9, false,
-                        screenOriginX, screenTopY, screenWidth, capsuleLeft, capsuleRight, leftMenuRightX, probeWidth);
-  });
+static bool updateBlockerGeometryOnMain(NSRect frame, const PrimaryDisplayGeometry& geo) {
+  if (!NSEqualRects(frame, g_blocker_screen_frame) || geo.physicalNotch != g_blocker_physical_notch) {
+    g_blocker_screen_frame = frame;
+    g_blocker_fail_retries = 0;
+    g_has_blocker_slot_anchor = false;
+    startBlockerCalibration(frame, geo);
+    return true;
+  }
+  if (g_blocker_physical_notch && g_blocker_mode == BlockerMode::Active &&
+      std::abs(geo.slotWidth - g_blocker_capsule_w) >= 2.0) {
+    handleActiveBlockerScreenChange(frame);
+    // Preserve the settled notch inset even while the item is collapsed on a secondary display.
+    double rightEdge = g_blocker_slot_left + g_blocker_target_slot_w;
+    g_blocker_slot_left = geo.slotLeft;
+    g_blocker_slot_right = geo.slotRight;
+    g_blocker_capsule_w = geo.slotWidth;
+    g_blocker_target_slot_w = std::clamp(rightEdge - geo.slotLeft, 16.0, geo.slotWidth);
+    double length = std::max(8.0, std::round(g_blocker_target_slot_w - g_blocker_measured_pad));
+    if (g_blocker_suspension.onSecondary) {
+      g_blocker_suspension.length = length;
+    } else {
+      g_blocker_suspension.restoringUntil = CFAbsoluteTimeGetCurrent() + 0.6;
+      g_island_blocker_item.length = length;
+      // AppKit may still report the old frame until the next layout pass.
+      scheduleBlockerVerifyOrRecalibOnMain(300, false, true);
+    }
+    return true;
+  }
+  return false;
 }
 
 static void scheduleBlockerVerifyOrRecalibOnMain(int delayMs, bool resetRetries, bool bypassCooldown) {
@@ -2055,37 +2094,13 @@ static void scheduleBlockerVerifyOrRecalibOnMain(int delayMs, bool resetRetries,
 
     NSScreen* screen = NSScreen.screens.firstObject ?: [NSScreen mainScreen];
     if (!screen) return;
-    if (@available(macOS 12.0, *)) {
-      NSEdgeInsets insets = screen.safeAreaInsets;
-      NSRect leftAux = screen.auxiliaryTopLeftArea;
-      NSRect rightAux = screen.auxiliaryTopRightArea;
-      if (insets.top > 0.0 && leftAux.size.width > 0.0 && rightAux.size.width > 0.0) {
-        resetBlockerSlotOnMain();
-        notifyIslandAnchorChanged();
-        return;
-      }
-    }
-
     NSRect frame = screen.frame;
     double screenWidth = frame.size.width;
     double screenTopY = NSMaxY(frame);
-    double screenCenterX = frame.origin.x + screenWidth * 0.5;
-    double capsuleW = g_blocker_capsule_w;
-    double capsuleRight = screenCenterX + capsuleW * 0.5;
+    auto geo = resolvePrimaryDisplayGeometry(screen, measureLeftMenuRightX(frame, screenWidth));
+    if (updateBlockerGeometryOnMain(frame, geo)) return;
     double now = CFAbsoluteTimeGetCurrent();
-
-    auto recalibrate = ^{
-      g_blocker_left_menu_right = measureLeftMenuRightX(frame, screenWidth);
-      startBlockerCalibration(frame.origin.x, screenTopY, screenWidth, screenCenterX, capsuleW, g_blocker_left_menu_right);
-    };
-
-    if (!NSEqualRects(frame, g_blocker_screen_frame)) {
-      g_blocker_screen_frame = frame;
-      g_blocker_fail_retries = 0;
-      g_has_blocker_slot_anchor = false;
-      recalibrate();
-      return;
-    }
+    auto recalibrate = ^{ startBlockerCalibration(frame, geo); };
 
     if (g_blocker_mode == BlockerMode::Calibrating) return;
 
@@ -2107,16 +2122,16 @@ static void scheduleBlockerVerifyOrRecalibOnMain(int delayMs, bool resetRetries,
         }
         return;
       }
-      if (NSMaxX(bf) <= capsuleRight + 1.0 && (effectiveReset || effectiveBypass || (now - g_blocker_last_calib_time) >= 2.0)) {
+      if (NSMaxX(bf) <= g_blocker_slot_right + 1.0 && (effectiveReset || effectiveBypass || (now - g_blocker_last_calib_time) >= 2.0)) {
         recalibrate();
       }
       return;
     }
 
     if (g_blocker_mode == BlockerMode::Active) {
-      if (handleActiveBlockerScreenChange(frame, capsuleW)) return;
+      if (handleActiveBlockerScreenChange(frame)) return;
       hideBlockerWindow();
-      if (!valid || bf.size.width < capsuleW - 8.0) {
+      if (!valid || bf.size.width < g_blocker_target_slot_w - 8.0) {
         if (now < g_blocker_suspension.restoringUntil) {
           int remainingMs = std::max(50, (int)std::ceil((g_blocker_suspension.restoringUntil - now) * 1000.0));
           scheduleBlockerVerifyOrRecalibOnMain(remainingMs, false, true);
@@ -2126,12 +2141,7 @@ static void scheduleBlockerVerifyOrRecalibOnMain(int delayMs, bool resetRetries,
         return;
       }
       g_blocker_suspension.restoringUntil = 0.0;
-      double nextAnchor = NSMidX(bf) - frame.origin.x;
-      if (std::abs(nextAnchor - g_blocker_slot_anchor_x) >= 0.5) {
-        g_blocker_slot_anchor_x = nextAnchor;
-        notifyIslandAnchorChanged();
-      }
-      if (std::abs(nextAnchor - g_blocker_settled_anchor_x) > 96.0 &&
+      if (activeBlockerDrifted(bf) &&
           (effectiveReset || effectiveBypass || (now - g_blocker_last_calib_time) >= 6.0)) {
         recalibrate();
       }
@@ -2182,96 +2192,44 @@ static napi_value notchGeometry(napi_env e, napi_callback_info info) {
   }
   napi_value obj;
   napi_create_object(e, &obj);
-  bool hasNotch = false;
-  double notchWidth = 156.0;
-  double notchHeight = 28.0;
-  double menuBarHeight = 28.0;
-  double leftSafeWidth = 132.0;
-  double rightSafeWidth = 56.0;
-  double anchorX = 0.0;
+  PrimaryDisplayGeometry geo{};
   @autoreleasepool {
     NSScreen* screen = NSScreen.screens.firstObject ?: [NSScreen mainScreen];
     if (screen) {
       NSRect frame = screen.frame;
-      NSRect visible = screen.visibleFrame;
-      menuBarHeight = std::max(24.0, (double)(NSMaxY(frame) - NSMaxY(visible)));
-      double screenWidth = frame.size.width;
-      double screenCenterX = frame.origin.x + screenWidth / 2.0;
-      // anchorX is relative to the primary display's left edge (frame.origin.x).
-      anchorX = screenWidth / 2.0;
-
-      bool physicalNotch = false;
-      double notchLeftX = frame.origin.x + (screenWidth - notchWidth) / 2.0;
-      double notchRightX = notchLeftX + notchWidth;
-      if (@available(macOS 12.0, *)) {
-        NSEdgeInsets insets = screen.safeAreaInsets;
-        NSRect leftAux = screen.auxiliaryTopLeftArea;
-        NSRect rightAux = screen.auxiliaryTopRightArea;
-        if (insets.top > 0.0 && leftAux.size.width > 0.0 && rightAux.size.width > 0.0) {
-          physicalNotch = true;
-          notchLeftX = NSMaxX(leftAux);
-          notchRightX = rightAux.origin.x;
-          notchWidth = std::max(120.0, notchRightX - notchLeftX);
-          notchHeight = (double)insets.top;
-          menuBarHeight = std::max(menuBarHeight, notchHeight);
+      geo = resolvePrimaryDisplayGeometry(screen, measureLeftMenuRightX(frame, frame.size.width));
+      onMain(^{
+        if (!wantBlocker) {
+          if (g_blocker_wanted || g_blocker_mode != BlockerMode::None || g_island_blocker_item ||
+              !NSIsEmptyRect(g_blocker_screen_frame)) {
+            resetBlockerSlotOnMain();
+          }
+          return;
         }
-      }
-
-      double now = CFAbsoluteTimeGetCurrent();
-      double leftMenuRightX = measureLeftMenuRightX(frame, screenWidth);
-
-      if ((physicalNotch || !wantBlocker) &&
-          (g_blocker_wanted || g_blocker_mode != BlockerMode::None || g_island_blocker_item != nil || !NSIsEmptyRect(g_blocker_screen_frame))) {
-        onMain(^{ resetBlockerSlotOnMain(); });
-      }
-      if (physicalNotch) {
-        // Approach 1 (Hardware Notch Display with active cutout): lock to physical notch center, expand left wing only (0px on right).
-        hasNotch = true;
-        double leftFree = (notchLeftX - 6.0) - (leftMenuRightX + 12.0);
-        leftSafeWidth = std::clamp(leftFree, 140.0, 180.0);
-        rightSafeWidth = 0.0;
-        anchorX = ((notchLeftX + notchRightX) / 2.0) - frame.origin.x;
-      } else {
-        // Approach 2 (Continuous Menu Bar without active cutout — external monitor or 16:10 scaled mode):
-        // Compact centered capsule (132 + 56 = 188pt). Calibrate the NSStatusItem blocker's right edge tightly
-        // to capsuleRight and size its length in-place to match capsuleLeft so neither side wastes menu bar space.
-        hasNotch = false;
-        leftSafeWidth = 132.0;
-        rightSafeWidth = 56.0;
-        const double capsuleW = leftSafeWidth + rightSafeWidth;
-
-        if (wantBlocker) {
-          onMain(^{
-            g_blocker_wanted = true;
-            g_blocker_capsule_w = capsuleW;
-            g_blocker_left_menu_right = leftMenuRightX;
-            ensureBlockerEnvObserversOnMain();
-            if (!NSEqualRects(frame, g_blocker_screen_frame) || g_blocker_mode == BlockerMode::None) {
-              g_blocker_screen_frame = frame;
-              g_blocker_fail_retries = 0;
-              g_has_blocker_slot_anchor = false;
-              startBlockerCalibration(frame.origin.x, NSMaxY(frame), screenWidth, screenCenterX, capsuleW, leftMenuRightX);
-            } else if (g_blocker_mode == BlockerMode::NeedsCalib && !isScreenLockedOrOffConsole() &&
-                       (!g_island_blocker_item || !isBlockerOnDifferentScreen(frame)) &&
-                       (now - g_blocker_last_calib_time) >= 8.0) {
-              startBlockerCalibration(frame.origin.x, NSMaxY(frame), screenWidth, screenCenterX, capsuleW, leftMenuRightX);
-            }
-          });
+        g_blocker_wanted = true;
+        ensureBlockerEnvObserversOnMain();
+        if (updateBlockerGeometryOnMain(frame, geo)) return;
+        if (g_blocker_mode == BlockerMode::None ||
+            (g_blocker_mode == BlockerMode::NeedsCalib && !isScreenLockedOrOffConsole() &&
+             (!g_island_blocker_item || !isBlockerOnDifferentScreen(frame)) &&
+             CFAbsoluteTimeGetCurrent() - g_blocker_last_calib_time >= 8.0)) {
+          startBlockerCalibration(frame, geo);
         }
-
-        anchorX = (wantBlocker && g_has_blocker_slot_anchor) ? g_blocker_slot_anchor_x : (screenWidth / 2.0);
+      });
+      if (!geo.physicalNotch && wantBlocker && g_has_blocker_slot_anchor) {
+        geo.anchorX = g_blocker_slot_anchor_x;
       }
     }
   }
   napi_value vHas;
-  napi_get_boolean(e, hasNotch, &vHas);
+  napi_get_boolean(e, geo.physicalNotch, &vHas);
   napi_set_named_property(e, obj, "hasNotch", vHas);
-  prop(e, obj, "width", notchWidth);
-  prop(e, obj, "height", notchHeight);
-  prop(e, obj, "menuBarHeight", menuBarHeight);
-  prop(e, obj, "leftSafeWidth", leftSafeWidth);
-  prop(e, obj, "rightSafeWidth", rightSafeWidth);
-  prop(e, obj, "anchorX", anchorX);
+  prop(e, obj, "width", geo.notchWidth);
+  prop(e, obj, "height", geo.notchHeight);
+  prop(e, obj, "menuBarHeight", geo.menuBarHeight);
+  prop(e, obj, "leftSafeWidth", geo.leftSafeWidth);
+  prop(e, obj, "rightSafeWidth", geo.rightSafeWidth);
+  prop(e, obj, "anchorX", geo.anchorX);
   return obj;
 }
 

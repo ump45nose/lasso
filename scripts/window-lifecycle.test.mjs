@@ -716,10 +716,110 @@ test('computeIslandWindowSize tightens collapsed NotchIsland bounds and expands 
   assert.deepEqual(boardSize, { width: 568, height: 760 });
 });
 
-test('physical notch limits the left wing to 180pt', () => {
+test('island blocker calibrates beside the physical notch and preserves the continuous menu bar', () => {
+  const program = join(tempRoot, 'island-blocker');
+  writeFileSync(program + '.cpp', `
+#include "island-blocker-math.h"
+#include <cassert>
+
+int main() {
+  // MacAir 1280 x 832. The left wing covers [383, 563] and macOS keeps a 12pt inset.
+  const BlockerTarget air{true, 383, 563, 180, 300};
+  const double probe = blockerCalibProbeWidth(air, 16);
+  assert(probe == 164 && blockerCalibProbeWidth(air, 12) == 168);
+  assert(blockerCalibSearchHi(1280) == 2400 && blockerCalibSearchHi(2560) == 3840);
+  auto simulate = [&](auto place) {
+    BlockerCalibSearch search(1280);
+    for (;;) {
+      double edge = place(search.midpoint());
+      if (!search.advance(air, edge, edge > 0)) break;
+    }
+    assert(search.bestPos > 0);
+    return decideBlockerFinalize(air, place(search.bestPos), search.sawLeftOfRightEdge);
+  };
+  // >> and Nook retained near-identical preferred positions from a wider screen.
+  // A narrow probe would fit the 100pt gap on the right. A full probe must cross the notch.
+  for (double start : {1711.25, 1700.0, 420.0, 999.25}) {
+    auto overflow = simulate([&](double pos) {
+      if (pos <= start) return 887.0;
+      if (pos >= start + 0.5) return 551.0 - 250.0;
+      return probe + 16 <= 100 ? 817.0 : 551.0;
+    });
+    assert(!overflow.enterSentinel && overflow.desiredSlotW == 168);
+    assert(551 - overflow.desiredSlotW == air.slotLeft);
+  }
+  for (int i = 0; i < 400; ++i) {
+    double start = 1500.0 + i * 0.5;
+    auto hit = simulate([&](double pos) {
+      if (pos <= start) return 887.0;
+      if (pos >= start + 0.5) return 301.0;
+      return 551.0;
+    });
+    assert(!hit.enterSentinel && hit.desiredSlotW == 168);
+  }
+  assert(simulate([](double) { return 717 + 180; }).enterSentinel);
+  // A collapsed separator pushes high preferred positions offscreen (invalid frame).
+  assert(simulate([](double pos) { return pos > 880 ? 0 : 887; }).enterSentinel);
+  assert(blockerSettledOutsideNotchZone(air, 817));
+  assert(blockerSettledOutsideNotchZone(air, 451));
+  assert(blockerSettledOutsideNotchZone(air, 526));
+  assert(!blockerSettledOutsideNotchZone(air, 527));
+  assert(!blockerSettledOutsideNotchZone(air, 569));
+  assert(blockerSettledOutsideNotchZone(air, 570));
+  assert(!decideBlockerFinalize(air, 527, true).enterSentinel);
+  assert(decideBlockerFinalize(air, 526, true).enterSentinel);
+  assert(decideBlockerFinalize(air, 570, true).enterSentinel);
+  assert(decideBlockerFinalize(air, 569, true).desiredSlotW == 180);
+  assert(!activeBlockerNeedsRecalib(air, 551, 400, 600));
+  assert(!activeBlockerNeedsRecalib(air, 527, 400, 400));
+  assert(activeBlockerNeedsRecalib(air, 526, 400, 400));
+  assert(!activeBlockerNeedsRecalib(air, 571, 400, 400));
+  assert(activeBlockerNeedsRecalib(air, 572, 400, 400));
+  auto near = evaluateBlockerCalibCandidate(air, 553);
+  assert(near.earlyStop && near.leftOfRightEdge && !near.pushLeft && near.score == 10);
+  auto right = evaluateBlockerCalibCandidate(air, 570);
+  assert(!right.earlyStop && !right.leftOfRightEdge && right.pushLeft && right.score == 2007);
+
+  const BlockerTarget flat{false, 546, 734, 188, 400};
+  assert(blockerCalibProbeWidth(flat, 0) == 16);
+  for (double x = 400; x <= 1000; x += 0.5) {
+    auto c = evaluateBlockerCalibCandidate(flat, x);
+    double distance = std::abs(x - 94 - 640);
+    double penalty = x - 188 < 408 ? 500 + (408 - (x - 188)) * 4 : 0;
+    assert(c.score == distance + penalty);
+    assert(c.pushLeft == (x > 734 && penalty == 0));
+    assert(c.earlyStop == (distance <= 6 && penalty == 0));
+    assert(c.leftOfRightEdge == (x < 732));
+    assert(decideBlockerFinalize(flat, x, false).enterSentinel == (x >= 738));
+    auto active = decideBlockerFinalize(flat, x, true);
+    assert(!active.enterSentinel && active.desiredSlotW == 188);
+    assert(!blockerSettledOutsideNotchZone(flat, x));
+    assert(activeBlockerNeedsRecalib(flat, x, x - 94, 640) == (distance > 96));
+  }
+  const BlockerTarget crowded{false, 546, 734, 188, 560};
+  auto blocked = evaluateBlockerCalibCandidate(crowded, 735);
+  assert(!blocked.pushLeft && !blocked.earlyStop && blocked.score == 585);
+}
+`);
+  execFileSync('clang++', ['-std=c++17', '-Inative', program + '.cpp', '-o', program]);
+  execFileSync(program);
+});
+
+test('physical notch keeps a fixed anchor and only disables the blocker on request', () => {
   const source = readFileSync('native/capture-ax.mm', 'utf8');
-  const branch = source.match(/if \(physicalNotch\)\s*\{([^}]*)\}/);
-  assert.match(branch?.[1] ?? '', /leftSafeWidth = std::clamp\(leftFree, 140\.0, 180\.0\);/);
+  const resolve = source.match(/static PrimaryDisplayGeometry resolvePrimaryDisplayGeometry\([\s\S]*?\n\}/)?.[0] ?? '';
+  assert.match(resolve, /leftSafeWidth = std::clamp\(leftFree, 140\.0, 180\.0\);/);
+  assert.match(resolve, /anchorX = \(\(notchLeftX \+ notchRightX\) \/ 2\.0\) - frame\.origin\.x;/);
+  const geometry = source.match(/static napi_value notchGeometry\([\s\S]*?\n\}/)?.[0] ?? '';
+  assert.match(geometry, /if \(!wantBlocker\b[^{}]*\{[^}]*resetBlockerSlotOnMain\(\)/);
+  assert.match(geometry, /!geo\.physicalNotch && wantBlocker && g_has_blocker_slot_anchor/);
+  const verify = source.match(/static void scheduleBlockerVerifyOrRecalibOnMain\([^;{]+\) \{[\s\S]*?\n\}/)?.[0] ?? '';
+  for (const body of [geometry, verify]) assert.match(body, /resolvePrimaryDisplayGeometry\(screen,/);
+  assert.doesNotMatch(verify, /resetBlockerSlotOnMain/);
+  const reset = source.match(/static void resetBlockerSlotOnMain\(\) \{[\s\S]*?\n\}/)?.[0] ?? '';
+  const updateGeo = source.match(/static bool updateBlockerGeometryOnMain\([^;{]+\) \{[\s\S]*?\n\}/)?.[0] ?? '';
+  assert.doesNotMatch(reset, /g_last_good_pref_pos/);
+  assert.doesNotMatch(updateGeo, /g_last_good_pref_pos/);
 });
 
 const internalNotch = { hasNotch: true, width: 168, height: 34, menuBarHeight: 34, leftSafeWidth: 160, rightSafeWidth: 0, anchorX: 756 };
