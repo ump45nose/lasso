@@ -983,3 +983,71 @@ export function voiceReviewInviteDecision(opts: {
   if (opts.hasReview) return 'invite';
   return opts.retryAtMs === undefined && opts.nowMs < opts.graceEndMs ? 'retry' : 'abandon';
 }
+
+export const VOICE_PROXY_BYPASS_RULES =
+  '<local>,localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,*.local';
+
+export function shouldBypassVoiceProxy(url: string): boolean {
+  let host: string;
+  try {
+    host = new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  } catch {
+    return false;
+  }
+  if (!host) return false;
+  if (host.includes(':')) return host === '::1' || /^(fe80|f[cd][\da-f]{2}):/.test(host);
+  if (!host.includes('.') || host.endsWith('.localhost') || host.endsWith('.local')) return true;
+  if (!/^\d+(\.\d+){3}$/.test(host)) return false;
+  const [first, second] = host.split('.').map(Number);
+  return host === '0.0.0.0' || first === 127 || first === 10 ||
+    (first === 172 && second >= 16 && second <= 31) ||
+    (first === 192 && second === 168) || (first === 169 && second === 254);
+}
+
+export function isProxyConnectionError(error: unknown): boolean {
+  if (!error || typeof error !== 'object' || ('name' in error && error.name === 'AbortError')) return false;
+  const pattern = /\b(ERR_PROXY_CONNECTION_FAILED|ERR_TUNNEL_CONNECTION_FAILED|ECONNREFUSED)\b/;
+  return [error, 'cause' in error && error.cause].some(item => {
+    if (!item || typeof item !== 'object') return false;
+    return ('message' in item && typeof item.message === 'string' && pattern.test(item.message)) ||
+      ('code' in item && typeof item.code === 'string' && pattern.test(item.code));
+  });
+}
+
+function waitForVoiceProxy(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    function onAbort() {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export async function runWithProxyFallback<T>(opts: {
+  url: string;
+  proxyUrl?: string;
+  signal?: AbortSignal;
+  retryDelaysMs?: number[];
+  runProxy: () => Promise<T>;
+  runDirect: () => Promise<T>;
+}): Promise<T> {
+  const { url, proxyUrl, signal, retryDelaysMs = [3000, 5000], runProxy, runDirect } = opts;
+  signal?.throwIfAborted();
+  if (!proxyUrl?.trim() || shouldBypassVoiceProxy(url)) return runDirect();
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await runProxy();
+    } catch (error) {
+      if (signal?.aborted || !isProxyConnectionError(error)) throw error;
+      if (attempt >= retryDelaysMs.length) return runDirect();
+      await waitForVoiceProxy(retryDelaysMs[attempt], signal);
+      signal?.throwIfAborted();
+    }
+  }
+}

@@ -1049,3 +1049,88 @@ test('schedules without sound retain legacy due results and have no lead-in', ()
       action && { action, rule: rules[0], dayKey: '2026-11-30' });
   }
 });
+
+test('voice proxy bypass distinguishes local hosts from public addresses', () => {
+  for (const host of [
+    'localhost', 'app.localhost', 'nas', 'nas.local', '[::1]', '[fe80::1]', '[fc00::1]', '[fdab::2]',
+    '127.1.2.3', '10.255.1.1', '172.16.0.1', '172.31.255.255', '192.168.31.201', '169.254.1.2', '0.0.0.0'
+  ]) assert.equal(voice.shouldBypassVoiceProxy(`http://${host}:2048/v1`), true, host);
+  for (const host of [
+    '172.15.0.1', '172.32.0.1', '192.169.1.1', 'generativelanguage.googleapis.com',
+    '[2001:db8::1]', 'fd.example.com', '10.0.example.org'
+  ]) assert.equal(voice.shouldBypassVoiceProxy(`https://${host}/`), false, host);
+  assert.equal(voice.shouldBypassVoiceProxy('bad url'), false);
+});
+
+test('voice proxy errors include nested connection codes and tunnel failures', () => {
+  assert.ok(voice.isProxyConnectionError({ cause: { code: 'ECONNREFUSED' } }));
+  assert.ok(voice.isProxyConnectionError({ cause: new Error('net::ERR_TUNNEL_CONNECTION_FAILED') }));
+  assert.ok(voice.isProxyConnectionError({ code: 'ERR_PROXY_CONNECTION_FAILED' }));
+  assert.equal(voice.isProxyConnectionError(new DOMException('ECONNREFUSED', 'AbortError')), false);
+});
+
+function proxyScenario(overrides = {}) {
+  const calls = [];
+  const result = voice.runWithProxyFallback({
+    url: 'https://generativelanguage.googleapis.com/',
+    proxyUrl: 'http://localhost:7890',
+    retryDelaysMs: [10, 10],
+    runProxy: async () => {
+      calls.push('proxy');
+      if (calls.length === overrides.recoverAt) return 'recovered';
+      throw overrides.error ?? new Error('net::ERR_PROXY_CONNECTION_FAILED');
+    },
+    runDirect: async () => {
+      calls.push('direct');
+      return 'direct';
+    },
+    ...overrides
+  });
+  return { calls, result };
+}
+
+test('voice requests skip proxy for LAN or blank configuration', async () => {
+  for (const opts of [{ url: 'http://192.168.31.201:2048/v1' }, { proxyUrl: '  ' }]) {
+    const { calls, result } = proxyScenario(opts);
+    assert.equal(await result, 'direct');
+    assert.deepEqual(calls, ['direct']);
+  }
+});
+
+test('voice retries a starting proxy and uses it once available', async () => {
+  const { calls, result } = proxyScenario({ recoverAt: 2 });
+  assert.equal(await result, 'recovered');
+  assert.deepEqual(calls, ['proxy', 'proxy']);
+});
+
+test('voice falls back to direct once after exhausting proxy retries', async () => {
+  const { calls, result } = proxyScenario();
+  assert.equal(await result, 'direct');
+  assert.deepEqual(calls, ['proxy', 'proxy', 'proxy', 'direct']);
+});
+
+test('voice cancellation interrupts proxy backoff', { timeout: 1000 }, async () => {
+  const controller = new AbortController();
+  const { calls, result } = proxyScenario({ signal: controller.signal, retryDelaysMs: [3000] });
+  setImmediate(() => controller.abort());
+  await assert.rejects(result, error => error === controller.signal.reason);
+  assert.deepEqual(calls, ['proxy']);
+});
+
+test('voice surfaces HTTP and cancellation errors without retrying', async () => {
+  for (const error of [new Error('HTTP 403'), new DOMException('Cancelled', 'AbortError')]) {
+    const { calls, result } = proxyScenario({ error });
+    await assert.rejects(result, caught => caught === error);
+    assert.deepEqual(calls, ['proxy']);
+  }
+});
+
+test('voice session abort interrupts combined timeout signal without direct fallback', { timeout: 1000 }, async () => {
+  const sessionCtrl = new AbortController();
+  const timeoutCtrl = new AbortController();
+  const combined = AbortSignal.any([sessionCtrl.signal, timeoutCtrl.signal]);
+  const { calls, result } = proxyScenario({ signal: combined, retryDelaysMs: [3000, 5000] });
+  setImmediate(() => sessionCtrl.abort(new DOMException('Session cancelled', 'AbortError')));
+  await assert.rejects(result, error => error === sessionCtrl.signal.reason);
+  assert.deepEqual(calls, ['proxy']);
+});

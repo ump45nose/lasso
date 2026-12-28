@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import {
+  VOICE_PROXY_BYPASS_RULES,
+  runWithProxyFallback,
   deduplicateVoiceHeadlines,
   extractVoiceRssTitles,
   parseVoiceBrainReply,
@@ -31,16 +33,28 @@ const execFileAsync = promisify(execFile);
 const VOICE_NET_PARTITION = 'persist:lasso-voice-net';
 let configuredProxy = '';
 
-async function fetchWithOptionalProxy(url: string, init: RequestInit, proxyUrl?: string): Promise<Response> {
+async function fetchWithOptionalProxy(
+  url: string,
+  init: RequestInit,
+  proxyUrl?: string,
+  retryDelaysMs?: number[]
+): Promise<Response> {
   const trimmed = (proxyUrl || '').trim();
-  if (trimmed) {
-    if (trimmed !== configuredProxy) {
-      configuredProxy = trimmed;
-      await session.fromPartition(VOICE_NET_PARTITION).setProxy({ proxyRules: trimmed, proxyBypassRules: '<local>' });
+  return runWithProxyFallback({
+    url,
+    proxyUrl: trimmed,
+    signal: init.signal ?? undefined,
+    retryDelaysMs,
+    runDirect: () => fetch(url, init),
+    runProxy: async () => {
+      const network = session.fromPartition(VOICE_NET_PARTITION);
+      if (trimmed !== configuredProxy) {
+        await network.setProxy({ proxyRules: trimmed, proxyBypassRules: VOICE_PROXY_BYPASS_RULES });
+        configuredProxy = trimmed;
+      }
+      return network.fetch(url, init);
     }
-    return session.fromPartition(VOICE_NET_PARTITION).fetch(url, init);
-  }
-  return fetch(url, init);
+  });
 }
 
 export function formatChineseDateTime(date: Date): string {
@@ -334,8 +348,9 @@ export async function synthesizeVoiceAudio(
   spokenText: string,
   ttsConfig: VoiceConfig['tts'],
   secrets: { geminiApiKey: string; fishApiKey: string; openaiTtsApiKey: string; colabStudioApiKey: string },
-  opts: { presetId?: string; proxyUrl?: string; legacySupportDir: string; language?: VoiceLanguage }
+  opts: { presetId?: string; proxyUrl?: string; legacySupportDir: string; language?: VoiceLanguage; signal?: AbortSignal }
 ): Promise<SynthesizedVoiceAudio> {
+  opts.signal?.throwIfAborted();
   const cleanText = stripSpeechArtifacts(spokenText);
   if (!cleanText) throw new Error('待合成文本为空');
   const preset: VoicePreset | undefined =
@@ -351,6 +366,7 @@ export async function synthesizeVoiceAudio(
     const prompt = style?.trim() ? `[${style.trim()}] ${cleanText}` : cleanText;
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 75_000);
+    const signal = opts.signal ? AbortSignal.any([opts.signal, ctrl.signal]) : ctrl.signal;
     try {
       const res = await fetchWithOptionalProxy(
         url,
@@ -364,7 +380,7 @@ export async function synthesizeVoiceAudio(
               speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName } } }
             }
           }),
-          signal: ctrl.signal
+          signal
         },
         opts.proxyUrl
       );
@@ -394,7 +410,8 @@ export async function synthesizeVoiceAudio(
         'Content-Type': 'application/json',
         model: preset.model || 's2.1-pro-free'
       },
-      body: JSON.stringify({ text: spokenText.trim(), reference_id: preset.voiceId, format: 'mp3', mp3_bitrate: 192, normalize: true })
+      body: JSON.stringify({ text: spokenText.trim(), reference_id: preset.voiceId, format: 'mp3', mp3_bitrate: 192, normalize: true }),
+      signal: opts.signal
     });
     if (!res.ok) throw new Error(`Fish Audio 合成失败 (HTTP ${res.status})`);
     return { buffer: Buffer.from(await res.arrayBuffer()), mimeType: 'audio/mpeg', extension: 'mp3' };
@@ -409,7 +426,7 @@ export async function synthesizeVoiceAudio(
     const spkPath = preset.voiceId.startsWith('/') ? preset.voiceId : join(opts.legacySupportDir, 'voices', preset.voiceId);
     const outPath = join(tmpdir(), `lasso-voice-mlx-${randomUUID()}.mp3`);
     try {
-      await execFileAsync(pyPath, [scriptPath, '--text', cleanText, '--speaker', spkPath, '--output', outPath], { timeout: 120_000 });
+      await execFileAsync(pyPath, [scriptPath, '--text', cleanText, '--speaker', spkPath, '--output', outPath], { timeout: 120_000, signal: opts.signal });
       return { buffer: readFileSync(outPath), mimeType: 'audio/mpeg', extension: 'mp3' };
     } finally {
       try { if (existsSync(outPath)) unlinkSync(outPath); } catch {}
@@ -424,7 +441,8 @@ export async function synthesizeVoiceAudio(
   const res = await fetch(`${baseUrl.replace(/\/+$/, '')}/audio/speech`, {
     method: 'POST',
     headers,
-    body: JSON.stringify({ model: preset.model || 'gpt-4o-mini-tts', voice: preset.voiceId || 'nova', input: cleanText, response_format: 'mp3' })
+    body: JSON.stringify({ model: preset.model || 'gpt-4o-mini-tts', voice: preset.voiceId || 'nova', input: cleanText, response_format: 'mp3' }),
+    signal: opts.signal
   });
   if (!res.ok) throw new Error(`语音接口合成失败 (HTTP ${res.status})`);
   return { buffer: Buffer.from(await res.arrayBuffer()), mimeType: 'audio/mpeg', extension: 'mp3' };
@@ -555,7 +573,12 @@ export class VoiceSourcesClient {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 7000);
     try {
-      const res = await fetchWithOptionalProxy(url, { headers: { 'User-Agent': 'Mozilla/5.0 LassoVoice/1.0' }, signal: ctrl.signal }, proxyUrl);
+      const res = await fetchWithOptionalProxy(
+        url,
+        { headers: { 'User-Agent': 'Mozilla/5.0 LassoVoice/1.0' }, signal: ctrl.signal },
+        proxyUrl,
+        [1000, 1500]
+      );
       if (!res.ok) return [];
       return extractVoiceRssTitles(await res.text(), limit);
     } catch {

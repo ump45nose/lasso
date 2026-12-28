@@ -750,7 +750,8 @@ export class VoiceAssistant {
         presetId,
         proxyUrl: cfg.proxyUrl,
         legacySupportDir: this.storage.legacySupportDir,
-        language
+        language,
+        signal: ctrl.signal
       });
       if (ctrl.signal.aborted) return;
       this.enqueueAudio(audio, display);
@@ -974,7 +975,8 @@ export class VoiceAssistant {
         synthesizeVoiceAudio(spoken, cfg.tts, ttsSecrets, {
           proxyUrl: cfg.proxyUrl,
           legacySupportDir: this.storage.legacySupportDir,
-          language
+          language,
+          signal: opts.signal
         })
           .then(audio => ({ audio, display }))
           .catch(err => {
@@ -1030,7 +1032,8 @@ export class VoiceAssistant {
           const audio = await synthesizeVoiceAudio(reply.spokenText, cfg.tts, ttsSecrets, {
             proxyUrl: cfg.proxyUrl,
             legacySupportDir: this.storage.legacySupportDir,
-            language
+            language,
+            signal: opts.signal
           });
           if (!opts.signal.aborted) {
             this.enqueueAudio(audio, reply.displayText);
@@ -1078,7 +1081,8 @@ export class VoiceAssistant {
       const audio = await synthesizeVoiceAudio(reply.spokenText, cfg.tts, ttsSecrets, {
         proxyUrl: cfg.proxyUrl,
         legacySupportDir: this.storage.legacySupportDir,
-        language
+        language,
+        signal: opts.signal
       });
       if (!opts.signal.aborted) {
         this.enqueueAudio(audio, reply.displayText);
@@ -1160,7 +1164,7 @@ export class VoiceAssistant {
     this.updateShell({ phase: 'speaking', subtitle: text, statusText: text });
     try {
       const audio = await synthesizeVoiceAudio(applyPronunciationForSpeech(text, cfg.pronunciationRules, language), cfg.tts, this.getTTSSecrets(), {
-        proxyUrl: cfg.proxyUrl, legacySupportDir: this.storage.legacySupportDir, language
+        proxyUrl: cfg.proxyUrl, legacySupportDir: this.storage.legacySupportDir, language, signal
       });
       if (signal.aborted) return;
       this.enqueueAudio(audio, text);
@@ -1648,7 +1652,8 @@ export class VoiceAssistant {
           if (ctrl.signal.aborted) return;
           openingAudio = await synthesizeVoiceAudio(openingReply.spokenText, cfg.tts, this.getTTSSecrets(), {
             proxyUrl: cfg.proxyUrl,
-            legacySupportDir: this.storage.legacySupportDir
+            legacySupportDir: this.storage.legacySupportDir,
+            signal: ctrl.signal
           });
         } catch (err) {
           if (ctrl.signal.aborted) return;
