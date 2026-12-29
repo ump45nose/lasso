@@ -11,8 +11,7 @@ const execFileAsync = promisify(execFile);
 export class VoiceHardwareController {
   constructor(private readonly log: (message: string) => void) {}
 
-  private savedVolume: number | null = null;
-  private savedMuted: boolean | null = null;
+  private savedDeviceVolumes = new Map<string, { volume: number | null; muted: boolean | null }>();
   private savedOutputName: string | null = null;
   private caffeinateProc: ChildProcess | null = null;
   private sessionActive = false;
@@ -118,16 +117,27 @@ export class VoiceHardwareController {
     this.caffeinateProc = null;
   }
 
-  private async readCurrentVolume(): Promise<void> {
-    if (isIsolatedShotsEnv()) return;
+  private async readCurrentVolume(): Promise<{ volume: number | null; muted: boolean | null }> {
+    if (isIsolatedShotsEnv()) return { volume: null, muted: null };
     try {
       const { stdout } = await execFileAsync('/usr/bin/osascript', ['-e', 'get volume settings'], { timeout: 3000 });
       const m = stdout.match(/output volume:(\d+)/);
-      if (m) this.savedVolume = Number(m[1]);
-      if (stdout.includes('output muted:true')) this.savedMuted = true;
-      else if (stdout.includes('output muted:false')) this.savedMuted = false;
+      const volume = m ? Number(m[1]) : null;
+      const muted = stdout.includes('output muted:true') ? true : stdout.includes('output muted:false') ? false : null;
+      return { volume, muted };
     } catch (error) {
       this.log(`读取系统音量失败 ${error}`);
+      return { volume: null, muted: null };
+    }
+  }
+
+  private async applyVolumeState(state: { volume: number | null; muted: boolean | null }): Promise<void> {
+    if (isIsolatedShotsEnv()) return;
+    if (state.volume !== null) {
+      await execFileAsync('/usr/bin/osascript', ['-e', `set volume output volume ${state.volume}`], { timeout: 3000 }).catch(error => this.log(`设置系统音量失败 ${error}`));
+    }
+    if (state.muted !== null) {
+      await execFileAsync('/usr/bin/osascript', ['-e', `set volume output muted ${state.muted ? 'true' : 'false'}`], { timeout: 3000 }).catch(error => this.log(`设置系统音量失败 ${error}`));
     }
   }
 
@@ -143,12 +153,12 @@ export class VoiceHardwareController {
   async prepareScheduledAudioSession(rule: VoiceScheduleRule): Promise<string> {
     this.holdWakeAssertion(rule.sound?.scene);
     if (!this.sessionActive) {
-      await this.readCurrentVolume();
       this.savedOutputName = await this.getCurrentOutputName();
+      this.savedDeviceVolumes.clear();
       this.sessionActive = true;
     }
 
-    let chosenOutput = this.savedOutputName || 'default';
+    let chosenOutput = (await this.getCurrentOutputName()) || this.savedOutputName || 'default';
     const wantDevice = rule.audioOutputName.trim();
     const btTarget = rule.bluetoothTarget.trim();
 
@@ -178,8 +188,16 @@ export class VoiceHardwareController {
       if (fallback) chosenOutput = fallback;
     }
 
+    // macOS stores volume per output. Snapshot each output device right before adjusting it.
+    const activeOutput = (await this.getCurrentOutputName()) || chosenOutput;
+    if (activeOutput && !this.savedDeviceVolumes.has(activeOutput)) {
+      const state = await this.readCurrentVolume();
+      if (state.volume !== null || state.muted !== null) {
+        this.savedDeviceVolumes.set(activeOutput, state);
+      }
+    }
     if (rule.targetVolume >= 0) await this.setSystemVolume(rule.targetVolume, true);
-    return chosenOutput;
+    return activeOutput || chosenOutput;
   }
 
   async restoreAudioSession(): Promise<void> {
@@ -188,16 +206,21 @@ export class VoiceHardwareController {
       return;
     }
     if (!isIsolatedShotsEnv()) {
-      if (this.savedVolume !== null) {
-        await execFileAsync('/usr/bin/osascript', ['-e', `set volume output volume ${this.savedVolume}`], { timeout: 3000 }).catch(error => this.log(`设置系统音量失败 ${error}`));
+      const currentOutput = await this.getCurrentOutputName();
+      if (currentOutput && this.savedDeviceVolumes.has(currentOutput)) {
+        await this.applyVolumeState(this.savedDeviceVolumes.get(currentOutput)!);
+        this.savedDeviceVolumes.delete(currentOutput);
       }
-      if (this.savedMuted !== null) {
-        await execFileAsync('/usr/bin/osascript', ['-e', `set volume output muted ${this.savedMuted ? 'true' : 'false'}`], { timeout: 3000 }).catch(error => this.log(`设置系统音量失败 ${error}`));
+      for (const [device, state] of this.savedDeviceVolumes) {
+        const switched = await this.switchOutputDevice(device);
+        const nowActive = switched ? await this.getCurrentOutputName() : null;
+        if (nowActive === device) await this.applyVolumeState(state);
       }
-      if (this.savedOutputName && !await this.switchOutputDevice(this.savedOutputName)) this.log(`恢复音频输出失败 ${this.savedOutputName}`);
+      if (this.savedOutputName && (await this.getCurrentOutputName()) !== this.savedOutputName) {
+        if (!await this.switchOutputDevice(this.savedOutputName)) this.log(`恢复音频输出失败 ${this.savedOutputName}`);
+      }
     }
-    this.savedVolume = null;
-    this.savedMuted = null;
+    this.savedDeviceVolumes.clear();
     this.savedOutputName = null;
     this.sessionActive = false;
     this.releaseWakeAssertion();

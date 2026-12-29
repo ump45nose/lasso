@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test, { after } from 'node:test';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -91,6 +91,148 @@ const { VoiceStorage } = loadVoiceModule('src/main/voice/storage.ts');
 const { VoiceAssistant } = loadVoiceModule('src/main/voice/coordinator.ts');
 const secretBox = { encrypt: text => Buffer.from(text), decrypt: data => data.toString() };
 const fullReview = { reviewId: 'daily:2026-12-14', kind: 'daily', date: '2026-12-14', content: '合成复盘正文：完成示例计划，明天继续。', stageSummary: '合成阶段目标' };
+
+function assertClose(actual, expected) {
+  assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} ≠ ${expected}`);
+}
+
+test('speech normalization aligns active samples across channels without weighting silence', () => {
+  const gain = voice.computeSpeechNormalizationGain;
+  const target = 10 ** (-17 / 20);
+  for (const level of [0.07, 0.35]) {
+    assertClose(level * gain([[level, -level, ...new Array(500).fill(0), 0.001]]), target);
+  }
+  assertClose(gain([[0.1], [-0.2, 0.2]]), target / Math.sqrt(0.03));
+  assertClose(gain([[0.001, 0]], { maxGain: 500 }), target / Math.sqrt(0.0000005));
+  assertClose(gain([[0.1, 0.2]], { activeThresholdDbfs: -15, targetRmsDbfs: -20 }), 0.5);
+});
+
+test('speech gain limits peaks and handles empty, silent and extreme chunks', () => {
+  const gain = voice.computeSpeechNormalizationGain;
+  assertClose(gain([new Float32Array(200).fill(0.05), [-1]]), 10 ** (-1 / 20));
+  assert.equal(gain([[0.01]]), 2.5);
+  assert.equal(gain([[1]]), 0.25);
+  for (const channels of [[], [[]], [[0, 0]], [[NaN, Infinity]]]) assert.equal(gain(channels), 1);
+  assert.equal(gain([[0.1]], { peakCeilingDbfs: NaN }), 1);
+});
+
+test('scene tracks align at the reference level with bounded compensation and legacy defaults', () => {
+  const amplitude = loudnessLufs => voice.computeSceneSoundAmplitude({ volume: 30, loudnessLufs });
+  const base = 0.3 ** 1.8;
+  for (const level of [-32, -23, -16]) {
+    assertClose(amplitude(level) * 10 ** (level / 20), base * 10 ** (-23 / 20));
+  }
+  for (const level of [undefined, null, NaN, Infinity, -61, 10, '-30']) assertClose(amplitude(level), base);
+  assertClose(amplitude(-60), base * 4);
+  assertClose(amplitude(0), base * 0.25);
+});
+
+test('scene volume applies quadratic rise and duck before saturation, then fades out', () => {
+  const amplitude = voice.computeSceneSoundAmplitude;
+  assertClose(amplitude({ volume: 50, rise: 0.5, duck: 0.15, fall: 0.4 }), 0.5 ** 1.8 * 0.25 * 0.15 * 0.4);
+  assert.equal(amplitude({ volume: 100, loudnessLufs: -60, fall: 0.5 }), 0.5);
+  assert.equal(amplitude({ volume: 110, rise: 2, duck: 2, fall: 2 }), 1);
+  assert.equal(amplitude({ volume: NaN }), 0);
+  assertClose(amplitude({ volume: 50, rise: NaN, fall: NaN, duck: NaN }), 0.5 ** 1.8);
+  for (const key of ['volume', 'rise', 'fall', 'duck']) assert.equal(amplitude({ volume: 100, [key]: -1 }), 0);
+});
+
+test('catalog accepts legacy and measured assets and rejects invalid loudnessLufs', () => {
+  const storage = new VoiceStorage(secretBox, mkdtempSync(join(testRoot, 'sounds-')));
+  const entry = { id: 'rain', title: 'Rain', file: 'rain.wav', scene: 'night', source: 'https://example.org', license: 'CC0' };
+  writeFileSync(join(storage.soundsDir, entry.file), '');
+  const writeCatalog = loudnessLufs => writeFileSync(join(storage.soundsDir, 'catalog.json'),
+    JSON.stringify({ version: 1, sounds: [{ ...entry, loudnessLufs }] }));
+  for (const level of [undefined, -60, -21.5, 0]) {
+    writeCatalog(level);
+    const asset = storage.soundAsset('night', 'rain');
+    assert.equal(asset.loudnessLufs, level);
+    assert.equal(asset.url, storage.soundUrl('night', 'rain'));
+  }
+  for (const level of [10, -60.1, null, '-23', false]) {
+    writeCatalog(level);
+    const catalog = storage.getSoundCatalog();
+    assert.ok(catalog.error);
+    assert.deepEqual(catalog.sounds, []);
+    assert.throws(() => storage.soundAsset('night', 'rain'));
+  }
+});
+
+test('scheduled volume is saved per output and never written across disconnected devices', async () => {
+  const { VoiceHardwareController } = loadVoiceModule('src/main/voice/hardware.ts');
+  const prevShots = globalThis.uiShotsNode;
+  globalThis.uiShotsNode = false;
+  try {
+    const createAudioSim = () => {
+      const devices = {
+        Mac: { volume: 19, muted: false, connected: true },
+        Speaker: { volume: 68, muted: true, connected: true }
+      };
+      let current = 'Mac';
+      const hardware = new VoiceHardwareController(() => {});
+      hardware.holdWakeAssertion = () => {};
+      hardware.releaseWakeAssertion = () => {};
+      hardware.getCurrentOutputName = async () => current;
+      hardware.connectBluetooth = async () => devices.Speaker.connected;
+      hardware.switchOutputDevice = async name => {
+        if (!devices[name]?.connected) return null;
+        current = name;
+        return name;
+      };
+      hardware.readCurrentVolume = async () => ({ volume: devices[current].volume, muted: devices[current].muted });
+      hardware.setSystemVolume = async (volume, unmute) => {
+        devices[current].volume = volume;
+        if (unmute) devices[current].muted = false;
+      };
+      hardware.applyVolumeState = async state => {
+        if (state.volume !== null) devices[current].volume = state.volume;
+        if (state.muted !== null) devices[current].muted = state.muted;
+      };
+      return { hardware, devices, getCurrent: () => current, setCurrent: name => { current = name; } };
+    };
+    const rule = { audioOutputName: 'Speaker', bluetoothTarget: 'Speaker', fallbackOutputName: 'Mac', targetVolume: 55 };
+
+    // 1. Normal switch to Speaker and restore back to Mac.
+    {
+      const sim = createAudioSim();
+      await sim.hardware.prepareScheduledAudioSession(rule);
+      assert.equal(sim.getCurrent(), 'Speaker');
+      assert.deepEqual(sim.devices.Speaker, { volume: 55, muted: false, connected: true });
+      assert.deepEqual(sim.devices.Mac, { volume: 19, muted: false, connected: true });
+      await sim.hardware.restoreAudioSession();
+      assert.equal(sim.getCurrent(), 'Mac');
+      assert.deepEqual(sim.devices.Speaker, { volume: 68, muted: true, connected: true });
+      assert.deepEqual(sim.devices.Mac, { volume: 19, muted: false, connected: true });
+    }
+
+    // 2. Speaker disconnects mid-playback and macOS auto-switches to Mac: restore must NOT overwrite Mac with Speaker's 68%/muted.
+    {
+      const sim = createAudioSim();
+      await sim.hardware.prepareScheduledAudioSession(rule);
+      sim.devices.Speaker.connected = false;
+      sim.setCurrent('Mac');
+      await sim.hardware.restoreAudioSession();
+      assert.equal(sim.getCurrent(), 'Mac');
+      assert.deepEqual(sim.devices.Mac, { volume: 19, muted: false, connected: true });
+    }
+
+    // 3. Repeated prepare in same session where Speaker disconnects and falls back to Mac: Mac restores its own 19%/unmuted.
+    {
+      const sim = createAudioSim();
+      await sim.hardware.prepareScheduledAudioSession(rule);
+      sim.devices.Speaker.connected = false;
+      sim.setCurrent('Mac');
+      await sim.hardware.prepareScheduledAudioSession(rule);
+      assert.equal(sim.getCurrent(), 'Mac');
+      assert.deepEqual(sim.devices.Mac, { volume: 55, muted: false, connected: true });
+      await sim.hardware.restoreAudioSession();
+      assert.equal(sim.getCurrent(), 'Mac');
+      assert.deepEqual(sim.devices.Mac, { volume: 19, muted: false, connected: true });
+    }
+  } finally {
+    globalThis.uiShotsNode = prevShots;
+  }
+});
 
 function harness(deps = {}) {
   currentDataRoot = mkdtempSync(join(testRoot, 'engine-'));

@@ -1,4 +1,7 @@
-import type { VoiceSoundCommand, VoicePlayChunkPayload, VoiceStartListenPayload } from '../../shared/voice';
+import {
+  computeSceneSoundAmplitude, computeSpeechNormalizationGain,
+  type VoiceSoundCommand, type VoicePlayChunkPayload, type VoiceStartListenPayload
+} from '../../shared/voice';
 
 function encode16kMonoWav(chunks: Float32Array[], sourceSampleRate: number): string {
   const totalSamples = chunks.reduce((sum, c) => sum + c.length, 0);
@@ -220,7 +223,9 @@ export class LassoVoiceAudioEngine {
       const fall = endAt !== undefined && fadeAt !== undefined && now >= fadeAt
         ? (endAt - now) / (endAt - fadeAt) : 1;
       duck += Math.sign(target - duck) * Math.min(0.15, Math.abs(target - duck));
-      audio.volume = (fadeVolume ?? command.volume / 100 * rise * duck) * fall;
+      audio.volume = fadeVolume === undefined
+        ? computeSceneSoundAmplitude({ volume: command.volume, loudnessLufs: command.loudnessLufs, rise, fall, duck })
+        : fadeVolume * fall;
       // No polling during the steady part of a long track.
       if (duck !== target || fall < 1 || rise < 1) timer = window.setTimeout(update, 30);
       else if (endAt !== undefined) timer = window.setTimeout(update, (fadeAt ?? endAt) - now);
@@ -320,7 +325,11 @@ export class LassoVoiceAudioEngine {
           await new Promise<void>(resolve => {
             const src = ctx.createBufferSource();
             src.buffer = buf;
-            src.connect(this.analyser || ctx.destination);
+            const channels = Array.from({ length: buf.numberOfChannels }, (_, i) => buf.getChannelData(i));
+            const gainNode = ctx.createGain();
+            gainNode.gain.value = computeSpeechNormalizationGain(channels);
+            src.connect(gainNode);
+            gainNode.connect(this.analyser || ctx.destination);
             src.onended = () => {
               if (this.currentSource === src) this.currentSource = null;
               resolve();

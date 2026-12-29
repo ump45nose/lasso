@@ -9,6 +9,7 @@ import {
   normalizeVoiceConfig,
   type VoiceConfig,
   type VoiceSoundCatalog,
+  isSceneSoundLoudness,
   type VoiceSoundEntry,
   type VoiceSoundScene,
   type VoiceMemory,
@@ -91,6 +92,7 @@ export class VoiceStorage {
       const ids = new Set<string>();
       for (const entry of data.sounds as VoiceSoundEntry[]) {
         if (!entry || ![entry.id, entry.title, entry.file, entry.source, entry.license].every(v => typeof v === 'string' && v.trim()) ||
+            (entry.loudnessLufs !== undefined && !isSceneSoundLoudness(entry.loudnessLufs)) ||
             ids.has(entry.id) || !['bedtime', 'night', 'wake'].includes(entry.scene) ||
             !/^https?:\/\//i.test(entry.source) || !/\.(mp3|m4a|wav|ogg)$/i.test(entry.file)) {
           throw new Error('清单条目无效或声音编号重复');
@@ -105,10 +107,14 @@ export class VoiceStorage {
   }
 
   soundUrl(scene: VoiceSoundScene, id: string): string {
+    return this.soundAsset(scene, id).url;
+  }
+
+  soundAsset(scene: VoiceSoundScene, id: string): { url: string; loudnessLufs?: number } {
     const catalog = this.getSoundCatalog();
     const entry = catalog.sounds.find(item => item.id === id && item.scene === scene);
     if (!entry) throw new Error(catalog.error || '声音已不在对应的场景清单中');
-    return pathToFileURL(this.soundPath(entry.file)).href;
+    return { url: pathToFileURL(this.soundPath(entry.file)).href, loudnessLufs: entry.loudnessLufs };
   }
 
   private maybeImportLegacyVoicePet(): void {

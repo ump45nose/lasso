@@ -531,7 +531,7 @@ export class VoiceAssistant {
     const token = randomUUID();
     this.soundError = null;
     try {
-      const url = this.storage.soundUrl(scene, choice.id);
+      const asset = this.storage.soundAsset(scene, choice.id);
       const win = this.ensureCapsuleWindow();
       let finish!: (ok: boolean) => void;
       const done = new Promise<boolean>(resolve => { finish = resolve; });
@@ -540,7 +540,7 @@ export class VoiceAssistant {
       const play = () => {
         if (this.sound?.token !== token) return;
         if (win.isDestroyed()) { this.endSound(token, '播放窗口已关闭'); return; }
-        const command: VoiceSoundCommand = { kind: 'play', token, url, volume: choice.volume, ...timing };
+        const command: VoiceSoundCommand = { kind: 'play', token, ...asset, volume: choice.volume, ...timing };
         this.sound.sent = true;
         win.webContents.send('voice:sound', command);
       };

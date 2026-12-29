@@ -28,6 +28,7 @@ export interface VoiceSoundEntry {
   title: string;
   source: string;
   license: string;
+  loudnessLufs?: number;
 }
 export interface VoiceSoundCatalog {
   sounds: VoiceSoundEntry[];
@@ -44,6 +45,72 @@ export type VoiceScheduleSound = VoiceSoundChoice & {
   | { scene: 'wake'; leadMinutes: number }
   | { scene: 'bedtime'; durationMinutes: number; night?: VoiceSoundChoice & { until: string } }
 );
+
+export const SPEECH_TARGET_RMS_DBFS = -17;
+export const SPEECH_PEAK_CEILING_DBFS = -1;
+export const SPEECH_ACTIVE_THRESHOLD_DBFS = -50;
+export const SCENE_SOUND_REF_LUFS = -23;
+
+function clamp(value: number, min: number, max: number, fallback = min): number {
+  return Number.isFinite(value) ? Math.max(min, Math.min(max, value)) : fallback;
+}
+
+export function computeSpeechNormalizationGain(channels: ArrayLike<ArrayLike<number>>, {
+  targetRmsDbfs = SPEECH_TARGET_RMS_DBFS,
+  peakCeilingDbfs = SPEECH_PEAK_CEILING_DBFS,
+  activeThresholdDbfs = SPEECH_ACTIVE_THRESHOLD_DBFS,
+  minGain = 0.25,
+  maxGain = 2.5
+}: {
+  targetRmsDbfs?: number;
+  peakCeilingDbfs?: number;
+  activeThresholdDbfs?: number;
+  minGain?: number;
+  maxGain?: number;
+} = {}): number {
+  const threshold = 10 ** (activeThresholdDbfs / 20);
+  let peak = 0, totalEnergy = 0, count = 0, activeEnergy = 0, activeCount = 0;
+  for (let c = 0; c < channels.length; c++) {
+    const samples = channels[c];
+    for (let i = 0; i < samples.length; i++) {
+      const amplitude = Math.abs(samples[i]);
+      if (!Number.isFinite(amplitude)) continue;
+      peak = Math.max(peak, amplitude);
+      const energy = amplitude * amplitude;
+      totalEnergy += energy;
+      count++;
+      if (amplitude >= threshold) {
+        activeEnergy += energy;
+        activeCount++;
+      }
+    }
+  }
+  if (!peak) return 1;
+  const rms = Math.sqrt(activeCount ? activeEnergy / activeCount : totalEnergy / count);
+  const rawGain = 10 ** (targetRmsDbfs / 20) / rms;
+  const peakLimit = 10 ** (peakCeilingDbfs / 20) / peak;
+  if (!Number.isFinite(rawGain) || !Number.isFinite(peakLimit)) return 1;
+  const gain = clamp(Math.min(rawGain, peakLimit), minGain, maxGain, 1);
+  return Number.isFinite(gain) && gain > 0 ? gain : 1;
+}
+
+export function isSceneSoundLoudness(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= -60 && value <= 0;
+}
+
+export function computeSceneSoundAmplitude({ volume, loudnessLufs, rise = 1, fall = 1, duck = 1 }: {
+  volume: number;
+  loudnessLufs?: number;
+  rise?: number;
+  fall?: number;
+  duck?: number;
+}): number {
+  const perceptual = Math.pow(clamp(volume, 0, 100, 0) / 100, 1.8);
+  const loudnessGain = isSceneSoundLoudness(loudnessLufs)
+    ? clamp(10 ** ((SCENE_SOUND_REF_LUFS - loudnessLufs) / 20), 0.25, 4, 1) : 1;
+  const riseCurve = clamp(rise, 0, 1, 1) ** 2;
+  return Math.min(1, perceptual * loudnessGain * riseCurve * clamp(duck, 0, 1, 1)) * clamp(fall, 0, 1, 1);
+}
 
 export function defaultScheduleSound(scene: 'wake' | 'bedtime', id: string): VoiceScheduleSound {
   return scene === 'wake'
@@ -78,7 +145,7 @@ function normalizeScheduleSound(rule: VoiceScheduleRule): VoiceScheduleRule {
 }
 
 export type VoiceSoundCommand =
-  | { kind: 'play'; token: string; url: string; volume: number; fadeInMs: number; fadeAt?: number; endAt?: number }
+  | { kind: 'play'; token: string; url: string; volume: number; loudnessLufs?: number; fadeInMs: number; fadeAt?: number; endAt?: number }
   | { kind: 'stop'; token: string; fadeMs: number }
   | { kind: 'duck'; active: boolean };
 
