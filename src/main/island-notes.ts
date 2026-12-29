@@ -2,7 +2,7 @@ import { app, clipboard, ClipboardItem, ipcMain, nativeImage, protocol, screen, 
 import type { BrowserWindow, Display, IpcMainEvent, IpcMainInvokeEvent, NativeImage, Point, Rectangle } from 'electron';
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, watch, writeFileSync, type FSWatcher } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, extname, join } from 'node:path';
@@ -232,6 +232,8 @@ export class EdgeNotes {
   private quitting = false;
   private saveErrors = new Map<string, string>();
   private drafts = new Map<string, string>();
+  private watcher: FSWatcher | null = null;
+  private diskTimer: ReturnType<typeof setTimeout> | null = null;
 
   get window(): BrowserWindow | null {
     return this.win && !this.win.isDestroyed() ? this.win : null;
@@ -254,6 +256,7 @@ export class EdgeNotes {
       fonts
     };
     this.reload();
+    this.watchNotesFolder();
     this.idle = new IdleWindowTimer({
       delayMs: () => deps.idleMs ?? DEFAULT_NOTES_IDLE_MS,
       isHidden: () => Boolean(this.win && !this.win.isDestroyed() && !this.win.isVisible() && !this.state.open),
@@ -672,6 +675,9 @@ export class EdgeNotes {
   destroy() {
     this.quitting = true;
     this.idle.dispose();
+    if (this.diskTimer) clearTimeout(this.diskTimer);
+    this.watcher?.close();
+    this.watcher = null;
     if (this.win && !this.win.isDestroyed()) this.win.destroy();
     this.win = null;
     this.ready = null;
@@ -711,6 +717,43 @@ export class EdgeNotes {
     this.reload();
     if (this.state.activeFile === SCRATCHPAD && previous !== this.state.content) this.state.scratchpadRevision++;
     this.publish(undefined, true);
+  }
+
+  // Notes are plain files that other apps (editors, sync tools) may change while the drawer is open.
+  // Pick those edits up so the next save builds on them instead of overwriting them.
+  private watchNotesFolder() {
+    try {
+      this.watcher = watch(this.state.notesDir, (_event, name) => {
+        if (name && !name.endsWith('.md')) return;
+        if (this.diskTimer) clearTimeout(this.diskTimer);
+        this.diskTimer = setTimeout(() => {
+          this.diskTimer = null;
+          this.refreshFromDisk();
+        }, 150);
+      });
+      this.watcher.on('error', error => {
+        console.warn('[notes] folder watch stopped', error.message);
+        this.watcher?.close();
+        this.watcher = null;
+      });
+    } catch (error) {
+      console.warn('[notes] folder watch unavailable', (error as Error).message);
+    }
+  }
+
+  private refreshFromDisk() {
+    if (this.quitting) return;
+    const { activeFile, content } = this.state;
+    const files = this.state.files.join('\n');
+    try {
+      this.reload();
+    } catch (error) {
+      console.warn('[notes] reload after disk change', (error as Error).message);
+      return;
+    }
+    if (activeFile === this.state.activeFile && content === this.state.content && files === this.state.files.join('\n')) return;
+    this.publish(undefined, true);
+    this.onNotesChanged?.();
   }
 
   private reload() {

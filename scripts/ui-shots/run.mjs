@@ -1328,6 +1328,39 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
         throw Error('B6 EdgeNotes live Markdown rendering must not alter saved plain Markdown on disk');
       }
 
+      // Edits another app makes to the open note are picked up, and the next keystroke saves on top of them.
+      const scratchPath = path.join(baseNotes.notesDir, 'Scratchpad.md');
+      const diskHas = async (predicate, label) => {
+        for (let pass = 0; pass < 60; pass++) {
+          if (predicate(fs.readFileSync(scratchPath, 'utf8'))) return;
+          await wait(60);
+        }
+        throw Error(label + ': ' + JSON.stringify(fs.readFileSync(scratchPath, 'utf8')));
+      };
+      const externalContent = notesPayload.content + '\n\n外部编辑器追加的段落';
+      fs.writeFileSync(scratchPath, externalContent);
+      await ready(notesWin, `document.querySelector('.cm-content')?.textContent?.includes('外部编辑器追加的段落')`);
+      notesWin.webContents.sendInputEvent({ type: 'char', keyCode: 'x' });
+      await diskHas(text => text.length === externalContent.length + 1 && text.endsWith('外部编辑器追加的段落'), 'B6 EdgeNotes must keep an external edit when saving the next keystroke');
+
+      // Rich HTML pastes as Markdown; code copied from an editor (styled spans only) stays literal.
+      await pressKey(notesWin, 'Down', ['meta']);
+      await pressKey(notesWin, 'Enter');
+      await pressKey(notesWin, 'Enter');
+      const pasteHtml = (plain, html) => page(notesWin, `(() => {
+        const data = new DataTransfer();
+        data.setData('text/plain', ${JSON.stringify(plain)});
+        data.setData('text/html', ${JSON.stringify(html)});
+        document.querySelector('.en-editor .cm-content').dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+      })()`);
+      await pasteHtml('会议要点\n第一项\n粗体 文档', '<h2>会议要点</h2><ol><li>第一项</li></ol><p><strong>粗体</strong> <a href="https://example.com/doc">文档</a></p>');
+      await diskHas(text => text.includes('## 会议要点') && /1\.\s+第一项/.test(text) && text.includes('**粗体** [文档](https://example.com/doc)'), 'B6 EdgeNotes rich HTML paste must become Markdown');
+      await pressKey(notesWin, 'Enter');
+      await pasteHtml('my_var = a*b', '<meta charset="utf-8"><div style="font-family: Menlo"><div><span>my_var = a*b</span></div></div>');
+      await diskHas(text => text.trimEnd().endsWith('my_var = a*b'), 'B6 EdgeNotes code pasted from an editor must stay literal');
+      fs.writeFileSync(scratchPath, notesPayload.content);
+      await ready(notesWin, `!document.querySelector('.cm-content')?.textContent?.includes('外部编辑器追加的段落')`);
+
       // A failed note write retains its draft through hide/reopen and retries with a fresh IPC request.
       const failedNoteContent = notesPayload.content + '\n\n保存失败后仍保留的草稿';
       const noteWriteBlocker = path.join(baseNotes.notesDir, 'Scratchpad.md.tmp');
