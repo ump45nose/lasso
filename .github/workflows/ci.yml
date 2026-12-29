@@ -35,6 +35,8 @@ jobs:
         run: npm run check:ui
       - name: Check translation selection formatting
         run: npm run test:translation
+      - name: Check direct distribution and release gates
+        run: node --test scripts/direct-dmg.test.mjs scripts/direct-release.test.mjs
       # ui:shots needs the running macOS app and is verified separately.
       - name: Build JS
         # Native compilation requires Xcode and macOS frameworks.

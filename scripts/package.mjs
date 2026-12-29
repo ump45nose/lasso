@@ -1,12 +1,12 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { requireSigningIdentity, signApp } from './sign-app.mjs';
+import { localIdentity, requireSigningIdentity, signApp } from './sign-app.mjs';
 import { sourceInfo } from './source-info.mjs';
 import { packager } from '@electron/packager';
 const unsigned = process.argv.includes('--unsigned');
 const releaseBuild = process.argv.includes('--release');
-const identity = releaseBuild ? '-' : 'Lasso Local Development';
+const identity = releaseBuild ? '-' : localIdentity;
 if (unsigned && releaseBuild) throw new Error('--unsigned 与 --release 不能同时使用。');
 if (!unsigned) requireSigningIdentity(identity);
 const built = JSON.parse(readFileSync('dist/build-source.json', 'utf8'));

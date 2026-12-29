@@ -28,6 +28,7 @@ import { normalizeVisionConfig, type VisionServiceInput } from '../shared/intell
 import { prewarmNativeCapture } from './capture/native';
 import { readLocalImage } from './capture/local-images';
 import { Images } from './images';
+import { checkForUpdate, isDirectDistribution } from './updates';
 import { applicationIcon } from './app-icons';
 import { createLocalSecrets } from './local-secrets';
 import { TranslationCredentials } from './translation-secrets';
@@ -604,6 +605,30 @@ async function handleIslandMenuAction(action: IslandMenuAction) {
   }
 }
 
+const updatesEnabled = app.isPackaged && !process.env.LASSO_PROFILE && process.platform === 'darwin';
+const updateMenu = updatesEnabled ? [{ label: '检查更新…', click: () => void checkUpdates(true) }] : [];
+
+async function checkUpdates(manual: boolean) {
+  const checking = { message: '正在检查更新…' };
+  if (manual) {
+    state.notice = checking;
+    showWindow();
+    publishShell();
+  }
+  const notice = await checkForUpdate({
+    current: app.getVersion(),
+    arch: process.arch,
+    direct: await isDirectDistribution(process.resourcesPath),
+    manual
+  });
+  if (quitting || !notice) return;
+  // Do not replace another notice or revive a dismissed check.
+  if (manual ? state.notice !== checking : state.notice || !state.settings.autoCheckUpdates) return;
+  state.notice = notice;
+  layout();
+  publishShell();
+}
+
 function syncTray() {
   if (quitting || !state) return;
   const wantTray = state.settings.notchIslandEnabled === false;
@@ -747,6 +772,7 @@ function updateTray() {
       },
       { type: 'separator' },
       { label: '设置…', accelerator: 'Command+,', click: () => openSettings() },
+      ...updateMenu,
       { label: '退出 Lasso', accelerator: 'Command+Q', click: requestQuit }
     ])
   );
@@ -1630,6 +1656,19 @@ function installIPC() {
   ipcMain.handle('shell:action', async (event, action: Action) => {
     assertLocal(event);
     switch (action) {
+      case 'download-update': {
+        const notice = state.notice;
+        if (!notice || typeof notice === 'string' || !notice.downloadUrl) return;
+        try {
+          await shell.openExternal(notice.downloadUrl);
+        } catch {
+          if (state.notice === notice) {
+            state.notice = { ...notice, message: '无法打开浏览器，请重试' };
+            publishShell();
+          }
+        }
+        break;
+      }
       case 'dismiss-notice':
         state.notice = null;
         layout();
@@ -1815,24 +1854,6 @@ async function boot() {
   if (app.isPackaged && !process.env.LASSO_PROFILE) {
     app.setLoginItemSettings({ openAtLogin: state.settings.launchAtLogin });
   }
-  if (app.isPackaged && !process.env.LASSO_PROFILE && state.settings.autoCheckUpdates) {
-    void fetch('https://api.github.com/repos/ump45nose/lasso/releases/latest', { signal: AbortSignal.timeout(5000) })
-      .then(async response => {
-        if (!response.ok) return;
-        const release = (await response.json()) as { tag_name?: string };
-        const latest = release.tag_name?.replace(/^v/, '');
-        if (!latest || !/^\d+\.\d+\.\d+$/.test(latest)) return;
-        const current = app.getVersion().split('.').map(Number);
-        const candidate = latest.split('.').map(Number);
-        const first = candidate.findIndex((n, i) => n !== current[i]);
-        if (first >= 0 && candidate[first] > current[first]) {
-          state.notice = `发现新版本 ${latest}，可从项目发布页下载`;
-          publish();
-        }
-      })
-      .catch(() => {});
-  }
-
   settingsWindow = new SettingsWindow(snapshot, { isBusy: () => nativeDialogs > 0 });
   mainWindowIdle = new IdleWindowTimer({
     delayMs: () => MAIN_WIN_IDLE_MS,
@@ -1996,6 +2017,7 @@ async function boot() {
         label: 'Lasso',
         submenu: [
           { label: '设置…', accelerator: 'Command+,', click: () => openSettings() },
+          ...updateMenu,
           { role: 'services' },
           { type: 'separator' },
           { role: 'hide' },
@@ -2325,6 +2347,7 @@ async function boot() {
   if (conflicts.length) state.notice = conflicts.join('；');
   capture.configure(state.settings);
   booted = true;
+  if (updatesEnabled && state.settings.autoCheckUpdates) void checkUpdates(false);
   if (pendingVoiceUrls.length) {
     const url = pendingVoiceUrls.splice(0).at(-1)!;
     voiceUrlActivationUntil = Date.now() + 2000;

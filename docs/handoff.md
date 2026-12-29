@@ -129,6 +129,12 @@ open release/Lasso-darwin-$(node -p process.arch)
 - 构建按本机架构。本机验收过的只有 arm64。
 - 签名私钥只在本机钥匙串，现有脚本创建不可导出的本机开发身份。新 Mac 首次创建自己的证书；同名证书不代表旧身份，不复制旧机授权记录。后续本机更新继续复用该证书，缺失就停止打包，不降级 ad-hoc。`npm run package -- --release` 是 CI 用的临时签名。
 
+#### Mac 直装版（Apple 芯片，0.8.7 起）
+
+- 登录 MacPro 的桌面会话，使用钥匙串里的 `Lasso Direct Distribution`，和双机安装时各自的开发身份分开。首次初始化用 `npm run signing:direct`。遗失证书时停发并评估权限迁移，不要用新证书冒充原身份。GitHub 上的临时签名构建不用于公开直装。
+- 切到与双机交付任务相同的干净提交。用 `npm run dmg:direct -- --app "/交付目录/Lasso.app"` 复制并签名，交付目录取自 `macauto delivery status 任务编号` 的 `bundle`。本地从头构建可用 `npm run package:direct`。在独立 Mac 上检查真实下载、首次启动、按需授权、退出后覆盖安装、数据和权限，再核对脚本版正常。
+- 双机启动通过后，执行 `npm run stage:direct -- 任务编号`。它核对同版源码、发布身份及 `outputs/direct-release/` 的镜像，将同版 DMG 和校验文件上传至 GitHub 草稿，不替换冲突附件。再按原流程 `macauto delivery accept 任务编号 --checks "实际检查结果"`，正式发布会在同一草稿补上双机 ZIP 和校验文件。如需立即发布，给 accept 加 `--publish-now`。重打同版时给打包与暂存命令传相同的 `--output 产物目录`。先暂存再验收，避免定时发布抢先公开只有 ZIP 的版本。
+
 ### 2. 安装与账号
 
 将 `.app` 放到 `~/Applications/Lasso.app`，从 Finder 启动。首次授权辅助功能（划词、分屏和快速卡片替换原文都依赖它），在「设置 → 划词与动作条」确认划词状态，再实际拖选一段文字；开关亮起不能替代实际划词验证。截图和录屏另需屏幕录制授权，录屏的麦克风、摄像头按需授权，并在解锁桌面测试。

@@ -1,6 +1,6 @@
 import { Fragment, useEffect } from 'react';
-import { Check, CircleAlert, Copy, Timer, X } from './icons';
-import type { DeliveryStatus, DeliveryStep } from '../shared/contracts';
+import { Check, CircleAlert, Copy, Download, RefreshCw, Timer, X } from './icons';
+import type { DeliveryStatus, DeliveryStep, ShellState } from '../shared/contracts';
 import type { CaptureEfficiencyState } from '../shared/capture-efficiency';
 
 const stepLabels: Record<DeliveryStep, string> = {
@@ -13,22 +13,29 @@ const stepLabels: Record<DeliveryStep, string> = {
 };
 const act = (action: Parameters<typeof window.desktop.act>[0]) => void window.desktop.act(action);
 
-export function NoticeRow({ message, capture }: { message?: string | null; capture?: CaptureEfficiencyState }) {
+export function NoticeRow({ message, capture }: { message?: ShellState['notice']; capture?: CaptureEfficiencyState }) {
   const active = capture && capture.phase !== 'idle';
+  const update = !active && typeof message === 'object' ? message : null;
+  const error = !active && typeof message === 'string';
   const text = active
     ? capture.phase === 'countdown'
       ? `倒计时 · ${capture.remaining} 秒后截图`
       : capture.phase === 'canceling'
         ? '正在取消截图…'
         : '正在采集截图…'
-    : message;
+    : typeof message === 'string' ? message : message?.message;
 
   return (
-    <footer className={'l-foot' + (active ? '' : ' error')} role={active ? 'status' : 'alert'}>
-      {active ? <Timer size={14} /> : <CircleAlert size={14} />}
+    <footer className={'l-foot' + (error ? ' error' : '')} role={error ? 'alert' : 'status'}>
+      {active ? <Timer size={14} /> : update ? <RefreshCw size={14} /> : <CircleAlert size={14} />}
       <span className="l-foot-msg" title={text || undefined}>
         {text}
       </span>
+      {update?.downloadUrl && (
+        <button type="button" className="l-text-btn" onClick={() => act('download-update')}>
+          <Download size={14} /> 下载新版
+        </button>
+      )}
       {active ? (
         <button
           type="button"

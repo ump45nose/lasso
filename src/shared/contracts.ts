@@ -221,8 +221,8 @@ export interface ShellState {
   loading: boolean;
   pageError: string | null;
   shortcutError: string | null;
-  /** App-level failure not owned by a task, such as screenshot or clipboard image errors. */
-  notice: string | null;
+  /** Errors use plain text. Update notices can offer a validated release download. */
+  notice: string | { message: string; downloadUrl?: string } | null;
   settings: Settings;
   presets: Preset[];
   connections: ApiConnection[];
@@ -235,6 +235,7 @@ export interface ShellState {
 
 export type Action =
   | 'dismiss-notice'
+  | 'download-update'
   | 'pin'
   | 'expand'
   | 'hide'

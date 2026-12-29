@@ -12,7 +12,8 @@ Lasso works with screenshots and text selections on Mac. Pin a reference above y
 <p align="center"><b>不用切走，就在原地。</b><br>选中文字或截一张图，答案就出现在旁边。Mac 上的 AI 小窗。</p>
 
 <p align="center">
-  <a href="https://github.com/ump45nose/lasso/releases/latest">下载 0.8.6</a> ·
+  <a href="https://github.com/ump45nose/lasso/releases/latest"><b>下载 Mac 版</b></a> ·
+  <a href="#安装">安装说明</a> ·
   <a href="https://github.com/ump45nose/lasso/releases/download/v0.8.6/Lasso-0.8.6-demo.mp4">观看 70 秒演示</a> ·
   macOS 14.2+ · Apple Silicon
 </p>
@@ -58,23 +59,24 @@ Lasso works with screenshots and text selections on Mac. Pin a reference above y
 
 ## 安装
 
+适用于 Apple 芯片 Mac，需 macOS 14.2 或更高版本。直装版自 0.8.7 起提供，无需安装 Node.js 或创建证书。
+
+1. 在 [Lasso 官方发布页](https://github.com/ump45nose/lasso/releases/latest) 下载以 `-macos-arm64.dmg` 结尾的文件。
+2. 打开安装包，把 **Lasso** 拖进「应用程序」，拷贝完成后从「应用程序」打开。
+3. Lasso 使用固定自签名，未经 Apple 公证。如果系统提示无法验证开发者，请先确认来源和文件完整性，再到「系统设置 → 隐私与安全性」找到 Lasso，点「仍要打开」。这个选项在尝试打开后一小时内可用。[查看 Apple 说明](https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac)
+
+如果提示文件已损坏或含恶意软件，请停止安装。公司管理的 Mac 可能限制打开未经公证的软件。
+
+**首次使用**　先在启动页试选文字或编辑本窗口截图。到其他应用划词时再开启「辅助功能」，需要真实截屏时再开启「屏幕录制」并按提示重启 Lasso。使用 AI 时，可在小窗里登录 ChatGPT 或 Gemini，也可以在「设置 → 模型与 API 连接」添加接口。
+
+**更新直装版**　点击更新提示中的下载入口，退出 Lasso，把新版拖进原来的「应用程序」文件夹并选择替换。设置和便签保存在应用之外。如果系统再次询问权限，请按需授权。
+
 <details>
-<summary>从 Release 安装（Apple Silicon）</summary>
+<summary>已经用脚本安装过 Lasso？</summary>
 
-v0.8.6 附件是 `Lasso-0.8.6-delivery-arm64.zip` 和对应的 `.sha256`。包内的 `Lasso.app` 不带签名，由随包的 `install.sh` 用本机固定开发签名重新签名后安装到 `~/Applications/Lasso.app`。安装前需要：
+请继续使用原来的更新方式，避免在同一台 Mac 上安装两份 Lasso。脚本版使用本机开发签名，切换到直装版可能需要重新授权。
 
-- Node.js（`install.sh` 依赖它；也可以用 `LASSO_NODE` 指定路径）
-- 登录钥匙串里的 `Lasso Local Development` 签名身份：在源码目录运行一次 `npm run signing:setup`
-
-```sh
-shasum -a 256 Lasso-0.8.6-delivery-arm64.zip   # 与 .sha256 中的值对照
-ditto -x -k Lasso-0.8.6-delivery-arm64.zip Lasso-0.8.6
-cd Lasso-0.8.6
-./install.sh --dry-run
-./install.sh
-```
-
-应用尚未经过 Apple 公证。首次打开被拦截时，到「系统设置 → 隐私与安全性」底部点击「仍要打开」。
+`-delivery-arm64.zip` 供已配置 Node.js 和本机 `Lasso Local Development` 证书的设备使用。比对同名校验文件，解压后在该目录执行 `./install.sh --dry-run` 检查，再执行 `./install.sh`。默认安装位置为 `~/Applications/Lasso.app`。
 
 </details>
 
@@ -91,11 +93,9 @@ npm run package
 open release/Lasso-darwin-$(node -p process.arch)
 ```
 
-macOS 打包工作流需要手动触发，产物作为构建附件上传，不自动发布 Release。更多说明见 [docs/handoff.md](docs/handoff.md)。
+**维护者打包**　仅在专用发布机上首次执行 `npm run signing:direct`，后续一直复用原证书。运行 `npm run package:direct` 在 `outputs/direct-release/` 生成直装包和校验文件。GitHub 工作流的临时签名包仅供验收，不作为直装版发布。更多说明见 [交付流程](docs/handoff.md)。
 
 </details>
-
-**首次使用**：授予「辅助功能」权限（划词与替换原文需要），截图和录屏时再授予「屏幕录制」；在小窗里登录 ChatGPT 和 Gemini，或在「设置 → 模型与 API 连接」填入 OpenAI 兼容接口。
 
 ## 隐私
 

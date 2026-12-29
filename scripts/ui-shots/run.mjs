@@ -529,8 +529,21 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
       names.push(await save(m,'v4-b2-launcher-chat'));
       await page(m, `localStorage.removeItem('lasso.launcher.skip.accessibility'); localStorage.removeItem('lasso.launcher.skip.screen')`);
 
-      // Command Palette with selection chip
       const baseShell = await page(m, 'window.desktop.getState()');
+      const downloadUrl = 'https://github.com/ump45nose/lasso/releases/download/v1.2.3/Lasso-1.2.3-macos-arm64.dmg';
+      for (const [kind, notice] of [
+        ['direct', { message: '发现新版本 Lasso 1.2.3', downloadUrl }],
+        ['internal', { message: '发现新版本 1.2.3，请通过原安装渠道更新' }]
+      ]) {
+        m.webContents.send('shell:changed', { ...baseShell, notice });
+        await ready(m, `document.querySelector('.l-foot-msg')?.textContent === ${JSON.stringify(notice.message)}`);
+        const hasDownload = await page(m, `document.querySelector('.l-foot')?.textContent.includes('下载新版')`);
+        if (hasDownload !== Boolean(notice.downloadUrl)) throw Error('更新提示下载入口异常 ' + kind);
+        await wait(300);
+        names.push(await save(m, 'v4-b2-update-' + kind));
+      }
+
+      // Command Palette with selection chip
       m.webContents.send('shell:changed', { ...baseShell, selection: { length: 128, sourceApp: 'Safari' } });
       await page(m, `window.desktop.openPalette('all')`);
       await wait(350);
@@ -2174,7 +2187,8 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
           const day = new Date().toLocaleDateString('sv-SE');
           fs.writeFileSync(join(voice.storage.cacheDir, 'schedule-bedtime-reminder-' + day + '.wav'), wav);
           await page(sw, `document.querySelector('[data-scene="bedtime"]').closest('.l-set-card').querySelectorAll('.l-btn')[1].click()`);
-          await ready(sw, `document.querySelector('[data-scene="bedtime"]')?.textContent.includes('稍后提醒')`);
+          await ready(sw, `document.querySelector('[data-scene="bedtime"] .vs-sound-row .l-btn')?.textContent === '停止'
+            && window.desktop.voiceSnapshot().then(s => s.playingSound?.scene === 'bedtime' && !s.playingSound.preview && !s.soundError)`);
           if (find('voice-capsule').isVisible()) throw Error('Bedtime sound should continue with capsule hidden');
           names.push(await save(sw, 'v4-voice-sounds-bedtime'));
           await page(sw, `document.querySelector('[data-scene="bedtime"] .vs-sound-row .l-btn').click()`);

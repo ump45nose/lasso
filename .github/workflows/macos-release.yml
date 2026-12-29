@@ -60,6 +60,8 @@ jobs:
             outputs/.electron-cache
           key: lasso-macos-${{ matrix.arch }}-${{ hashFiles('native/**', 'scripts/build-capture.mjs', 'package-lock.json') }}
           restore-keys: lasso-macos-${{ matrix.arch }}-
+      - name: Check update channels
+        run: node --test scripts/updates.test.mjs
       - name: Build release app
         run: npm run package -- --release
       - name: Archive app
@@ -68,7 +70,7 @@ jobs:
         run: |
           set -euo pipefail
           app="release/Lasso-darwin-${ARCH}/Lasso.app"
-          name="Lasso-${VERSION}-macos-${ARCH}"
+          name="Lasso-${VERSION}-acceptance-${ARCH}"
           codesign --verify --deep --strict "$app"
           mkdir -p outputs/release outputs/dmg
           ditto -c -k --sequesterRsrc --keepParent "$app" "outputs/release/$name.zip"
