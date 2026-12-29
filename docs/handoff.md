@@ -107,9 +107,8 @@
 
 `build`、`ui:shots`、`package` 的用途见 AGENTS.md；仓库没有单元测试脚本。`npm start` 与安装版共用数据目录，不要同时运行。
 
-- `ui:shots` 用独立数据目录、内存剪贴板和夹具 preload 驱动界面，只证明夹具状态。它会打开很多真实窗口并抢占焦点数分钟：用户正在使用本机时不在当前桌面运行，改到远程 MacPro（`ssh yuwk@100.127.184.6`，Apple M1 Pro），把工作树复制到临时目录（不带 `node_modules`、`dist`、`outputs`、`release`），`npm ci` 后运行，再把截图拷回查看。
-  - 该机 npm 11 默认拦截依赖安装脚本，需 `npm install-scripts approve selection-hook canvas esbuild fsevents` 后 `npm rebuild`。SSH 启动的进程，隐私权限记在 sshd 名下；要在图形会话里运行，用 `launchctl bootstrap gui/$(id -u)` 提交任务，并把 `ProcessType` 设为 `Interactive`（不设会被限速 CPU）。当前主显示器是 1920×1080 的外接或虚拟屏，不是带刘海的内建屏。
-  - 2026-11-06 实测：该机 Electron 45 的渲染进程一直卡在 V8 初始化，连 `data:` 页面都加载不出，SSH 和图形会话启动都一样，`ui:shots` 起不来。再用前先排查这台机器的状态。
+- `npm run ui:shots` 在后台用离屏窗口、独立数据目录和内存剪贴板生成截图。窗口的显示和焦点在测试进程内模拟，截图取自真实渲染器。它不能证明系统权限、实际窗口层级、跨应用划词或全局快捷键可用。
+- 自动验收不要启动安装版、重启用户应用或切换前台。两项必须显示真实截图框的用例在默认测试中标为跳过。只有在用户明确同意且桌面空闲时才运行 `npm run test:desktop`。
 
 ## 新 Mac 迁移步骤
 

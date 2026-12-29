@@ -245,7 +245,9 @@ test('early copy during scroll-requested capture is ignored and cleared on start
   assert.equal(state.phase, 'scrolling');
 });
 
-test('Electron handoff and first OCR with and without a region', async t => {
+test('Electron handoff and first OCR with and without a region', {
+  skip: process.env.LASSO_TEST_DESKTOP !== '1' && 'Displays real overlays. Run npm run test:desktop on an idle Mac.'
+}, async t => {
   const dir = mkdtempSync(resolve('.capture-test-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   await build({

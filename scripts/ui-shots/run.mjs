@@ -1,10 +1,10 @@
 // Captures every Lasso v4 surface (Boards B1–B9) into outputs/ui-shots for visual review: `npm run ui:shots`.
 // Runs the built app with all runtime data isolated below outputs/ui-shots/runtime-* and drives it
 // through the main-process inspector. No external network, system clipboard, or real screen capture is used.
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join, relative, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 
 const root = new URL('../..', import.meta.url).pathname;
 const fixtures = join(root, 'scripts/ui-shots');
@@ -22,11 +22,25 @@ const runtimePaths = Object.fromEntries(
   ])
 );
 const electron = createRequire(import.meta.url)('electron');
+// Electron starts before its JS bootstrap can suppress activation. Give only this
+// test instance a background-only app bundle. The installed app stays untouched.
+function backgroundExecutable() {
+  if (process.platform !== 'darwin') throw Error('Lasso UI shots require macOS.');
+  const bundle = join(runtime, 'Lasso UI Shots.app');
+  const contents = join(bundle, 'Contents');
+  const plist = join(contents, 'Info.plist');
+  const source = resolve(dirname(electron), '../..');
+  if (!source.endsWith('.app')) throw Error('Expected an Electron app bundle.');
+  execFileSync('/bin/cp', ['-cR', source, bundle]);
+  execFileSync('/usr/bin/plutil', ['-replace', 'LSBackgroundOnly', '-bool', 'true', plist]);
+  execFileSync('/usr/bin/plutil', ['-replace', 'CFBundleIdentifier', '-string', 'local.lasso.ui-shots', plist]);
+  return join(contents, 'MacOS', 'Electron');
+}
 let child, ws, childError, inspectorURL;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 async function inspector() {
-  for (let i = 0; i < 60; i++) {
+  for (let i = 0; i < 480; i++) {
     if (childError) throw childError;
     if (inspectorURL) return inspectorURL;
     if (child.exitCode !== null || child.signalCode !== null) throw Error('Electron exited before its inspector started');
@@ -40,14 +54,24 @@ function main(fn, ...args) {
   const id = ++seq;
   const expression = `(async () => { for (let i = 0; !process.mainModule && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 50)); const electron = process.mainModule.require('electron'); return JSON.stringify(await (${fn})(electron, ...${JSON.stringify(args)})); })()`;
   return new Promise((resolve, reject) => {
-    ws.addEventListener('message', function on(event) {
+    const timeout = setTimeout(() => fail('UI test inspection timed out'), 5 * 60_000);
+    const closed = () => fail('UI test process disconnected during inspection');
+    function cleanup() {
+      clearTimeout(timeout);
+      ws.removeEventListener('message', on);
+      ws.removeEventListener('close', closed);
+    }
+    function fail(message) { cleanup(); reject(Error(message)); }
+    function on(event) {
       const message = JSON.parse(event.data);
       if (message.id !== id) return;
-      ws.removeEventListener('message', on);
+      cleanup();
       const result = message.result;
       if (result?.exceptionDetails) reject(Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text));
       else resolve(JSON.parse(result?.result?.value ?? 'null'));
-    });
+    }
+    ws.addEventListener('close', closed, { once: true });
+    ws.addEventListener('message', on);
     ws.send(JSON.stringify({ id, method: 'Runtime.evaluate', params: { expression, awaitPromise: true } }));
   });
 }
@@ -84,6 +108,9 @@ try {
     bootstrap,
     `const electron = require('electron');
 const { app, dialog, session } = electron;
+app.setActivationPolicy('prohibited');
+app.disableHardwareAcceleration();
+dialog.showErrorBox = (title, message) => console.error(title, message);
 global.uiShotsLogin = { settings:{openAtLogin:false},calls:[] };
 app.setLoginItemSettings = options => { global.uiShotsLogin.calls.push(options);global.uiShotsLogin.settings={...global.uiShotsLogin.settings,...options}; };
 app.getLoginItemSettings = () => ({...global.uiShotsLogin.settings});
@@ -141,14 +168,12 @@ const memoryClipboard = {
 };
 const safeStorage = { isEncryptionAvailable:()=>true, encryptString:v=>Buffer.from('ui-shots:'+v), decryptString:v=>v.toString().replace(/^ui-shots:/,'') };
 const memoryElectron = Object.create(electron, {clipboard:{value:memoryClipboard},ClipboardItem:{value:MemoryClipboardItem},safeStorage:{value:safeStorage}});
-const Module = require('node:module'), originalLoad = Module._load;
-Module._load = function(request, ...args) { return request==='electron' ? memoryElectron : originalLoad.call(this,request,...args); };
+global.uiShotsQuiet = require(${JSON.stringify(join(fixtures, 'quiet.cjs'))})(memoryElectron, require('node:module'));
 
 app.whenReady().then(() => {
   isolateNetwork(session.defaultSession);
   session.defaultSession.registerPreloadScript({type:'frame',id:'ui-shots-memory-clipboard',filePath:${JSON.stringify(join(fixtures, 'preload.cjs'))}});
 });
-dialog.showErrorBox = (title, message) => console.error(title, message);
 const { mkdirSync } = require('node:fs');
 const paths = ${JSON.stringify(runtimePaths)};
 for (const key of ['appData', 'userData', 'sessionData', 'temp', 'crashDumps']) {
@@ -162,11 +187,12 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
 
   const childEnv = { ...process.env, LASSO_PROFILE: 'lasso-ui-shots', LASSO_DATA_ROOT: runtime, TMPDIR: join(runtime, 'temp') };
   delete childEnv.ELECTRON_RUN_AS_NODE;
-  child = spawn(electron, ['--inspect=127.0.0.1:0', bootstrap], {
+  child = spawn('/usr/sbin/taskpolicy', ['-b', backgroundExecutable(), '--inspect=127.0.0.1:0', '--noerrdialogs', '--mute-audio', '--disable-renderer-backgrounding', bootstrap], {
     cwd: root,
     env: childEnv,
     stdio: ['ignore', 'ignore', 'pipe']
   });
+  child.once('exit', () => ws?.close());
   child.on('error', error => {
     childError = error;
   });
@@ -226,6 +252,22 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
         w.webContents.sendInputEvent({ type: 'mouseMove', x: Math.round(x), y: Math.round(y) });
         await wait(250);
       };
+      // Offscreen renderers deliver the bitmap on paint. capturePage relies on a
+      // composited surface that may no longer exist after an invisible resize.
+      const frame = contents => new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => {
+          contents.off('paint', onPaint);
+          reject(Error('Offscreen renderer did not paint a frame'));
+        }, 30000);
+        function onPaint(_event, _dirty, image) {
+          if (image.isEmpty()) return;
+          clearTimeout(timeout);
+          contents.off('paint', onPaint);
+          resolve(image.toPNG());
+        }
+        contents.on('paint', onPaint);
+        contents.invalidate();
+      });
       const save = async (w, name) => {
         await page(
           w,
@@ -239,7 +281,7 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
           })()`
         );
         await wait(120);
-        fs.writeFileSync(path.join(out, name + '.png'), (await w.webContents.capturePage()).toPNG());
+        fs.writeFileSync(path.join(out, name + '.png'), await frame(w.webContents));
         return name;
       };
 
@@ -286,7 +328,7 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
       const artImage = makeArtwork(640, 420);
       const artDataUrl = artImage.toDataURL();
 
-      global.uiShots = { app, BrowserWindow, ipcMain, nativeImage, fs, path, out, fixtures, runtime, wait, find, page, ready, move, save, artImage, artDataUrl };
+      global.uiShots = { app, BrowserWindow, ipcMain, nativeImage, fs, path, out, fixtures, runtime, wait, find, page, ready, move, save, frame, artImage, artDataUrl };
     },
     out,
     fixtures,
@@ -807,7 +849,7 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
         ...islFixtures.focusCapsule,
         notch: { hasNotch: true, width: 154, height: 32, menuBarHeight: 32, leftSafeWidth: 180, rightSafeWidth: 0 }
       });
-      await wait(300);
+      await ready(isl, `document.querySelector('.isl-dot-faint')?.checkVisibility({ opacityProperty: true, visibilityProperty: true })`);
       const physicalNotch = await page(isl, `(() => {
         const wings = document.querySelector('.isl-menubar-wings').getBoundingClientRect();
         const dot = document.querySelector('.isl-dot-faint');
@@ -936,14 +978,27 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
       await wait(300);
 
       // Verify task completion animation (clay checkbox burst + strike-through before committing completion)
-      await page(isl, `document.querySelector('[aria-label="完成 替换 hermes 与整理工作流"]')?.click()`);
-      await wait(160);
-      if (!(await page(isl, `Boolean(document.querySelector('.isl-task.completing') && document.querySelector('.isl-chk.completing'))`))) {
-        throw Error('B4 Island board task completion animation class did not activate');
-      }
+      // Observe the short-lived transition in the renderer. A round trip through
+      // the background test driver may take longer than the animation itself.
+      await page(isl, `new Promise((resolve, reject) => {
+        const button = document.querySelector('[aria-label="完成 替换 hermes 与整理工作流"]');
+        if (!button || button.disabled) return reject(Error('B4 task completion button not ready'));
+        const timeout = setTimeout(() => {
+          observer.disconnect();
+          reject(Error('B4 task completion animation did not activate'));
+        }, 4000);
+        const observer = new MutationObserver(() => {
+          if (!button.matches('.isl-chk.completing') || !button.closest('.isl-task.completing')) return;
+          observer.disconnect();
+          clearTimeout(timeout);
+          requestAnimationFrame(() => resolve(true));
+        });
+        observer.observe(button.closest('.isl-task'), { attributes: true, subtree: true, attributeFilter: ['class'] });
+        button.click();
+      })`);
       global.uiShots.fs.writeFileSync(
         global.uiShots.path.join(global.uiShots.out, 'v4-b4-island-board-task-complete.png'),
-        (await isl.webContents.capturePage()).toPNG()
+        await global.uiShots.frame(isl.webContents)
       );
       names.push('v4-b4-island-board-task-complete');
       await wait(450);
@@ -963,16 +1018,13 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
         }))
       ];
       isl.webContents.send('island:changed', { ...islFixtures.board, nookTasks: manyTasks, nookTotalCount: manyTasks.filter(t => t.inFocus).length });
-      await wait(250);
-      if (!(await page(isl, `(() => {
+      await ready(isl, `(() => {
         const list = document.querySelector('.isl-task-list');
         const rows = [...document.querySelectorAll('.isl-task-wrap')];
         if (!list || rows.length < 10 || list.scrollHeight <= list.clientHeight) return false;
         const rects = rows.map(r => r.getBoundingClientRect());
         return rects.every((r, i) => r.height >= 33 && (i === 0 || r.top >= rects[i - 1].bottom - 0.5));
-      })()`))) {
-        throw Error('B4 Island overflow task list crushed or overlapped rows');
-      }
+      })()`);
       // Restore full fixture board state for subsequent tab checks
       isl.webContents.send('island:changed', islFixtures.board);
       await wait(250);
@@ -2806,6 +2858,7 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
     }))
   );
 
+  console.log('Desktop isolation', await main(() => global.uiShotsQuiet.verify()));
   console.log(`Saved ${saved.length} v4 shots to ${out}:\n` + saved.map(name => `  ${name}.png`).join('\n'));
   rmSync(join(out, 'runtime.log'), { force: true });
 } finally {
@@ -2813,8 +2866,8 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
     await Promise.race([
       main(({ app }) => {
         setTimeout(() => app.quit(), 50);
-        return true;
-      }).catch(() => {}),
+        return global.uiShotsQuiet?.verify();
+      }).then(audit => { if (audit) console.log('Exit isolation', audit); }).catch(error => console.error(error.message)),
       sleep(1000)
     ]);
   }

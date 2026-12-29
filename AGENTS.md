@@ -13,7 +13,8 @@ Lasso 是一个 macOS 菜单栏工具，用 Electron 45、React 19 和 TypeScrip
 
 - `npm run build`：类型检查、UI 规则检查（`scripts/check-ui.mjs`）和构建。改完必须通过。
 - `npm run test:lan-sync`：局域网跨设备配对、TLS 传输、剪贴板/便签/预设同步、文件投送与手机扫码页双实例集成测试。
-- `npm run ui:shots`：用独立配置运行构建产物，把所有界面截图到 `outputs/ui-shots/`。
+- `npm run ui:shots`：默认在后台离屏运行，禁止抢焦点、弹窗或占用用户快捷键。截图保存到 `outputs/ui-shots/`。
+- `npm run test:desktop` 会显示原生截图框，禁止用于自动验收。只有用户明确同意且桌面空闲时才可运行。自动验收不得启动或重启用户的安装版。
 - `npm run package`：打包到 `release/`。
 
 ## 界面改动：必须遵守

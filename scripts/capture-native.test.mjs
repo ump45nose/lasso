@@ -59,7 +59,9 @@ NAPI_MODULE_INIT(){
 }`;
 
 if (!process.versions.electron) {
-  test('native picker renders selection and samples the latest pointer during rapid drags', { skip: process.platform !== 'darwin' }, () => {
+  test('native picker renders selection and samples the latest pointer during rapid drags', {
+    skip: process.platform !== 'darwin' || (process.env.LASSO_TEST_DESKTOP !== '1' && 'Displays a real picker. Run npm run test:desktop on an idle Mac.')
+  }, () => {
     const tmp = mkdtempSync(resolve('outputs/picker-'));
     const env = { ...process.env, TMPDIR: tmp };
     delete env.ELECTRON_RUN_AS_NODE;
