@@ -94,6 +94,9 @@ html.sw-html, body.sw-body { background: transparent; overflow: hidden; user-sel
 .sw-src-editor .en-md-heading-2 { font-size: 15.5px; }
 .sw-src-editor .en-md-heading-3, .sw-src-editor .en-md-heading-4, .sw-src-editor .en-md-heading-5, .sw-src-editor .en-md-heading-6 { font-size: 14.5px; }
 .sw-src-editor .en-md-bullet { display: inline-block; min-width: 0.8em; color: var(--ink-3); }
+.sw-src-editor .en-md-order { font-family: var(--font-mono); font-size: 12px; font-variant-numeric: tabular-nums; color: var(--ink-3); }
+.sw-src-editor .en-md-hr { display: inline-flex; align-items: center; width: 100%; height: 1.2em; vertical-align: middle; cursor: text; }
+.sw-src-editor .en-md-hr::before { content: ''; display: block; width: 100%; height: 1px; background: var(--line-strong); }
 .sw-src-editor .en-md-strong { font-weight: 700; }
 .sw-src-editor .en-md-emphasis { font-style: italic; }
 .sw-src-editor .en-md-strike { text-decoration: line-through; }

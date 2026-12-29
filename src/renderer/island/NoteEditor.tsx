@@ -384,6 +384,90 @@ const imagePreviewField = StateField.define<DecorationSet>({
   provide: field => EditorView.decorations.from(field)
 });
 
+function selectionIntersects(state: EditorState, from: number, to: number): boolean {
+  return state.selection.ranges.some(range => range.to >= from && range.from <= to);
+}
+
+function buildSetextHeadingDecorations(state: EditorState): DecorationSet {
+  const decorations: ReturnType<Decoration['range']>[] = [];
+  syntaxTree(state).iterate({
+    enter: node => {
+      if (node.name !== 'SetextHeading1' && node.name !== 'SetextHeading2') return;
+      const markNode = node.node.getChild('HeaderMark');
+      if (!markNode) return;
+      const firstLine = state.doc.lineAt(node.from);
+      const underlineLine = state.doc.lineAt(markNode.from);
+      if (underlineLine.number <= firstLine.number) return;
+      const level = node.name === 'SetextHeading1' ? '1' : '2';
+      for (let lineNo = firstLine.number; lineNo < underlineLine.number; lineNo++) {
+        decorations.push(
+          Decoration.line({ class: `en-md-heading en-md-heading-${level}` }).range(state.doc.line(lineNo).from)
+        );
+      }
+      if (!selectionIntersects(state, firstLine.from, underlineLine.to)) {
+        decorations.push(Decoration.replace({}).range(underlineLine.from - 1, underlineLine.to));
+      }
+    }
+  });
+  return Decoration.set(decorations, true);
+}
+
+const setextHeadingField = StateField.define<DecorationSet>({
+  create(state) {
+    return buildSetextHeadingDecorations(state);
+  },
+  update(decorations, transaction) {
+    if (
+      transaction.docChanged ||
+      transaction.selection ||
+      syntaxTree(transaction.state) !== syntaxTree(transaction.startState)
+    ) {
+      return buildSetextHeadingDecorations(transaction.state);
+    }
+    return decorations;
+  },
+  provide: field => EditorView.decorations.from(field)
+});
+
+// Clicking past a collapsed Setext heading, or moving up onto it, lands after the hidden underline;
+// keep the caret at the end of the visible heading text instead.
+const setextCaretFix = EditorState.transactionFilter.of(transaction => {
+  if (!transaction.selection || transaction.docChanged) return transaction;
+  const hidden = transaction.startState.field(setextHeadingField);
+  let moved = false;
+  const ranges = transaction.selection.ranges.map(range => {
+    if (!range.empty) return range;
+    let target = -1;
+    hidden.between(range.head, range.head, (from, to) => {
+      if (from < to && to === range.head) {
+        target = from;
+        return false;
+      }
+    });
+    if (target < 0) return range;
+    moved = true;
+    return EditorSelection.cursor(target);
+  });
+  if (!moved) return transaction;
+  return [transaction, { selection: EditorSelection.create(ranges, transaction.selection.mainIndex), sequential: true }];
+});
+
+class HorizontalRuleWidget extends WidgetType {
+  eq() {
+    return true;
+  }
+  toDOM() {
+    const rule = document.createElement('span');
+    rule.className = 'en-md-hr';
+    rule.setAttribute('role', 'separator');
+    rule.setAttribute('aria-label', '分隔线');
+    return rule;
+  }
+  ignoreEvent() {
+    return false;
+  }
+}
+
 class ListBullet extends WidgetType {
   toDOM() {
     const bullet = document.createElement('span');
@@ -415,7 +499,15 @@ const liveMarkdown = ViewPlugin.fromClass(class {
   decorations: DecorationSet;
   constructor(view: EditorView) { this.decorations = this.build(view); }
   update(update: ViewUpdate) {
-    if (update.docChanged || update.selectionSet || update.viewportChanged || update.focusChanged) this.decorations = this.build(update.view);
+    if (
+      update.docChanged ||
+      update.selectionSet ||
+      update.viewportChanged ||
+      update.focusChanged ||
+      syntaxTree(update.state) !== syntaxTree(update.startState)
+    ) {
+      this.decorations = this.build(update.view);
+    }
   }
   build(view: EditorView): DecorationSet {
     const { state } = view;
@@ -446,6 +538,13 @@ const liveMarkdown = ViewPlugin.fromClass(class {
             if (line.to >= node.to || line.to === state.doc.length) break;
             pos = line.to + 1;
           }
+        } else if (name === 'HorizontalRule') {
+          const line = state.doc.lineAt(node.from);
+          if (!selectionIntersects(state, line.from, line.to)) {
+            const prefix = state.doc.sliceString(line.from, node.from);
+            const replaceFrom = /^\s*$/.test(prefix) ? line.from : node.from;
+            decorations.push(Decoration.replace({ widget: new HorizontalRuleWidget() }).range(replaceFrom, line.to));
+          }
         }
         if (name === 'ListMark' && node.node.parent?.getChild('Task')) {
           let end = node.to;
@@ -456,7 +555,16 @@ const liveMarkdown = ViewPlugin.fromClass(class {
           if (nextChar === ' ' || nextChar === '\t') {
             decorations.push(Decoration.replace({ widget: new ListBullet() }).range(node.from, node.to + 1));
           }
-        } else if (['HeaderMark', 'EmphasisMark', 'StrikethroughMark', 'CodeMark', 'QuoteMark'].includes(name) && !(name === 'CodeMark' && node.node.parent?.name === 'FencedCode')) {
+        } else if (name === 'ListMark' && node.node.parent?.parent?.name === 'OrderedList') {
+          const nextChar = state.doc.sliceString(node.to, node.to + 1);
+          if (nextChar === ' ' || nextChar === '\t') {
+            mark(node.from, node.to, 'en-md-order');
+          }
+        } else if (
+          ['HeaderMark', 'EmphasisMark', 'StrikethroughMark', 'CodeMark', 'QuoteMark'].includes(name) &&
+          !(name === 'CodeMark' && node.node.parent?.name === 'FencedCode') &&
+          !(name === 'HeaderMark' && !node.node.parent?.name.startsWith('ATXHeading'))
+        ) {
           if (name === 'HeaderMark' || name === 'QuoteMark') {
             if (state.doc.sliceString(node.to, node.to + 1) === ' ') {
               hide(node.from, node.to + 1);
@@ -564,7 +672,7 @@ export function NoteEditor({
       state: EditorState.create({ doc: value, extensions: [
         history(), markdown({ extensions: [GFM], addKeymap: false }), keymap.of([...submitKey, { key: 'Backspace', run: deleteMarkupBackward }, ...defaultKeymap, ...historyKeymap]),
         EditorView.lineWrapping, EditorView.contentAttributes.of({ 'aria-label': ariaLabel, spellcheck: 'false' }),
-        placeholder(placeholderText), liveMarkdown, ...imageExtensions,
+        placeholder(placeholderText), setextHeadingField, setextCaretFix, liveMarkdown, ...imageExtensions,
         EditorView.updateListener.of(update => { if (update.docChanged && !update.transactions.some(transaction => transaction.annotation(externalChange))) callbacks.current.onChange(update.state.doc.toString()); }),
         EditorView.domEventHandlers({
           blur: () => { callbacks.current.onBlur?.(); },

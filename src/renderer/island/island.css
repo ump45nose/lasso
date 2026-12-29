@@ -495,6 +495,9 @@ html.isl-html, body.isl-body { background: transparent; overflow: hidden; user-s
 .en-md-heading-2 { font-size: 17px; }
 .en-md-heading-3, .en-md-heading-4, .en-md-heading-5, .en-md-heading-6 { font-size: 15.5px; }
 .en-md-bullet { display: inline-block; min-width: 0.7em; margin-right: 0.35em; color: var(--ink-3); }
+.en-md-order { font-family: var(--font-mono); font-size: 12.5px; font-variant-numeric: tabular-nums; color: var(--ink-3); }
+.en-md-hr { display: inline-flex; align-items: center; width: 100%; height: 1.2em; vertical-align: middle; cursor: text; }
+.en-md-hr::before { content: ''; display: block; width: 100%; height: 1px; background: var(--line-strong); }
 .en-md-strong { font-weight: 700; }
 .en-md-emphasis { font-style: italic; }
 .en-md-strike { text-decoration: line-through; }
