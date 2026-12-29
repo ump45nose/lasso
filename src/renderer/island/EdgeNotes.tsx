@@ -16,6 +16,13 @@ declare global {
 }
 
 const SCRATCHPAD = 'Scratchpad.md';
+// Only HTML with real document structure becomes Markdown. Code copied from editors arrives as styled
+// spans, and converting it would escape characters such as `_` and `*`.
+const RICH_HTML_RE = /<(?:h[1-6]|strong|b|em|i|ul|ol|li|table|blockquote|a|del|s|pre|code)\b/i;
+
+function pasteHtmlAsMarkdown(plain: string, html: string): Promise<string> {
+  return RICH_HTML_RE.test(html) ? window.island.htmlToMarkdown(plain, html) : Promise.resolve(plain);
+}
 const RESIZE_EDGES: readonly NotesResizeEdge[] = ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'];
 function formatShortDate(ts?: number): string {
   if (!ts) return '';
@@ -725,6 +732,7 @@ export function EdgeNotes() {
               onChange={onEdit}
               onBlur={() => void flushSave()}
               editorRef={editorRef}
+              onPasteHtml={pasteHtmlAsMarkdown}
               enableImagePreview
               onPasteImage={handlePasteImage}
               onImageAction={handleImageAction}

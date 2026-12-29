@@ -58,3 +58,9 @@
   display: inline-block;
   pointer-events: none;
 }
+.cm-widgetBuffer {
+  vertical-align: baseline;
+  height: 1em;
+  width: 0;
+  display: inline;
+}

@@ -719,6 +719,59 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
           prose.querySelectorAll(':scope > p').length === 2 && prose.querySelectorAll('ol > li').length === 2 && prose.querySelector('code'));
       })()`))) throw Error('B3 rich selection lost paragraphs, ordered list items, or inline code in source or target');
       names.push(await save(transWin, 'v4-b3-translator-selection-format'));
+
+      // B3 Translator live Markdown source editor (.sw-src-editor shares NoteEditor with EdgeNotes)
+      const srcEditMarkdown = '原文小节\n---\n1. 第一步核对排版\n2) 第二步确认译文\n\n---\n补充说明';
+      transWin.webContents.send('translator:changed', {
+        ...selectedTrans,
+        sourceText: srcEditMarkdown,
+        translatedText: 'Section note\n\n1. Verify layout first\n2. Confirm translation next\n\n---\n\nExtra note'
+      });
+      await wait(250);
+      await page(transWin, `[...document.querySelectorAll('.sw-src-tools button')].find(b => b.textContent.includes('编辑'))?.click()`);
+      await ready(transWin, `Boolean(document.querySelector('.sw-src-editor .cm-content'))`);
+      // Move cursor to the last line so both the Setext heading and horizontal rule are in rendered state.
+      await page(
+        transWin,
+        `(() => {
+          const lines = [...document.querySelectorAll('.sw-src-editor .cm-line')];
+          const last = lines[lines.length - 1];
+          if (!last) return;
+          const range = document.createRange();
+          range.selectNodeContents(last);
+          range.collapse(false);
+          const sel = window.getSelection();
+          sel?.removeAllRanges();
+          sel?.addRange(range);
+        })()`
+      );
+      await wait(200);
+      const transEditCheck = await page(
+        transWin,
+        `(() => {
+          const orders = [...document.querySelectorAll('.sw-src-editor .en-md-order')];
+          const hr = document.querySelector('.sw-src-editor .en-md-hr');
+          const setext = document.querySelector('.sw-src-editor .en-md-heading.en-md-heading-2');
+          const lines = [...document.querySelectorAll('.sw-src-editor .cm-line')].map(el => el.textContent);
+          return {
+            orders: orders.map(el => el.textContent),
+            tabular: orders.every(el => getComputedStyle(el).fontVariantNumeric.includes('tabular-nums')),
+            hrWidth: hr ? hr.getBoundingClientRect().width : 0,
+            setextText: setext?.textContent || '',
+            hasRawRule: lines.some(t => t.trim() === '---')
+          };
+        })()`
+      );
+      if (
+        transEditCheck.orders.join(',') !== '1.,2)' ||
+        !transEditCheck.tabular ||
+        transEditCheck.hrWidth < 100 ||
+        transEditCheck.setextText !== '原文小节' ||
+        transEditCheck.hasRawRule
+      ) {
+        throw Error('B3 Translator source editor failed Markdown checks: ' + JSON.stringify(transEditCheck));
+      }
+      names.push(await save(transWin, 'v4-b3-translator-source-edit'));
       transWin.hide();
 
       // B4 Notch Island & Focus Board
@@ -1089,7 +1142,7 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
         activeFile: 'Scratchpad.md',
         files: ['Scratchpad.md', 'release-v4.md'],
         content:
-          '# 今日推进备忘\n\n- [x] 收敛截图工具条为两排紧凑布局\n- [ ] 核对独立设置窗 8 个模块自动保存\n\n- 直接显示 **重点** 和项目符号\n1. 自动续写编号\n2. 保持编辑与排版一致'
+          '# 今日推进备忘\n\n- [x] 收敛截图工具条为两排紧凑布局\n- [ ] 核对独立设置窗 8 个模块自动保存\n\n- 直接显示 **重点** 和项目符号\n1. 自动续写编号\n2) 保持编辑与排版一致\n\n---\n\n阶段复盘\n---\n检查边界语法与光标移动体验'
       };
       await page(notesWin, `window.island.saveNote('Scratchpad.md', ${JSON.stringify(notesPayload.content)})`);
       notesWin.webContents.send('notes:changed', notesPayload);
@@ -1104,7 +1157,209 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
       if (!(await page(notesWin, `document.activeElement?.classList.contains('cm-content') && document.querySelector('.en-md-bullet') && !document.querySelector('.en-md-heading').textContent.includes('#')`))) {
         throw Error('B6 EdgeNotes should show formatted Markdown while editing: ' + JSON.stringify(await page(notesWin, `({active: document.activeElement?.className, bullets: document.querySelectorAll('.en-md-bullet').length, heading: document.querySelector('.en-md-heading')?.textContent})`)));
       }
+      const notesMdAway = await page(
+        notesWin,
+        `(() => {
+          const orders = [...document.querySelectorAll('.en-md-order')];
+          const hrs = [...document.querySelectorAll('.en-md-hr')];
+          const h2 = document.querySelector('.en-md-heading.en-md-heading-2');
+          const lines = [...document.querySelectorAll('.en-editor .cm-line')].map(el => el.textContent);
+          return {
+            orders: orders.map(el => el.textContent),
+            tabular: orders.every(el => getComputedStyle(el).fontVariantNumeric.includes('tabular-nums')),
+            hrCount: hrs.length,
+            hrWidth: hrs[0] ? hrs[0].getBoundingClientRect().width : 0,
+            h2Text: h2?.textContent || '',
+            hasRawRule: lines.some(t => t.trim() === '---')
+          };
+        })()`
+      );
+      if (
+        notesMdAway.orders.join(',') !== '1.,2)' ||
+        !notesMdAway.tabular ||
+        notesMdAway.hrCount !== 1 ||
+        notesMdAway.hrWidth < 100 ||
+        notesMdAway.h2Text !== '阶段复盘' ||
+        notesMdAway.hasRawRule
+      ) {
+        throw Error('B6 EdgeNotes ordered list, horizontal rule, or Setext heading failed rendered-state check: ' + JSON.stringify(notesMdAway));
+      }
       names.push(await save(notesWin, 'v4-b6-notes-live'));
+
+      // Interactive cursor tests for HorizontalRule & SetextHeading (enter, leave, arrow navigation, delete, undo)
+      const clickAt = async (w, x, y) => {
+        w.webContents.sendInputEvent({ type: 'mouseDown', x: Math.round(x), y: Math.round(y), button: 'left', clickCount: 1 });
+        w.webContents.sendInputEvent({ type: 'mouseUp', x: Math.round(x), y: Math.round(y), button: 'left', clickCount: 1 });
+        await wait(140);
+      };
+      const pressKey = async (w, keyCode, modifiers = []) => {
+        w.webContents.sendInputEvent({ type: 'keyDown', keyCode, modifiers });
+        w.webContents.sendInputEvent({ type: 'keyUp', keyCode, modifiers });
+        await wait(100);
+      };
+
+      const hrPt = await page(notesWin, `(() => { const r = document.querySelector('.en-md-hr').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+      await clickAt(notesWin, hrPt.x, hrPt.y);
+      const hrEntered = await page(
+        notesWin,
+        `(() => ({ hrCount: document.querySelectorAll('.en-md-hr').length, hasRaw: [...document.querySelectorAll('.en-editor .cm-line')].some(l => l.textContent === '---') }))()`
+      );
+      if (hrEntered.hrCount !== 0 || !hrEntered.hasRaw) {
+        throw Error('B6 EdgeNotes HorizontalRule did not reveal raw --- when cursor entered: ' + JSON.stringify(hrEntered));
+      }
+      // Backspace on --- edits/invalidates rule; Cmd+Z restores --- cleanly.
+      await pressKey(notesWin, 'Right', ['meta']);
+      await pressKey(notesWin, 'Backspace');
+      if (!(await page(notesWin, `[...document.querySelectorAll('.en-editor .cm-line')].some(l => l.textContent === '--')`))) {
+        throw Error('B6 EdgeNotes HorizontalRule Backspace edit did not update raw text');
+      }
+      await pressKey(notesWin, 'z', ['meta']);
+      await wait(120);
+      await pressKey(notesWin, 'Up');
+      const hrLeft = await page(
+        notesWin,
+        `(() => ({ hrCount: document.querySelectorAll('.en-md-hr').length, hasRaw: [...document.querySelectorAll('.en-editor .cm-line')].some(l => l.textContent === '---') }))()`
+      );
+      if (hrLeft.hrCount !== 1 || hrLeft.hasRaw) {
+        throw Error('B6 EdgeNotes HorizontalRule did not re-render when cursor left: ' + JSON.stringify(hrLeft));
+      }
+      // ArrowDown from blank line above enters HorizontalRule and reveals raw ---.
+      await pressKey(notesWin, 'Down');
+      if (!(await page(notesWin, `document.querySelectorAll('.en-md-hr').length === 0 && [...document.querySelectorAll('.en-editor .cm-line')].some(l => l.textContent === '---')`))) {
+        throw Error('B6 EdgeNotes ArrowDown into HorizontalRule did not reveal raw ---');
+      }
+      await pressKey(notesWin, 'Up');
+
+      const setextPt = await page(notesWin, `(() => { const r = document.querySelector('.en-md-heading.en-md-heading-2').getBoundingClientRect(); return { x: r.left + 20, y: r.top + r.height / 2 }; })()`);
+      await clickAt(notesWin, setextPt.x, setextPt.y);
+      const setextEntered = await page(
+        notesWin,
+        `(() => {
+          const h2 = document.querySelector('.en-md-heading.en-md-heading-2');
+          return { h2Text: h2?.textContent || '', nextLine: h2?.nextElementSibling?.textContent || '' };
+        })()`
+      );
+      if (setextEntered.h2Text !== '阶段复盘' || setextEntered.nextLine !== '---') {
+        throw Error('B6 EdgeNotes Setext heading did not reveal underline on cursor enter: ' + JSON.stringify(setextEntered));
+      }
+      names.push(await save(notesWin, 'v4-b6-notes-setext-edit'));
+
+      // ArrowDown onto underline line keeps it visible; ArrowDown past it hides it again.
+      await pressKey(notesWin, 'Down');
+      if (!(await page(notesWin, `document.querySelector('.en-md-heading.en-md-heading-2')?.nextElementSibling?.textContent === '---'`))) {
+        throw Error('B6 EdgeNotes Setext underline disappeared while cursor was on underline line');
+      }
+      // Edit underline -> turns back into paragraph -> Cmd+Z restores Setext heading cleanly.
+      notesWin.webContents.sendInputEvent({ type: 'char', keyCode: 'x' });
+      await wait(120);
+      if (await page(notesWin, `Boolean(document.querySelector('.en-md-heading.en-md-heading-2'))`)) {
+        throw Error('B6 EdgeNotes Setext heading should revert to paragraph when underline is invalidated');
+      }
+      await pressKey(notesWin, 'z', ['meta']);
+      await wait(120);
+      if (!(await page(notesWin, `document.querySelector('.en-md-heading.en-md-heading-2')?.nextElementSibling?.textContent === '---'`))) {
+        throw Error('B6 EdgeNotes Setext heading did not restore cleanly after undo');
+      }
+      await pressKey(notesWin, 'Down');
+      const setextLeft = await page(
+        notesWin,
+        `(() => ({
+          h2Text: document.querySelector('.en-md-heading.en-md-heading-2')?.textContent || '',
+          hasRaw: [...document.querySelectorAll('.en-editor .cm-line')].some(l => l.textContent === '---')
+        }))()`
+      );
+      if (setextLeft.h2Text !== '阶段复盘' || setextLeft.hasRaw) {
+        throw Error('B6 EdgeNotes Setext underline did not hide when cursor moved below heading: ' + JSON.stringify(setextLeft));
+      }
+      // ArrowUp back from line below must reveal underline and allow reaching heading line without getting stuck.
+      await pressKey(notesWin, 'Up');
+      if (!(await page(notesWin, `document.querySelector('.en-md-heading.en-md-heading-2')?.nextElementSibling?.textContent === '---'`))) {
+        throw Error('B6 EdgeNotes Setext underline did not reappear when navigating up from below');
+      }
+      // With the heading collapsed, clicking right of its text or pressing Up from the longer line below
+      // must put the caret on the heading text, never after the hidden underline.
+      const setextLines = `(() => {
+        const h2 = document.querySelector('.en-md-heading.en-md-heading-2');
+        return { h2Text: h2?.textContent || '', nextLine: h2?.nextElementSibling?.textContent || '' };
+      })()`;
+      const collapseSetext = async () => {
+        const pt = await page(notesWin, `(() => { const r = document.querySelector('.en-md-heading.en-md-heading-1').getBoundingClientRect(); return { x: r.left + 12, y: r.top + r.height / 2 }; })()`);
+        await clickAt(notesWin, pt.x, pt.y);
+        if (await page(notesWin, `[...document.querySelectorAll('.en-editor .cm-line')].some(l => l.textContent === '---')`)) {
+          throw Error('B6 EdgeNotes Setext underline should be hidden before the caret-placement checks');
+        }
+      };
+      const typeAndUndo = async (ch, label) => {
+        notesWin.webContents.sendInputEvent({ type: 'char', keyCode: ch });
+        await wait(140);
+        const typed = await page(notesWin, setextLines);
+        if (typed.h2Text !== '阶段复盘' + ch || typed.nextLine !== '---') {
+          throw Error(`B6 EdgeNotes ${label} must type into the Setext heading text: ` + JSON.stringify(typed));
+        }
+        await pressKey(notesWin, 'z', ['meta']);
+        await wait(120);
+      };
+      await collapseSetext();
+      const headingEnd = await page(notesWin, `(() => {
+        const h2 = document.querySelector('.en-md-heading.en-md-heading-2');
+        const range = document.createRange();
+        range.selectNodeContents(h2);
+        const r = range.getBoundingClientRect();
+        return { x: r.right + 6, y: r.top + r.height / 2 };
+      })()`);
+      await clickAt(notesWin, headingEnd.x, headingEnd.y);
+      await typeAndUndo('x', 'clicking right of a collapsed heading');
+      await collapseSetext();
+      const bodyEnd = await page(notesWin, `(() => {
+        const line = [...document.querySelectorAll('.en-editor .cm-line')].find(l => l.textContent === '检查边界语法与光标移动体验');
+        const range = document.createRange();
+        range.selectNodeContents(line);
+        const r = range.getBoundingClientRect();
+        return { x: r.right + 2, y: r.top + r.height / 2 };
+      })()`);
+      await clickAt(notesWin, bodyEnd.x, bodyEnd.y);
+      await pressKey(notesWin, 'Up');
+      await typeAndUndo('y', 'ArrowUp from the longer line below a collapsed heading');
+      // Return cursor to top line for remaining tests and confirm raw Markdown on disk is unchanged.
+      const topPt = await page(notesWin, `(() => { const r = document.querySelector('.en-md-heading.en-md-heading-1').getBoundingClientRect(); return { x: r.left + 12, y: r.top + r.height / 2 }; })()`);
+      await clickAt(notesWin, topPt.x, topPt.y);
+      await ready(notesWin, `document.querySelector('.en-saved')?.textContent?.includes('已保存')`);
+      if (fs.readFileSync(path.join(baseNotes.notesDir, 'Scratchpad.md'), 'utf8') !== notesPayload.content) {
+        throw Error('B6 EdgeNotes live Markdown rendering must not alter saved plain Markdown on disk');
+      }
+
+      // Edits another app makes to the open note are picked up, and the next keystroke saves on top of them.
+      const scratchPath = path.join(baseNotes.notesDir, 'Scratchpad.md');
+      const diskHas = async (predicate, label) => {
+        for (let pass = 0; pass < 60; pass++) {
+          if (predicate(fs.readFileSync(scratchPath, 'utf8'))) return;
+          await wait(60);
+        }
+        throw Error(label + ': ' + JSON.stringify(fs.readFileSync(scratchPath, 'utf8')));
+      };
+      const externalContent = notesPayload.content + '\n\n外部编辑器追加的段落';
+      fs.writeFileSync(scratchPath, externalContent);
+      await ready(notesWin, `document.querySelector('.cm-content')?.textContent?.includes('外部编辑器追加的段落')`);
+      notesWin.webContents.sendInputEvent({ type: 'char', keyCode: 'x' });
+      await diskHas(text => text.length === externalContent.length + 1 && text.endsWith('外部编辑器追加的段落'), 'B6 EdgeNotes must keep an external edit when saving the next keystroke');
+
+      // Rich HTML pastes as Markdown; code copied from an editor (styled spans only) stays literal.
+      await pressKey(notesWin, 'Down', ['meta']);
+      await pressKey(notesWin, 'Enter');
+      await pressKey(notesWin, 'Enter');
+      const pasteHtml = (plain, html) => page(notesWin, `(() => {
+        const data = new DataTransfer();
+        data.setData('text/plain', ${JSON.stringify(plain)});
+        data.setData('text/html', ${JSON.stringify(html)});
+        document.querySelector('.en-editor .cm-content').dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+      })()`);
+      await pasteHtml('会议要点\n第一项\n粗体 文档', '<h2>会议要点</h2><ol><li>第一项</li></ol><p><strong>粗体</strong> <a href="https://example.com/doc">文档</a></p>');
+      await diskHas(text => text.includes('## 会议要点') && /1\.\s+第一项/.test(text) && text.includes('**粗体** [文档](https://example.com/doc)'), 'B6 EdgeNotes rich HTML paste must become Markdown');
+      await pressKey(notesWin, 'Enter');
+      await pasteHtml('my_var = a*b', '<meta charset="utf-8"><div style="font-family: Menlo"><div><span>my_var = a*b</span></div></div>');
+      await diskHas(text => text.trimEnd().endsWith('my_var = a*b'), 'B6 EdgeNotes code pasted from an editor must stay literal');
+      fs.writeFileSync(scratchPath, notesPayload.content);
+      await ready(notesWin, `!document.querySelector('.cm-content')?.textContent?.includes('外部编辑器追加的段落')`);
 
       // A failed note write retains its draft through hide/reopen and retries with a fresh IPC request.
       const failedNoteContent = notesPayload.content + '\n\n保存失败后仍保留的草稿';
@@ -1177,6 +1432,74 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
       if (await page(notesWin, `document.querySelectorAll('.en-md-bullet').length !== 0`)) {
         throw Error('B6 EdgeNotes bare "-" should stay literal in standard Markdown mode');
       }
+      // B6 EdgeNotes boundary check (#27): tight --- is Setext H2 (not HR), fenced code ignores ---/1., non-rules stay literal
+      const edgeCaseMd = '一级标题\n===\n\n紧贴文字\n---\n\n-- \n- - x\n\n```\n---\n1. 代码里的列表\n```\n\n***\n\n___\n\n末尾行';
+      await page(notesWin, `window.island.saveNote('Scratchpad.md', ${JSON.stringify(edgeCaseMd)})`);
+      await ready(notesWin, `document.querySelector('.cm-content')?.textContent?.includes('末尾行')`);
+      await page(
+        notesWin,
+        `(() => {
+          const lines = [...document.querySelectorAll('.en-editor .cm-line')];
+          const last = lines[lines.length - 1];
+          if (!last) return;
+          const range = document.createRange();
+          range.selectNodeContents(last);
+          range.collapse(false);
+          const sel = window.getSelection();
+          sel?.removeAllRanges();
+          sel?.addRange(range);
+        })()`
+      );
+      await wait(160);
+      const edgeCheck = await page(
+        notesWin,
+        `(() => {
+          const h1 = document.querySelector('.en-md-heading.en-md-heading-1');
+          const h2 = document.querySelector('.en-md-heading.en-md-heading-2');
+          const codeLines = [...document.querySelectorAll('.en-md-code-line')].map(el => el.textContent);
+          const visibleLines = [...document.querySelectorAll('.en-editor .cm-line')].map(el => el.textContent);
+          return {
+            h1Text: h1?.textContent || '',
+            h2Text: h2?.textContent || '',
+            hrCount: document.querySelectorAll('.en-md-hr').length,
+            orderCount: document.querySelectorAll('.en-md-order').length,
+            codeLines,
+            hasHiddenSetextEquals: visibleLines.some(t => t === '==='),
+            hasDashDash: visibleLines.some(t => t === '-- '),
+            hasRawStarsOrUnderscores: visibleLines.some(t => t === '***' || t === '___')
+          };
+        })()`
+      );
+      if (
+        edgeCheck.h1Text !== '一级标题' ||
+        edgeCheck.h2Text !== '紧贴文字' ||
+        edgeCheck.hrCount !== 2 ||
+        edgeCheck.orderCount !== 0 ||
+        !edgeCheck.codeLines.includes('---') ||
+        !edgeCheck.codeLines.includes('1. 代码里的列表') ||
+        edgeCheck.hasHiddenSetextEquals ||
+        !edgeCheck.hasDashDash ||
+        edgeCheck.hasRawStarsOrUnderscores
+      ) {
+        throw Error('B6 EdgeNotes Markdown boundary check failed: ' + JSON.stringify(edgeCheck));
+      }
+      // Preserved ordered-list Enter continuation: Enter at end of "2. 乙" adds "3. ", Enter on empty "3. " exits list.
+      notesWin.focus();
+      await page(notesWin, `window.island.saveNote('Scratchpad.md', '1. 甲\\n2. 乙')`);
+      await ready(notesWin, `document.querySelector('.cm-content')?.textContent?.includes('2. 乙')`);
+      const secondOrderPt = await page(notesWin, `(() => { const lines = [...document.querySelectorAll('.en-editor .cm-line')]; const r = lines[1].getBoundingClientRect(); return { x: r.right - 4, y: r.top + r.height / 2 }; })()`);
+      await clickAt(notesWin, secondOrderPt.x, secondOrderPt.y);
+      await pressKey(notesWin, 'Return');
+      const afterFirstEnter = await page(notesWin, `[...document.querySelectorAll('.en-editor .cm-line')].map(l => l.textContent)`);
+      if (afterFirstEnter.length !== 3 || afterFirstEnter[2] !== '3. ') {
+        throw Error('B6 EdgeNotes ordered list Enter did not continue with "3. ": ' + JSON.stringify(afterFirstEnter));
+      }
+      await pressKey(notesWin, 'Return');
+      const afterSecondEnter = await page(notesWin, `[...document.querySelectorAll('.en-editor .cm-line')].map(l => l.textContent)`);
+      if (afterSecondEnter.length !== 3 || afterSecondEnter[2] !== '') {
+        throw Error('B6 EdgeNotes Enter on empty "3. " did not exit ordered list: ' + JSON.stringify(afterSecondEnter));
+      }
+      await ready(notesWin, `document.querySelector('.en-saved')?.textContent?.includes('已保存')`);
       // B6 EdgeNotes long content scrolling check (#6)
       const longLines = ['# 超长便签滚动验证', '', ...Array.from({ length: 64 }, (_, i) => `- 第 ${i + 1} 条记录：用于验证便签内容超出窗口高度后可顺畅上下滚动`)].join('\n');
       await page(notesWin, `window.island.saveNote('Scratchpad.md', ${JSON.stringify(longLines)})`);
