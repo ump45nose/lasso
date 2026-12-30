@@ -12,6 +12,7 @@ public static class Input {
   [StructLayout(LayoutKind.Sequential)]
   public struct Rect { public int Left,Top,Right,Bottom; }
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr prev, string name, string title);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr hwnd, System.Text.StringBuilder name, int count);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint button, int x, int y, int data, UIntPtr extra);
@@ -135,14 +136,25 @@ try {
     [Windows.Forms.SendKeys]::SendWait('r')
     Drag 130 150 370 200
     [Windows.Forms.SendKeys]::SendWait('^s')
-    Start-Sleep -Seconds 2
+    $class = [Text.StringBuilder]::new(64)
+    $limit = [DateTime]::UtcNow.AddSeconds(20)
+    do {
+        Start-Sleep -Milliseconds 250
+        [void][Input]::GetClassName([Input]::GetForegroundWindow(), $class, 64)
+    } until ($class.ToString() -eq '#32770' -or [DateTime]::UtcNow -gt $limit)
+    Start-Sleep -Milliseconds 800
     Save-Evidence 'save-dialog'
+    if ($class.ToString() -ne '#32770') { throw "Expected Save dialog, found $class" }
     $path = "$PWD\outputs\annotated.png"
     [Windows.Forms.Clipboard]::SetText($path)
     [Windows.Forms.SendKeys]::SendWait('^a')
     [Windows.Forms.SendKeys]::SendWait('^v')
     [Windows.Forms.SendKeys]::SendWait('{ENTER}')
-    Start-Sleep -Seconds 2
+    $limit = [DateTime]::UtcNow.AddSeconds(15)
+    while (!(Test-Path $path) -or !(Get-Item $path).Length) {
+        if ([DateTime]::UtcNow -gt $limit) { throw 'Save dialog failed to create the PNG' }
+        Start-Sleep -Milliseconds 200
+    }
     $saved = [Drawing.Bitmap]::new($path)
     try {
         if ($saved.Width -ne 540 -or $saved.Height -ne 270) { throw 'Wrong dimensions in saved PNG' }
