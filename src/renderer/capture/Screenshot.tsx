@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import type { ScreenshotAPI, ScreenshotState } from '../../shared/capture';
 import { ScrollControls, ScrollReview } from './ScrollCapture';
 import { captureCanvas, clearCapturePixels, retainCapturePixels } from './pixels';
+import { WindowsSelection } from './WindowsSelection';
 import './capture.css';
 type EditorView=typeof import('./Editor')['Editor'];
 declare global { interface Window { screenshot: ScreenshotAPI } }
@@ -21,7 +22,7 @@ function loadEditor():Promise<EditorView>{
 }
 // Start loading the editor chunk as soon as this surface evaluates, while keeping load-error reporting intact.
 void loadEditor().catch(()=>{});
-/** Selection lives in AppKit. This renderer only receives confirmed results and scroll controls. */
+/** macOS selects in AppKit. Windows selects against a frozen display in this renderer. */
 export function Screenshot(){
   const [state,setState]=useState<ScreenshotState|null>(null);
   const [Editor,setEditor]=useState<EditorView|null>(()=>editorModule),[loadError,setLoadError]=useState(()=>editorFailed);
@@ -46,6 +47,7 @@ export function Screenshot(){
   },[Editor,state?.editId]);
   useEffect(()=>{if(loadError&&state)window.screenshot.loadError(state.editId);},[loadError,state?.editId]);
   if(!state)return null;
+  if(state.windowsRect&&state.phase==='selecting')return <WindowsSelection state={state}/>;
   if(state.phase==='scrolling')return <ScrollControls state={state}/>;
   if(state.phase==='review')return <ScrollReview state={state}/>;
   if(state.phase==='result'&&state.selection&&Editor)return <Editor key={state.editId} state={state}/>;

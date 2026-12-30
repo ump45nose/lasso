@@ -14,6 +14,7 @@ const api: ScreenshotAPI = {
   clearRegion:()=>ipcRenderer.invoke('screenshot:clear-region'),
   startScroll:crop=>ipcRenderer.invoke('screenshot:start-scroll',crop),
   saveRegionPreset:p=>ipcRenderer.invoke('screenshot:save-region-preset',p),
+  selectRegion:(editId,crop)=>ipcRenderer.send('screenshot:select-region',editId,crop),
   ready:(id,editId)=>ipcRenderer.send('screenshot:ready',id,editId),
   state:()=>ipcRenderer.invoke('screenshot:state'),
   onState:callback=>on<ScreenshotState|null>('screenshot:changed',callback),

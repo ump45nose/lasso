@@ -1,0 +1,53 @@
+name: Windows acceptance
+on:
+  push:
+    branches: [main, 'feat/windows-*']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  verify:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: node --test (Get-ChildItem scripts/windows-*.test.mjs).FullName
+      - name: Package Windows x64
+        run: |
+          $env:MAKENSIS = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          if (!(Test-Path $env:MAKENSIS)) { choco install nsis -y --no-progress }
+          # Produce a lower-version package of this same source for a real
+          # in-place upgrade, without relying on a past public Windows release.
+          $metadata = Get-Content package.json -Raw
+          try {
+            npm pkg set version=0.0.1
+            npm run package:windows
+            if ($LASTEXITCODE) { throw 'Baseline packaging failed' }
+          } finally { Set-Content package.json -Value $metadata -NoNewline -Encoding utf8 }
+          node scripts/windows/package.mjs
+          if ($LASTEXITCODE) { throw 'Windows packaging failed' }
+          node scripts/windows/installer.mjs
+      - name: Check MSIX layout
+        run: ./scripts/windows/msix.ps1
+      - name: Verify install, tray, upgrade and removal
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: ./scripts/windows/acceptance.ps1
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: windows-desktop
+          path: outputs/*.png
+          if-no-files-found: ignore
+          retention-days: 3

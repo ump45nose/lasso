@@ -1,9 +1,10 @@
 // Static checks for the Lasso design rules in docs/design/ui-rules.md. Runs as part of `npm run build`.
 // A line may opt out with a `ui-check-ignore: <reason>` comment; the reason is required.
 import { readFileSync, readdirSync, statSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { join, relative, sep } from 'node:path';
 
-const root = new URL('..', import.meta.url).pathname;
+const root = fileURLToPath(new URL('..', import.meta.url));
 const walk = dir => readdirSync(dir).flatMap(name => { const path = join(dir, name); return statSync(path).isDirectory() ? walk(path) : [path]; });
 const files = walk(join(root, 'src'));
 const tokensPath = join(root, 'src/renderer/styles/tokens.css');
@@ -21,7 +22,8 @@ const report = (file, line, message) => problems.push(`${relative(root, file)}:$
 for (const file of files) {
   const text = readFileSync(file, 'utf8');
   const lines = text.split('\n');
-  const css = file.endsWith('.css'), tsx = file.endsWith('.tsx'), main = file.includes('/src/main/');
+  const source = relative(root, file).split(sep).join('/');
+  const css = file.endsWith('.css'), tsx = file.endsWith('.tsx'), main = source.startsWith('src/main/');
   lines.forEach((line, index) => {
     if (/ui-check-ignore:\s*\S/.test(line)) return;
     const at = index + 1;
@@ -34,7 +36,7 @@ for (const file of files) {
     if (tsx) {
       for (const [hex] of line.matchAll(/['"]#[0-9A-Fa-f]{3,8}['"]/g)) report(file, at, `colour ${hex} in TSX: use a CSS class and tokens`);
       if (/(?<![.\w])(?:window\.)?(?:confirm|alert|prompt)\(/.test(line)) report(file, at, 'native dialog: use an inline confirm or a toast');
-      if (/<svg\b/.test(line) && !file.endsWith('BrandMark.tsx') && !file.includes('/src/renderer/icons/')) report(file, at, 'inline <svg>: use src/renderer/icons or BrandMark');
+      if (/<svg\b/.test(line) && !file.endsWith('BrandMark.tsx') && !source.startsWith('src/renderer/icons/')) report(file, at, 'inline <svg>: use src/renderer/icons or BrandMark');
     }
     if (main && /\.popup\(/.test(line)) report(file, at, 'native popup menu: draw the menu in the window (see ActionBar ··· menu)');
   });

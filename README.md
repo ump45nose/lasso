@@ -18,9 +18,14 @@ Lasso works with screenshots and text selections on Mac. Pin a reference above y
   macOS 14.2+ · Apple Silicon
 </p>
 
+<p align="center">
+  <a href="https://github.com/ump45nose/lasso/releases/download/v0.8.7/Lasso-0.8.7-windows-x64-setup.exe"><b>下载 Windows 试用版</b></a> ·
+  Windows 11 x64 · 划词复制、区域截图与标注 · <a href="#windows-试用版">安装说明</a>
+</p>
+
 [![Lasso 演示](docs/assets/readme/demo.gif)](https://github.com/ump45nose/lasso/releases/download/v0.8.6/Lasso-0.8.6-demo.mp4)
 
-## 三个瞬间
+## Mac 版的三个使用场景
 
 ### 划词即答
 
@@ -58,6 +63,18 @@ Lasso works with screenshots and text selections on Mac. Pin a reference above y
 快捷键都可以在设置里修改或清空；偏好、预设与快捷键支持配置包导出或 WebDAV 同步。
 
 ## 安装
+
+### Windows 试用版
+
+在 Windows 11 x64 上下载 [Lasso 0.8.7 安装包](https://github.com/ump45nose/lasso/releases/download/v0.8.7/Lasso-0.8.7-windows-x64-setup.exe) 并双击安装。此版本尚未签名，系统可能提示发布者未知或阻止运行。请核对[下载来源和 SHA-256 校验值](https://github.com/ump45nose/lasso/releases/tag/v0.8.7)。
+
+- 选中文字，点击浮动的「复制」按钮。已验证 Chrome、Edge 和记事本。
+- 按 `Ctrl + Alt + A` 或单击托盘图标，在一块屏幕内拖动框选，随后可标注、复制或保存 PNG。按 `Esc` 取消。
+- 右键托盘图标可以更换截图快捷键、暂停划词或设置开机启动。升级前先从托盘退出，再运行新版安装包。
+
+Windows 首版仅包含上述功能。Word 和真实双屏混合缩放尚未实测。其他功能介绍及演示以 Mac 版为准。
+
+### Mac 直装版
 
 适用于 Apple 芯片 Mac，需 macOS 14.2 或更高版本。直装版自 0.8.7 起提供，无需安装 Node.js 或创建证书。
 

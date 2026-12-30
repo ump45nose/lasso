@@ -443,6 +443,18 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
       }
       names.push(await save(w, 'v4-b1-action-bar'));
 
+      const { BrowserWindow, path, ready } = global.uiShots;
+      const copy = new BrowserWindow({
+        width: 148, height: 112, frame: false, transparent: true, show: false,
+        webPreferences: { preload: path.join(process.cwd(), 'dist/action-bar-preload.cjs'), sandbox: true, contextIsolation: true }
+      });
+      await copy.loadFile(path.join(process.cwd(), 'dist/renderer/index.html'), { query: { surface: 'action-bar', copyOnly: '1' } });
+      await ready(copy, `document.querySelector('.ab-buttons')?.textContent.trim() === '复制'`);
+      copy.showInactive();
+      copy.webContents.send('bar:enter', { tip: 'above', menu: 'above' });
+      names.push(await save(copy, 'windows-copy-bar'));
+      copy.destroy();
+
       await move(w, 2, 2);
       await page(w, `document.querySelector('.ab-bar')?.dispatchEvent(new PointerEvent('pointerleave', { bubbles: true }))`);
       await page(w, `document.querySelector('[aria-haspopup="menu"]').click()`);
@@ -1920,6 +1932,28 @@ require(${JSON.stringify(join(root, 'dist/main.cjs'))});
       await ready(sw, `Boolean(document.querySelector('.ed-recognize-menu'))`);
       await localAction('重新识别文字');
       await ready(sw, `Boolean(document.querySelector('.editor-text-layer.enabled .editor-text-line'))`);
+      const windowsRect = {
+        id: 'windows-rect', editId: 'pick', phase: 'selecting', windowsRect: true,
+        width: W, height: H, pixelWidth: W, pixelHeight: H, selection: null,
+        backdropFrame: 'fixture-backdrop', mode: 'rect', candidates: []
+      };
+      sw.webContents.send('ui-shots:changed', windowsRect);
+      await ready(sw, `document.querySelector('.cap-selection canvas')?.width === ${W}`);
+      names.push(await save(sw, 'windows-rect-selection'));
+      ipcMain.once('ui-shots:select-region', (_event, editId, crop) => {
+        if (editId !== windowsRect.editId || JSON.stringify(crop) !== JSON.stringify(sel)) throw Error('Windows drag selected the wrong crop');
+        sw.webContents.send('ui-shots:changed', {
+          ...windowsRect, editId: 'edit', phase: 'result', imageFrame: windowsRect.backdropFrame,
+          selection: crop, placement: crop, imageCrop: crop
+        });
+      });
+      await dragCanvas(sel.x + sel.width, sel.y + sel.height, sel.x, sel.y);
+      await ready(sw, `Boolean(document.querySelector('.ed-primary:enabled'))`);
+      if (await page(sw, `Boolean(document.querySelector('[aria-label="钉为贴图"],[aria-label="问 AI"],[aria-label="文字识别与智能提取"],[aria-label="保存格式与更多导出"]'))`)) {
+        throw Error('Windows editor exposed unavailable output actions');
+      }
+      await wait(350);
+      names.push(await save(sw, 'windows-rect-editor'));
       sw.webContents.send('ui-shots:changed', null);
       await ready(sw, `!document.querySelector('.ed, .ed-text-input-host, canvas')`);
       sw.destroy();
