@@ -149,3 +149,70 @@ try {
 } finally {
     if (!$hostProcess.HasExited) { $hostProcess.Kill() }
 }
+
+# Exercise a real browser document and native editor, using only local fixtures.
+# Locate the text in screen coordinates so system chrome, fonts and DPI may vary.
+function Check-Selection($name, $exe, $arguments) {
+    if (!(Test-Path $exe)) { Write-Warning "$name not installed"; return }
+    $proc = Start-Process $exe -ArgumentList $arguments -PassThru
+    try {
+        Start-Sleep -Seconds 4
+        $locate = @'
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+$root = [Windows.Automation.AutomationElement]::RootElement
+$focus = [Windows.Automation.AutomationElement]::FocusedElement
+$walker = [Windows.Automation.TreeWalker]::ControlViewWalker
+while ($focus -and !$focus.Equals($root)) {
+    $pattern = $null
+    if ($focus.TryGetCurrentPattern([Windows.Automation.TextPattern]::Pattern,[ref]$pattern)) {
+        $range = $pattern.DocumentRange.FindText('Lasso',$false,$false)
+        if ($range) {
+            $rect = $range.GetBoundingRectangles() | Select-Object -First 1
+            if ($rect.Width -gt 5) {
+                Write-Output "$([int]$rect.X),$([int]($rect.Y+$rect.Height/2)),$([int]$rect.Width)"
+                break
+            }
+        }
+    }
+    $focus = $walker.GetParent($focus)
+}
+'@
+        $point = powershell.exe -NoProfile -EncodedCommand ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($locate)))
+        if (!$point) {
+            Write-Warning "$name did not expose the fixture to UI Automation"
+            return
+        }
+        $x,$y,$width = $point.Split(',') | ForEach-Object { [int]$_ }
+        [Windows.Forms.Clipboard]::SetText('untouched')
+        Drag ($x+1) $y ($x+$width-1) $y
+        $focus = [Input]::GetForegroundWindow()
+        Start-Sleep -Seconds 2
+        Save-Evidence $name
+        if ($focus -ne [Input]::GetForegroundWindow() -or [Windows.Forms.Clipboard]::GetText() -ne 'untouched') {
+            throw "$name selection changed focus or clipboard"
+        }
+        $cy = if ($y -ge 60) { $y - 40 } else { $y + 40 }
+        Move-To ($x+$width+14) $cy
+        [Input]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 100
+        [Input]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 600
+        $ok = [Windows.Forms.Clipboard]::GetText() -eq 'Lasso'
+        Write-Host "$name selection copied: $ok"
+        if (!$ok) { throw "$name did not copy the selected word" }
+    } finally {
+        if (!$proc.HasExited) { $proc.Kill($true) }
+    }
+}
+$doc = "$PWD\outputs\fixture.html"
+'<meta charset="utf-8"><title>Lasso</title><body style="padding:125px;font:32px Arial">Lasso acceptance</body>' | Set-Content $doc
+$url = ([uri]$doc).AbsoluteUri
+foreach ($browser in @(
+    @{name='Chrome'; exe="$env:ProgramFiles\Google\Chrome\Application\chrome.exe"},
+    @{name='Edge'; exe="${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"}
+)) {
+    $profile = "$PWD\outputs\$($browser.name)-profile"
+    Check-Selection $browser.name $browser.exe "--user-data-dir=`"$profile`" --no-first-run --no-default-browser-check --disable-background-networking --app=$url --window-position=0,0 --window-size=820,620"
+}
+'Lasso acceptance' | Set-Content "$PWD\outputs\fixture.txt"
+Check-Selection 'Notepad' "$env:WINDIR\System32\notepad.exe" "$PWD\outputs\fixture.txt"
