@@ -104,7 +104,7 @@ try {
     if ($focus -ne [Input]::GetForegroundWindow() -or [Windows.Forms.Clipboard]::GetText() -ne 'untouched') {
         throw 'Automatic selection changed focus or clipboard'
     }
-    Move-To 445 ($coords.text.Y - 40)
+    Move-To 390 ($coords.text.Y - 40)
     Start-Sleep -Milliseconds 300
     [Input]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
     Start-Sleep -Milliseconds 100
@@ -211,7 +211,7 @@ function Check-Selection($name, $exe, $arguments) {
             throw "$name selection changed focus or clipboard"
         }
         $cy = if ($y -ge 60) { $y - 40 } else { $y + 40 }
-        Move-To ($x+$width+10) $cy
+        Move-To ($x+$width-40) $cy
         [Input]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
         Start-Sleep -Milliseconds 100
         [Input]::mouse_event(4,0,0,0,[UIntPtr]::Zero)

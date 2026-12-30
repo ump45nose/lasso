@@ -52,7 +52,8 @@ export function createWindowsSelection({ report }: { report: (message: string) =
     const area = screen.getDisplayNearestPoint(anchor).workArea;
     const above = anchor.y - 20 - BAR >= area.y;
     const bounds = fitToWorkArea({
-      x: anchor.x - Math.round(width / 2) - SIDE,
+      // The browser's native mini menu can appear just right of the pointer.
+      x: anchor.x - width - SIDE,
       y: (above ? anchor.y - 20 - BAR : anchor.y + 20) - TIP,
       width: width + SIDE * 2,
       height: HEIGHT
