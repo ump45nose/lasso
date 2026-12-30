@@ -46,5 +46,5 @@ foreach ($size in 44,50,150) {
     '"{0}" "Assets\{1}.png"' -f $path, $name | Add-Content $mapping -Encoding utf8
 }
 $icon.Dispose()
-& $makeappx.FullName pack /o /f $mapping /p "outputs/msix/Lasso-$version-development.msix"
+& $makeappx.FullName pack /o /nc /f $mapping /p "outputs/msix/Lasso-$version-development.msix"
 if ($LASTEXITCODE) { throw 'MSIX packaging validation failed' }

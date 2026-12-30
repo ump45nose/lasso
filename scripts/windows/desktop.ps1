@@ -40,6 +40,7 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationFramework
 $form = [Windows.Window]::new()
 $form.WindowStyle = 'None'
+$form.ResizeMode = 'NoResize'
 $form.WindowStartupLocation = 'Manual'
 $form.Left = 0
 $form.Top = 0
@@ -66,7 +67,9 @@ $form.Add_ContentRendered({
     $form.Activate()
     $box.Focus()
     $box.Select(0,0)
-    [IO.File]::WriteAllText("$PWD/outputs/fixture.ready", "ready")
+    $textPoint = $box.PointToScreen([Windows.Point]::new(4,20))
+    $passwordPoint = $password.PointToScreen([Windows.Point]::new(4,20))
+    @{text=$textPoint;password=$passwordPoint} | ConvertTo-Json | Set-Content "$PWD/outputs/fixture.ready"
 })
 $form.ShowDialog()
 '@
@@ -83,12 +86,13 @@ try {
     }
     Start-Sleep -Milliseconds 500
     [Windows.Forms.Clipboard]::SetText('untouched')
-    Drag 65 280 430 280
+    $coords = Get-Content outputs/fixture.ready -Raw | ConvertFrom-Json
+    Drag $coords.password.X $coords.password.Y 430 $coords.password.Y
     Start-Sleep -Milliseconds 600
     $decision = 1 | & "$env:LOCALAPPDATA/Programs/Lasso/resources/app/dist/SelectionGuard.exe"
     Save-Evidence 'password'
     Write-Host "Password guard: [$decision]"
-    Drag 64 180 430 180
+    Drag $coords.text.X $coords.text.Y 430 $coords.text.Y
     $focus = [Input]::GetForegroundWindow()
     Start-Sleep -Seconds 3
     Save-Evidence 'selection'
@@ -104,7 +108,7 @@ Write-Host "UI Automation selection: $($selected -eq 'Lasso acceptance'), length
     if ($focus -ne [Input]::GetForegroundWindow() -or [Windows.Forms.Clipboard]::GetText() -ne 'untouched') {
         throw 'Automatic selection changed focus or clipboard'
     }
-    Move-To 445 140
+    Move-To 445 ($coords.text.Y - 40)
     Start-Sleep -Milliseconds 300
     [Input]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
     [Input]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
@@ -134,7 +138,9 @@ Write-Host "UI Automation selection: $($selected -eq 'Lasso acceptance'), length
     Start-Sleep -Seconds 2
     $path = "$PWD\outputs\annotated.png"
     [Windows.Forms.Clipboard]::SetText($path)
-    [Windows.Forms.SendKeys]::SendWait('^a^v{ENTER}')
+    [Windows.Forms.SendKeys]::SendWait('^a')
+    [Windows.Forms.SendKeys]::SendWait('^v')
+    [Windows.Forms.SendKeys]::SendWait('{ENTER}')
     Start-Sleep -Seconds 2
     $saved = [Drawing.Bitmap]::new($path)
     try {

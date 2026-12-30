@@ -6,7 +6,7 @@ OutFile "${SETUP}"
 InstallDir "$LOCALAPPDATA\Programs\Lasso"
 RequestExecutionLevel user
 !ifdef CI_FAST
-  SetCompressor zlib
+  SetCompress off
 !else
   SetCompressor /SOLID lzma
 !endif
