@@ -40,10 +40,10 @@ Add-Type -AssemblyName System.Windows.Forms
 $form = [Windows.Forms.Form]::new()
 $form.StartPosition = 'Manual'
 $form.FormBorderStyle = 'None'
-$form.SetBounds(60,160,640,200)
+$form.SetBounds(0,0,820,620)
 $box = [Windows.Forms.TextBox]::new()
 $box.Font = [Drawing.Font]::new('Segoe UI',20)
-$box.Dock = 'Top'
+$box.SetBounds(60,160,640,42)
 $box.Text = 'Lasso acceptance'
 $form.Controls.Add($box)
 $form.Add_Shown({$form.Activate(); $box.Focus(); $box.Select(0,0)})
@@ -54,14 +54,24 @@ $hostProcess = Start-Process powershell.exe -ArgumentList "-NoProfile -STA -Wind
 try {
     Start-Sleep -Seconds 3
     [Windows.Forms.Clipboard]::SetText('untouched')
-    Drag 62 183 430 183
+    Drag 65 183 430 183
     $focus = [Input]::GetForegroundWindow()
     Start-Sleep -Seconds 3
     Save-Evidence 'selection'
+    $check = @'
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+$e = [Windows.Automation.AutomationElement]::FocusedElement
+$pattern = $e.GetCurrentPattern([Windows.Automation.TextPattern]::Pattern)
+$selected = $pattern.GetSelection()[0].GetText(-1)
+Write-Host "UI Automation selection: $($selected -eq 'Lasso acceptance'), length $($selected.Length), password: $($e.Current.IsPassword)"
+'@
+    powershell.exe -NoProfile -EncodedCommand ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($check)))
+    1 | & "$env:LOCALAPPDATA/Programs/Lasso/resources/app/dist/SelectionGuard.exe"
     if ($focus -ne [Input]::GetForegroundWindow() -or [Windows.Forms.Clipboard]::GetText() -ne 'untouched') {
         throw 'Automatic selection changed focus or clipboard'
     }
     Move-To 445 143
+    Start-Sleep -Milliseconds 300
     [Input]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
     [Input]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
     Start-Sleep -Milliseconds 600

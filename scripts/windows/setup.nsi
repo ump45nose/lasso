@@ -5,7 +5,11 @@ Name "Lasso"
 OutFile "${SETUP}"
 InstallDir "$LOCALAPPDATA\Programs\Lasso"
 RequestExecutionLevel user
-SetCompressor /SOLID lzma
+!ifdef CI_FAST
+  SetCompressor zlib
+!else
+  SetCompressor /SOLID lzma
+!endif
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey "ProductName" "Lasso"
 VIAddVersionKey "FileDescription" "Lasso 安装程序"

@@ -23,6 +23,7 @@ mkdirSync('outputs', { recursive: true });
 const list = resolve('outputs/uninstall-windows.nsh');
 writeFileSync(list, '\uFEFF' + uninstall.join('\r\n'));
 execFileSync(process.env.MAKENSIS || 'makensis', [
+  ...(process.env.GITHUB_ACTIONS ? ['/DCI_FAST'] : []),
   '/V2', '/INPUTCHARSET', 'UTF8', '/DVERSION=' + version,
   '/DSOURCE=' + source, '/DLIST=' + list, '/DICON=' + resolve('assets/lasso.ico'),
   '/DSETUP=' + resolve('release/Lasso-' + version + '-windows-x64-setup.exe'),

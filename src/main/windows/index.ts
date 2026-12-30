@@ -31,8 +31,14 @@ function start() {
 
   tray = new Tray(join(__dirname, 'lasso.ico'));
   const capture = createWindowsCapture({ report });
-  const selection = createWindowsSelection({ report });
-  const take = () => { void capture.start().catch(() => report('无法截取屏幕，请重试。')); };
+  const selection = createWindowsSelection({ report: message => {
+    refresh();
+    report(message);
+  } });
+  const take = () => {
+    selection.dismiss();
+    void capture.start().catch(() => report('无法截取屏幕，请重试。'));
+  };
   let registered = false;
   function register(next: string) {
     if (registered && next === shortcut) return;
@@ -53,7 +59,7 @@ function start() {
         label: key, type: 'radio' as const, checked: registered && key === shortcut,
         click: () => { register(key); refresh(); }
       })) },
-      { label: '划词显示复制按钮', type: 'checkbox', checked: enabled, click: item => {
+      { label: '划词显示复制按钮', type: 'checkbox', checked: selection.isEnabled(), click: item => {
         enabled = item.checked;
         selection.setEnabled(enabled);
         save();
@@ -66,8 +72,8 @@ function start() {
       { label: '退出 Lasso  ' + app.getVersion(), click: () => app.quit() }
     ]));
   }
-  register(shortcut);
   selection.setEnabled(enabled);
+  register(shortcut);
   refresh();
   tray.on('click', take);
   app.on('second-instance', () => tray?.popUpContextMenu());

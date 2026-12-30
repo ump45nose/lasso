@@ -15,7 +15,8 @@ function Invoke-Setup($exe) {
     if ($proc.ExitCode -ne 0) { throw "Setup exited with $($proc.ExitCode)" }
 }
 function Start-Lasso {
-    $process = Start-Process $app -PassThru
+    $env:NODE_DEBUG = 'lasso-selection'
+    $process = Start-Process $app -RedirectStandardError "$PWD/outputs/desktop.log" -PassThru
     Start-Sleep -Seconds 4
     if ($process.HasExited -or !(Test-Path $settings)) { throw 'Lasso failed to start' }
     return $process
@@ -24,6 +25,7 @@ function Stop-Lasso($process) {
     if ($process.HasExited) { throw 'Lasso exited unexpectedly' }
     taskkill /pid $process.Id /T /F | Out-Host
     $process.WaitForExit()
+    Get-Content outputs/desktop.log | Select-String 'lasso-selection|error'
 }
 Invoke-Setup $setup
 if ((Get-ItemProperty $key).DisplayVersion -ne $version) { throw 'Installation not registered' }

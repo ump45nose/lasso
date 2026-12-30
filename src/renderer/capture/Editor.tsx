@@ -1694,7 +1694,7 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
             <button
               type="button"
               className="ed-tool"
-              data-tip="撤销 ⌘Z"
+              data-tip={state.windowsRect ? '撤销 Ctrl+Z' : '撤销 ⌘Z'}
               aria-label="撤销"
               disabled={!editor?.canUndo || busy}
               onClick={() => void editor?.restore(-1).catch(e => setError(e.message))}
@@ -1704,7 +1704,7 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
             <button
               type="button"
               className="ed-tool"
-              data-tip="重做 ⇧⌘Z"
+              data-tip={state.windowsRect ? '重做 Ctrl+Shift+Z' : '重做 ⇧⌘Z'}
               aria-label="重做"
               disabled={!editor?.canRedo || busy}
               onClick={() => void editor?.restore(1).catch(e => setError(e.message))}

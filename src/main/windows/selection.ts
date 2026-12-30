@@ -1,3 +1,4 @@
+import { debuglog } from 'node:util';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -5,6 +6,8 @@ import { BrowserWindow, clipboard, ipcMain, screen, type IpcMainEvent, type Poin
 import SelectionHook, { type TextSelectionData } from 'selection-hook';
 import { fromMainFrame, sealLocal } from '../ipc';
 import { fitToWorkArea } from '../position';
+
+const trace = debuglog('lasso-selection');
 
 // Match the shared .ab-stage padding and .ab-bar height in app.css.
 const SIDE = 16, TIP = 36, BAR = 40, HEIGHT = TIP * 2 + BAR;
@@ -53,6 +56,7 @@ export function createWindowsSelection({ report }: { report: (message: string) =
     bar.setBounds(bounds);
     if (bar.isVisible()) return;
     bar.setIgnoreMouseEvents(true, { forward: true });
+    trace('show bar');
     bar.showInactive();
     const side = above ? 'above' : 'below';
     bar.webContents.send('bar:enter', { tip: side, menu: side });
@@ -128,6 +132,7 @@ export function createWindowsSelection({ report }: { report: (message: string) =
     child.on('exit', fail);
     child.stdin.on('error', fail);
     createInterface({ input: child.stdout }).on('line', line => {
+      trace('guard %s', line);
       if (child !== guard || !pending || !line.startsWith(request + ' ')) return;
       clearTimeout(timeout);
       if (line !== request + ' allow' || BrowserWindow.getFocusedWindow()) return dismiss();
@@ -141,6 +146,7 @@ export function createWindowsSelection({ report }: { report: (message: string) =
   function receive(data: TextSelectionData) {
     // The native UIA worker can finish after the next click or key press.
     const point = release;
+    trace('selection method %d, matching release %s', data.method, !!point && point.x === data.mousePosEnd.x && point.y === data.mousePosEnd.y);
     if (!guard || !point || point.x !== data.mousePosEnd.x || point.y !== data.mousePosEnd.y) return;
     dismiss();
     if (BrowserWindow.getFocusedWindow() || !canOfferCopy(data)) return;
@@ -168,6 +174,7 @@ export function createWindowsSelection({ report }: { report: (message: string) =
         dismiss();
       });
       hook.on('mouse-up', point => {
+        trace('mouse up %d', point.button);
         if (point.button === 0 && !active) release = { x: point.x, y: point.y };
       });
       hook.on('mouse-wheel', dismiss);
@@ -193,5 +200,5 @@ export function createWindowsSelection({ report }: { report: (message: string) =
     ipcMain.removeHandler('bar:run');
   }
 
-  return { setEnabled, dispose };
+  return { setEnabled, dismiss, isEnabled: () => !!hook, dispose };
 }
