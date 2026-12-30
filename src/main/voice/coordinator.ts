@@ -96,8 +96,16 @@ export class VoiceAssistant {
   private invitedReview: VoiceFullReview | null = null;
   private inviteRechecks = new Map<string, { ruleId: string; date: string; retryAtMs: number; graceEndMs: number }>();
   private scheduleTickActive = false;
+  private disposed = false;
+  private sourceRefreshSeq = 0;
+  private sourceRefreshApplied = 0;
   private wakeAttempt: { id: string; target: number } | null = null;
-  private wakePrewarm: string | null = null;
+  private prewarmInFlight: {
+    key: string;
+    promise: Promise<boolean>;
+    ctrl: AbortController;
+    synthesizing: boolean;
+  } | null = null;
   private waking: { id: string; dayKey: string; output: string } | null = null;
   private soundError: string | null = null;
   private sound: {
@@ -212,6 +220,9 @@ export class VoiceAssistant {
   }
 
   dispose(): void {
+    this.disposed = true;
+    this.prewarmInFlight?.ctrl.abort();
+    this.prewarmInFlight = null;
     this.capsuleIdle.dispose();
     if (this.schedulerTimer) {
       clearInterval(this.schedulerTimer);
@@ -443,15 +454,21 @@ export class VoiceAssistant {
     };
   }
 
-  async refreshSources(): Promise<{ external: VoiceExternalSnapshot; news: VoiceNewsSnapshot }> {
+  async refreshSources(signal?: AbortSignal): Promise<{ external: VoiceExternalSnapshot; news: VoiceNewsSnapshot }> {
+    signal?.throwIfAborted();
+    const seq = ++this.sourceRefreshSeq;
     const cfg = this.storage.getConfig();
     const [external, news] = await Promise.all([
-      this.sources.refreshExternal(cfg.sources.external, this.storage.getSecret('externalSourceToken')),
-      this.sources.refreshNews(cfg.sources, cfg.proxyUrl)
+      this.sources.refreshExternal(cfg.sources.external, this.storage.getSecret('externalSourceToken'), signal),
+      this.sources.refreshNews(cfg.sources, cfg.proxyUrl, signal)
     ]);
-    this.lastExternal = external;
-    this.lastNews = news;
-    this.notifyAll();
+    signal?.throwIfAborted();
+    if (!this.disposed && seq >= this.sourceRefreshApplied) {
+      this.sourceRefreshApplied = seq;
+      this.lastExternal = external;
+      this.lastNews = news;
+      this.notifyAll();
+    }
     return { external, news };
   }
 
@@ -596,7 +613,7 @@ export class VoiceAssistant {
 
   private async startWakeSound(rule: VoiceScheduleRule, dayKey: string, target: Date) {
     const sound = rule.sound;
-    if (sound?.scene !== 'wake') return;
+    if (this.disposed || sound?.scene !== 'wake') return;
     this.cancelSession();
     this.wakeAttempt = { id: rule.id, target: target.getTime() };
     const ctrl = new AbortController();
@@ -605,16 +622,16 @@ export class VoiceAssistant {
     this.snoozeRuleId = rule.id;
     try {
       const output = await this.prepareScheduledAudio(rule, ctrl.signal);
-      if (ctrl.signal.aborted) return;
+      if (ctrl.signal.aborted || this.disposed) return;
       this.waking = { id: rule.id, dayKey, output };
       const remaining = target.getTime() - Date.now();
       void this.playSound(rule.id, 'wake', sound, { fadeInMs: Math.max(0, Math.min(sound.fadeInSeconds * 1000, remaining)) })
         .then(ok => {
           // 起床声播放失败时立即释放设备与防休眠，到点按普通叫醒流程重新准备。
-          if (!ok && this.activeAbort === ctrl && this.waking?.id === rule.id) this.cancelSession();
+          if (!ok && !this.disposed && this.activeAbort === ctrl && this.waking?.id === rule.id) this.cancelSession();
         });
     } catch (error) {
-      if (ctrl.signal.aborted) return;
+      if (ctrl.signal.aborted || this.disposed) return;
       this.storage.log(`起床声准备失败 ${error}`);
       this.cancelSession();
     }
@@ -1496,7 +1513,22 @@ export class VoiceAssistant {
     return null;
   }
 
-  async prewarmSchedule(ruleId: string, now = new Date()): Promise<boolean> {
+  private awaitPrewarmPromise(promise: Promise<boolean>, signal?: AbortSignal): Promise<boolean> {
+    if (!signal) return promise;
+    signal.throwIfAborted();
+    return new Promise<boolean>((resolve, reject) => {
+      const onAbort = () => reject(signal.reason);
+      signal.addEventListener('abort', onAbort, { once: true });
+      promise.then(
+        val => { signal.removeEventListener('abort', onAbort); resolve(val); },
+        err => { signal.removeEventListener('abort', onAbort); reject(err); }
+      );
+    });
+  }
+
+  async prewarmSchedule(ruleId: string, now = new Date(), signal?: AbortSignal): Promise<boolean> {
+    signal?.throwIfAborted();
+    if (this.disposed) return false;
     const cfg = this.storage.getConfig();
     const rule = cfg.schedules.find(s => s.id === ruleId);
     if (!rule) return false;
@@ -1506,18 +1538,49 @@ export class VoiceAssistant {
       this.storage.markPrewarmed(rule.id, dayKey);
       return true;
     }
-    await this.refreshSources();
-    const reply = await this.generateScheduleReply(rule, dayKey, now, false);
-    const audio = await synthesizeVoiceAudio(reply.spokenText, cfg.tts, this.getTTSSecrets(), {
-      proxyUrl: cfg.proxyUrl,
-      legacySupportDir: this.storage.legacySupportDir
-    });
-    writeFileAtomic(join(this.storage.cacheDir, `schedule-${rule.id}-${dayKey}.${audio.extension}`), audio.buffer);
-    writeFileAtomic(join(this.storage.cacheDir, `schedule-${rule.id}-${dayKey}.json`), JSON.stringify(reply, null, 2) + '\n');
-    this.storage.markPrewarmed(rule.id, dayKey);
-    this.storage.log(`Schedule prewarm ok: ${rule.name}`);
-    this.notifyAll();
-    return true;
+    const key = `${rule.id}:${dayKey}`;
+    if (this.prewarmInFlight?.key === key) {
+      return this.awaitPrewarmPromise(this.prewarmInFlight.promise, signal);
+    }
+    this.prewarmInFlight?.ctrl.abort();
+    const ctrl = new AbortController();
+    const onExternalAbort = () => ctrl.abort(signal?.reason);
+    signal?.addEventListener('abort', onExternalAbort, { once: true });
+    const flight = { key, promise: Promise.resolve(false), ctrl, synthesizing: false };
+    const run = (async (): Promise<boolean> => {
+      try {
+        const reply = await this.generateScheduleReply(
+          rule, dayKey, now, false, ctrl.signal,
+          () => this.refreshSources(ctrl.signal)
+        );
+        ctrl.signal.throwIfAborted();
+        if (this.disposed) return false;
+        flight.synthesizing = true;
+        const audio = await synthesizeVoiceAudio(reply.spokenText, cfg.tts, this.getTTSSecrets(), {
+          proxyUrl: cfg.proxyUrl,
+          legacySupportDir: this.storage.legacySupportDir,
+          signal: ctrl.signal
+        });
+        ctrl.signal.throwIfAborted();
+        if (this.disposed) return false;
+        writeFileAtomic(join(this.storage.cacheDir, `schedule-${rule.id}-${dayKey}.${audio.extension}`), audio.buffer);
+        writeFileAtomic(join(this.storage.cacheDir, `schedule-${rule.id}-${dayKey}.json`), JSON.stringify(reply, null, 2) + '\n');
+        this.storage.markPrewarmed(rule.id, dayKey);
+        this.storage.log(`Schedule prewarm ok: ${rule.name}`);
+        this.notifyAll();
+        return true;
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        if (ctrl.signal.aborted || this.disposed) return false;
+        throw err;
+      } finally {
+        signal?.removeEventListener('abort', onExternalAbort);
+        if (this.prewarmInFlight === flight) this.prewarmInFlight = null;
+      }
+    })();
+    flight.promise = run;
+    this.prewarmInFlight = flight;
+    return run;
   }
 
   private async generateScheduleReply(
@@ -1525,7 +1588,8 @@ export class VoiceAssistant {
     dayKey: string,
     now: Date,
     isSnoozeRetry: boolean,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    refreshSources?: () => Promise<unknown>
   ): Promise<VoiceBrainReply> {
     signal?.throwIfAborted();
     const cfg = this.storage.getConfig();
@@ -1534,7 +1598,8 @@ export class VoiceAssistant {
         cfg.sources.external,
         this.storage.getSecret('externalSourceToken'),
         dayKey,
-        rule.externalGreetingSlot.trim()
+        rule.externalGreetingSlot.trim(),
+        signal
       );
       signal?.throwIfAborted();
       if (prewritten) {
@@ -1547,6 +1612,8 @@ export class VoiceAssistant {
       }
     }
 
+    if (refreshSources) await refreshSources();
+    signal?.throwIfAborted();
     const basePrompt = renderVoiceTemplate(rule.promptTemplate, {
       time: formatChineseDateTime(now),
       userName: cfg.userName,
@@ -1578,6 +1645,7 @@ export class VoiceAssistant {
         signal?.throwIfAborted();
         const canFallback = rule.brainChannel === 'auto' && cfg.brains.api.enabled && Boolean(this.storage.getSecret('llmApiKey').trim());
         if (!canFallback) throw err;
+        this.storage.log(`Schedule "${rule.name}" Gemini web fallback: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
 
@@ -1598,12 +1666,14 @@ export class VoiceAssistant {
   }
 
   async triggerScheduleNow(ruleId: string, isSnoozeRetry = false, now = new Date()): Promise<void> {
+    if (this.disposed) return;
     const cfg = this.storage.getConfig();
     const rule = cfg.schedules.find(s => s.id === ruleId);
     if (!rule) return;
     if (rule.actionKind === 'review_invite') { await this.checkReviewInvite(rule, new Date()); return; }
 
     const dayKey = formatVoiceDayKey(now);
+    const prewarmKey = `${rule.id}:${dayKey}`;
     const lead = !isSnoozeRetry && this.waking?.id === rule.id && this.waking.dayKey === dayKey ? this.waking : null;
     if (!lead) this.cancelSession();
     this.waking = null;
@@ -1627,28 +1697,62 @@ export class VoiceAssistant {
       lastError: null
     });
 
+    if (this.prewarmInFlight && (isSnoozeRetry || this.prewarmInFlight.key !== prewarmKey || !this.prewarmInFlight.synthesizing)) {
+      this.prewarmInFlight.ctrl.abort();
+    }
+
     try {
-      const output = lead?.output ?? await this.prepareScheduledAudio(rule, ctrl.signal);
-      if (ctrl.signal.aborted) return;
+      let output: string;
+      try {
+        output = lead?.output ?? await this.prepareScheduledAudio(rule, ctrl.signal);
+      } catch (err) {
+        if (ctrl.signal.aborted) {
+          if (this.prewarmInFlight?.key === prewarmKey) this.prewarmInFlight.ctrl.abort();
+          this.storage.log(`Schedule cancelled before trigger: ${rule.name} retry=${isSnoozeRetry}`);
+          return;
+        }
+        throw err;
+      }
+      if (ctrl.signal.aborted) {
+        if (this.prewarmInFlight?.key === prewarmKey) this.prewarmInFlight.ctrl.abort();
+        this.storage.log(`Schedule cancelled before trigger: ${rule.name} retry=${isSnoozeRetry}`);
+        return;
+      }
       if (!lead && rule.sound?.scene === 'wake') {
         void this.playSound(rule.id, 'wake', rule.sound, { fadeInMs: Math.min(2000, rule.sound.fadeInSeconds * 1000) });
       }
       this.storage.log(`Schedule triggered: ${rule.name} output=${output} retry=${isSnoozeRetry}`);
 
-      let openingAudio: SynthesizedVoiceAudio | null = null;
-      let openingReply: VoiceBrainReply | null = null;
-      if (!isSnoozeRetry) {
-        const cached = this.findCachedScheduleAudio(rule.id, dayKey);
-        if (cached) {
-          openingAudio = cached.audio;
-          openingReply = cached.reply ?? null;
+      let cached = isSnoozeRetry ? null : this.findCachedScheduleAudio(rule.id, dayKey);
+      const flight = this.prewarmInFlight;
+      if (flight) {
+        if (!cached && !isSnoozeRetry && flight.key === prewarmKey && flight.synthesizing) {
+          await new Promise<void>(resolve => {
+            const done = () => {
+              ctrl.signal.removeEventListener('abort', cancel);
+              resolve();
+            };
+            const cancel = () => {
+              flight.ctrl.abort();
+              resolve();
+            };
+            if (ctrl.signal.aborted) { cancel(); return; }
+            ctrl.signal.addEventListener('abort', cancel, { once: true });
+            flight.promise.then(done, done);
+          });
+          if (ctrl.signal.aborted) return;
+          cached = this.findCachedScheduleAudio(rule.id, dayKey);
+        } else {
+          flight.ctrl.abort();
         }
       }
+      let openingAudio = cached?.audio ?? null;
+      let openingReply = cached?.reply ?? null;
       if (!openingAudio) {
-        if (!this.lastExternal || (rule.includeNews && !this.lastNews)) await this.refreshSources();
-        if (ctrl.signal.aborted) return;
         try {
-          openingReply = await this.generateScheduleReply(rule, dayKey, now, isSnoozeRetry, ctrl.signal);
+          openingReply = await this.generateScheduleReply(rule, dayKey, now, isSnoozeRetry, ctrl.signal, async () => {
+            if (!this.lastExternal || (rule.includeNews && !this.lastNews)) await this.refreshSources(ctrl.signal);
+          });
           if (ctrl.signal.aborted) return;
           openingAudio = await synthesizeVoiceAudio(openingReply.spokenText, cfg.tts, this.getTTSSecrets(), {
             proxyUrl: cfg.proxyUrl,
@@ -1721,6 +1825,7 @@ export class VoiceAssistant {
   }
 
   private async runScheduleTick(now: Date): Promise<void> {
+    if (this.disposed) return;
     if (this.snoozeDeadline && now >= this.snoozeDeadline) {
       const ruleId = this.snoozeRuleId;
       this.snoozeDeadline = null;
@@ -1747,6 +1852,7 @@ export class VoiceAssistant {
     const lead = evaluateDueWakeSound(cfg.schedules, now, (id, day) => this.storage.hasTriggered(id, day));
     if (lead && (this.wakeAttempt?.id !== lead.rule.id || this.wakeAttempt.target !== lead.target.getTime())) {
       await this.startWakeSound(lead.rule, lead.dayKey, lead.target);
+      if (this.disposed) return;
     }
     const due = evaluateDueVoiceSchedules(
       cfg.schedules,
@@ -1754,18 +1860,18 @@ export class VoiceAssistant {
       (id, dayKey) => this.storage.hasPrewarmed(id, dayKey),
       (id, dayKey) => this.storage.hasTriggered(id, dayKey)
     );
-    if (!due) return;
+    if (!due || this.disposed) return;
     if (due.action === 'prewarm') {
       const key = `${due.rule.id}:${due.dayKey}`;
-      if (this.wakePrewarm === key) return;
-      const prewarm = this.prewarmSchedule(due.rule.id, now).catch(err => {
-        this.storage.log(`Prewarm error: ${err instanceof Error ? err.message : String(err)}`);
+      if (this.prewarmInFlight?.key === key) return;
+      const task = this.prewarmSchedule(due.rule.id, now);
+      const flight = this.prewarmInFlight;
+      // Keep scheduled prewarms non-blocking so slow network calls never stall on-time broadcast ticks.
+      void task.catch(err => {
+        if (!this.disposed && !flight?.ctrl.signal.aborted) {
+          this.storage.log(`Prewarm error: ${err instanceof Error ? err.message : String(err)}`);
+        }
       });
-      if (due.rule.sound?.scene === 'wake') {
-        // A slow network request must not block the next lead-in or broadcast tick.
-        this.wakePrewarm = key;
-        void prewarm.finally(() => { if (this.wakePrewarm === key) this.wakePrewarm = null; });
-      } else await prewarm;
     } else {
       if (due.rule.actionKind === 'review_invite') await this.checkReviewInvite(due.rule, now);
       else await this.triggerScheduleNow(due.rule.id, false, now);

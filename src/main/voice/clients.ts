@@ -451,6 +451,10 @@ export async function synthesizeVoiceAudio(
 export class VoiceSourcesClient {
   private readonly newsCachePath: string;
   private readonly extCachePath: string;
+  private newsRefreshSeq = 0;
+  private newsRefreshApplied = 0;
+  private extRefreshSeq = 0;
+  private extRefreshApplied = 0;
 
   constructor(cacheDir: string) {
     this.newsCachePath = join(cacheDir, 'news-snapshot.json');
@@ -545,74 +549,97 @@ export class VoiceSourcesClient {
     try { return JSON.parse(readFileSync(this.extCachePath, 'utf8')) as VoiceExternalSnapshot; } catch { return null; }
   }
 
-  async refreshNews(cfg: VoiceConfig['sources'], proxyUrl: string): Promise<VoiceNewsSnapshot> {
+  async refreshNews(cfg: VoiceConfig['sources'], proxyUrl: string, signal?: AbortSignal): Promise<VoiceNewsSnapshot> {
+    signal?.throwIfAborted();
     if (isIsolatedShotsEnv() || !cfg.newsEnabled) {
       return this.getCachedNews() ?? { fetchedAt: new Date().toISOString(), headlines: [] };
     }
+    const seq = ++this.newsRefreshSeq;
     const feeds = cfg.newsFeeds.filter(Boolean).length
       ? cfg.newsFeeds.filter(Boolean)
       : [
           'https://news.google.com/rss?hl=zh-CN&gl=CN&ceid=CN:zh-Hans',
           'https://news.google.com/rss/headlines/section/topic/TECHNOLOGY?hl=zh-CN&gl=CN&ceid=CN:zh-Hans'
         ];
-    const results = await Promise.all(feeds.map(url => this.fetchRss(url, 4, proxyUrl)));
+    const results = await Promise.all(feeds.map(url => this.fetchRss(url, 4, proxyUrl, signal)));
+    signal?.throwIfAborted();
     let merged = deduplicateVoiceHeadlines(results.flat());
     if (merged.length < 3) {
-      merged = deduplicateVoiceHeadlines([...merged, ...(await this.fetchRss('https://www.ithome.com/rss/', 5))]);
+      merged = deduplicateVoiceHeadlines([...merged, ...(await this.fetchRss('https://www.ithome.com/rss/', 5, undefined, signal))]);
+      signal?.throwIfAborted();
+    }
+    if (seq < this.newsRefreshApplied) {
+      return this.getCachedNews() ?? { fetchedAt: new Date().toISOString(), headlines: merged.slice(0, 8) };
     }
     if (!merged.length) {
+      this.newsRefreshApplied = seq;
       const cached = this.getCachedNews();
       if (cached && Date.now() - Date.parse(cached.fetchedAt) < 18 * 3600 * 1000) return cached;
     }
     const snap: VoiceNewsSnapshot = { fetchedAt: new Date().toISOString(), headlines: merged.slice(0, 8) };
+    signal?.throwIfAborted();
+    if (seq < this.newsRefreshApplied) return this.getCachedNews() ?? snap;
+    this.newsRefreshApplied = seq;
     if (snap.headlines.length) writeFileAtomic(this.newsCachePath, JSON.stringify(snap, null, 2) + '\n');
     return snap;
   }
 
-  private async fetchRss(url: string, limit: number, proxyUrl?: string): Promise<string[]> {
+  private async fetchRss(url: string, limit: number, proxyUrl?: string, signal?: AbortSignal): Promise<string[]> {
+    signal?.throwIfAborted();
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 7000);
     try {
       const res = await fetchWithOptionalProxy(
         url,
-        { headers: { 'User-Agent': 'Mozilla/5.0 LassoVoice/1.0' }, signal: ctrl.signal },
+        { headers: { 'User-Agent': 'Mozilla/5.0 LassoVoice/1.0' }, signal: signal ? AbortSignal.any([signal, ctrl.signal]) : ctrl.signal },
         proxyUrl,
         [1000, 1500]
       );
       if (!res.ok) return [];
       return extractVoiceRssTitles(await res.text(), limit);
     } catch {
+      signal?.throwIfAborted();
       return [];
     } finally {
       clearTimeout(timer);
     }
   }
 
-  async refreshExternal(cfg: VoiceConfig['sources']['external'], token: string): Promise<VoiceExternalSnapshot> {
+  async refreshExternal(cfg: VoiceConfig['sources']['external'], token: string, signal?: AbortSignal): Promise<VoiceExternalSnapshot> {
+    signal?.throwIfAborted();
     if (isIsolatedShotsEnv() || !cfg.enabled || !cfg.baseUrl.trim()) {
       return this.getCachedExternal() ?? { fetchedAt: new Date().toISOString(), stageSummary: '', latestSummary: '' };
     }
+    const seq = ++this.extRefreshSeq;
     const base = cfg.baseUrl.replace(/\/+$/, '');
     if (cfg.kind === 'generic_json') {
-      const data = await this.fetchJson(base, token);
+      const data = await this.fetchJson(base, token, signal);
+      signal?.throwIfAborted();
       const snap: VoiceExternalSnapshot = {
         fetchedAt: new Date().toISOString(),
         stageSummary: typeof data?.stage_summary === 'string' ? data.stage_summary : '',
         latestSummary: typeof data?.latest_summary === 'string' ? data.latest_summary : ''
       };
+      if (seq < this.extRefreshApplied) return this.getCachedExternal() ?? snap;
+      this.extRefreshApplied = seq;
       writeFileAtomic(this.extCachePath, JSON.stringify(snap, null, 2) + '\n');
       return snap;
     }
     const [stageSummary, latestSummary] = await Promise.all([
-      this.fetchReviewStage(base, token),
-      this.fetchLatestReviews(base, token)
+      this.fetchReviewStage(base, token, signal),
+      this.fetchLatestReviews(base, token, signal)
     ]);
+    signal?.throwIfAborted();
+    if (seq < this.extRefreshApplied) {
+      return this.getCachedExternal() ?? { fetchedAt: new Date().toISOString(), stageSummary, latestSummary };
+    }
     const prev = this.getCachedExternal();
     const snap: VoiceExternalSnapshot = {
       fetchedAt: new Date().toISOString(),
       stageSummary: stageSummary || prev?.stageSummary || '',
       latestSummary: latestSummary || prev?.latestSummary || ''
     };
+    this.extRefreshApplied = seq;
     if (snap.stageSummary || snap.latestSummary) writeFileAtomic(this.extCachePath, JSON.stringify(snap, null, 2) + '\n');
     return snap;
   }
@@ -621,42 +648,44 @@ export class VoiceSourcesClient {
     cfg: VoiceConfig['sources']['external'],
     token: string,
     dayKey: string,
-    slot: string
+    slot: string,
+    signal?: AbortSignal
   ): Promise<string | null> {
     if (isIsolatedShotsEnv() || !cfg.enabled || !cfg.usePrewrittenGreetings || !cfg.baseUrl.trim() || !slot.trim()) return null;
     const base = cfg.baseUrl.replace(/\/+$/, '');
     if (cfg.kind === 'generic_json') {
-      const data = await this.fetchJson(base, token);
+      const data = await this.fetchJson(base, token, signal);
       const raw = typeof (data?.greetings as Record<string, unknown> | undefined)?.[slot] === 'string'
         ? ((data!.greetings as Record<string, string>)[slot])
         : '';
       return stripSpeechArtifacts(raw) || null;
     }
-    const json = await this.fetchJson(`${base}/v2/voice-greetings?date=${encodeURIComponent(dayKey)}&slot=${encodeURIComponent(slot)}`, token);
+    const json = await this.fetchJson(`${base}/v2/voice-greetings?date=${encodeURIComponent(dayKey)}&slot=${encodeURIComponent(slot)}`, token, signal);
     const items = json?.items as Record<string, Record<string, unknown>> | undefined;
     const raw = typeof items?.[slot]?.spoken_text === 'string' ? (items[slot].spoken_text as string) : '';
     return stripSpeechArtifacts(raw) || null;
   }
 
-  private async fetchJson(url: string, token: string): Promise<Record<string, unknown> | null> {
+  private async fetchJson(url: string, token: string, signal?: AbortSignal): Promise<Record<string, unknown> | null> {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 7000);
     try {
       const headers: Record<string, string> = {};
       if (token.trim()) headers.Authorization = `Bearer ${token.trim()}`;
-      const res = await fetch(url, { headers, signal: ctrl.signal });
+      const res = await fetch(url, { headers, signal: signal ? AbortSignal.any([signal, ctrl.signal]) : ctrl.signal });
       if (!res.ok) return null;
       const obj = await res.json();
       return obj && typeof obj === 'object' ? (obj as Record<string, unknown>) : null;
     } catch {
+      signal?.throwIfAborted();
       return null;
     } finally {
       clearTimeout(timer);
     }
   }
 
-  private async fetchReviewStage(base: string, token: string): Promise<string> {
-    const json = await this.fetchJson(`${base}/v2/stage`, token);
+  private async fetchReviewStage(base: string, token: string, signal?: AbortSignal): Promise<string> {
+    const json = await this.fetchJson(`${base}/v2/stage`, token, signal);
     if (!json) return '';
     const lines: string[] = [];
     for (const m of (Array.isArray(json.mainlines) ? (json.mainlines as Array<Record<string, unknown>>) : []).slice(0, 2)) {
@@ -676,18 +705,19 @@ export class VoiceSourcesClient {
     return lines.join('\n');
   }
 
-  private async fetchLatestReviews(base: string, token: string): Promise<string> {
-    const list = await this.fetchJson(`${base}/v2/reviews?limit=2`, token);
+  private async fetchLatestReviews(base: string, token: string, signal?: AbortSignal): Promise<string> {
+    const list = await this.fetchJson(`${base}/v2/reviews?limit=2`, token, signal);
     const items = Array.isArray(list?.items) ? (list.items as Array<Record<string, unknown>>) : [];
     const chunks: string[] = [];
     for (let i = 0; i < Math.min(2, items.length); i++) {
+      signal?.throwIfAborted();
       const item = items[i];
       const cap = i === 0 ? 3200 : 1000;
       let content = String(item.final_content || item.content || item.markdown || '');
       if (!content) {
         const id = String(item.id || item.review_id || '');
         if (id) {
-          const detail = await this.fetchJson(`${base}/v2/review?id=${encodeURIComponent(id)}`, token);
+          const detail = await this.fetchJson(`${base}/v2/review?id=${encodeURIComponent(id)}`, token, signal);
           const rev = (detail?.review && typeof detail.review === 'object' ? detail.review : detail) as Record<string, unknown> | null;
           content = String(rev?.final_content || rev?.content || rev?.markdown || '');
         }
