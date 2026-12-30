@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test, { after } from 'node:test';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -973,6 +973,358 @@ test('empty or Chinese sessions never launch English polish; retry validates mod
   await assert.rejects(generateEnglishPolish(englishTurns, cfg, 'synthetic'), /格式无效/);
   content = JSON.stringify({ items: [polishItems[0], { ...polishItems[1], original: 'Fabricated user sentence' }] });
   await assert.rejects(generateEnglishPolish(englishTurns, cfg, 'synthetic'), /格式无效/);
+});
+
+const prewarmTime = new Date(2026, 10, 30, 8, 16);
+const triggerTime = new Date(2026, 10, 30, 8, 20);
+
+function scheduleHarness(t) {
+  const { assistant } = harness();
+  const cfg = assistant.storage.getConfig();
+  cfg.enabled = true;
+  cfg.brains.geminiWeb.enabled = true;
+  cfg.brains.api = { enabled: true, baseUrl: 'https://llm.example/v1', model: 'synthetic', fallbackModel: '' };
+  const rule = cfg.schedules[0];
+  Object.assign(rule, { enabled: true, listenAfterSpeak: false, sound: { scene: 'wake', id: 'birds', leadMinutes: 1 } });
+  assistant.storage.saveConfig(cfg);
+  const events = [], logs = [], played = [];
+  assistant.storage.log = line => logs.push(line);
+  assistant.playSound = assistant.stopSound = async () => {};
+  assistant.enqueueAudio = (audio, subtitle) => played.push(subtitle);
+  assistant.refreshSources = async () => { events.push('refresh'); };
+  assistant.sources.fetchPrewrittenGreeting = async () => { events.push('greeting'); return '早安。'; };
+  assistant.geminiWeb.ask = async () => { events.push('web'); return '网页问候。'; };
+  const speech = t.mock.fn(async () => fakeAudioResponse());
+  t.mock.method(globalThis, 'fetch', async (_, init) => {
+    if (JSON.parse(init.body).messages) {
+      events.push('api');
+      return Response.json({ choices: [{ message: { content: '{"spoken_text":"备用问候。"}' } }] });
+    }
+    events.push('tts');
+    return speech(init.signal);
+  });
+  return { assistant, rule, events, logs, played, speech };
+}
+
+test('prewritten greeting forwards cancellation to both external endpoints', async t => {
+  const client = new VoiceSourcesClient(testRoot);
+  const previous = globalThis.uiShotsNode;
+  t.after(() => { globalThis.uiShotsNode = previous; });
+  globalThis.uiShotsNode = false;
+  t.mock.method(globalThis, 'fetch', (_, { signal }) => new Promise((_, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason));
+  }));
+  for (const kind of ['generic_json', 'personal_review']) {
+    const ctrl = new AbortController();
+    const cfg = { kind, enabled: true, usePrewrittenGreetings: true, baseUrl: 'https://source.example' };
+    const greeting = client.fetchPrewrittenGreeting(cfg, '', '2026-11-30', 'morning', ctrl.signal);
+    ctrl.abort();
+    await assert.rejects(greeting, { name: 'AbortError' });
+  }
+});
+
+test('schedule prewarm caches a prewritten greeting without refreshing sources', async t => {
+  const { assistant, rule, events } = scheduleHarness(t);
+  assert.equal(await assistant.prewarmSchedule(rule.id, prewarmTime), true);
+  assert.deepEqual(events, ['greeting', 'tts']);
+  assert.equal(assistant.findCachedScheduleAudio(rule.id, '2026-11-30').reply.displayText, '早安。');
+  assert.ok(assistant.storage.hasPrewarmed(rule.id, '2026-11-30'));
+});
+
+test('schedule prewarm refreshes after a miss and logs web fallback to API', async t => {
+  const { assistant, rule, events, logs } = scheduleHarness(t);
+  assistant.sources.fetchPrewrittenGreeting = async () => { events.push('miss'); return null; };
+  assistant.geminiWeb.ask = async () => { events.push('web'); throw new Error('offline'); };
+  await assistant.prewarmSchedule(rule.id, prewarmTime);
+  assert.deepEqual(events, ['miss', 'refresh', 'web', 'api', 'tts']);
+  assert.ok(logs.includes(`Schedule "${rule.name}" Gemini web fallback: offline`));
+});
+
+for (const outcome of ['reuse', 'failure', 'cancel']) {
+  test(`schedule trigger during synthesis: ${outcome}`, async t => {
+    const { assistant, rule, speech, played, logs, events } = scheduleHarness(t);
+    const gate = Promise.withResolvers();
+    t.after(() => gate.resolve(fakeAudioResponse()));
+    speech.mock.mockImplementationOnce(() => gate.promise);
+    await assistant.tickSchedule(prewarmTime);
+    await assistant.tickSchedule(prewarmTime);
+    const flight = assistant.prewarmInFlight;
+    assert.ok(flight?.synthesizing);
+    const trigger = assistant.triggerScheduleNow(rule.id, false, triggerTime);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(speech.mock.callCount(), 1);
+    assert.deepEqual(played, []);
+    if (outcome === 'cancel') {
+      assistant.cancelSession();
+      assert.ok(speech.mock.calls[0].arguments[0].aborted);
+      await trigger;
+      gate.resolve(fakeAudioResponse());
+      assert.equal(await flight.promise, false);
+      assert.deepEqual(readdirSync(assistant.storage.cacheDir).filter(file => file.startsWith('schedule-')), []);
+      assert.equal(assistant.storage.hasPrewarmed(rule.id, '2026-11-30'), false);
+      assert.ok(!logs.some(line => line.startsWith('Prewarm error')));
+      assert.deepEqual(played, []);
+    } else {
+      if (outcome === 'failure') gate.reject(new Error('tts failed'));
+      else gate.resolve(fakeAudioResponse());
+      await trigger;
+      assert.deepEqual(played, ['早安。']);
+      assert.equal(speech.mock.callCount(), outcome === 'failure' ? 2 : 1);
+      assert.ok(!events.includes('refresh'));
+    }
+    assert.equal(assistant.prewarmInFlight, null);
+  });
+}
+
+test('schedule trigger aborts a blocked web prewarm without API fallback', async t => {
+  const { assistant, rule, logs, events, played } = scheduleHarness(t);
+  assistant.sources.fetchPrewrittenGreeting = async () => null;
+  const started = Promise.withResolvers();
+  assistant.geminiWeb.ask = async (_, __, { signal }) => {
+    started.resolve(signal);
+    return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+  };
+  await assistant.tickSchedule(prewarmTime);
+  const signal = await started.promise;
+  assert.ok(signal);
+  assistant.sources.fetchPrewrittenGreeting = async () => '到点了。';
+  await assistant.triggerScheduleNow(rule.id, false, triggerTime);
+  assert.ok(signal.aborted);
+  assert.deepEqual(events, ['refresh', 'tts']);
+  assert.deepEqual(played, ['到点了。']);
+  assert.ok(!logs.some(line => /Prewarm error|Gemini web fallback/.test(line)));
+});
+
+test('schedule cancellation during audio preparation logs before trigger', async t => {
+  const { assistant, rule, logs } = scheduleHarness(t);
+  assistant.hardware.prepareScheduledAudioSession = async () => { assistant.cancelSession(); return 'cancelled'; };
+  await assistant.triggerScheduleNow(rule.id, false, triggerTime);
+  assert.ok(logs.includes(`Schedule cancelled before trigger: ${rule.name} retry=false`));
+  assert.ok(!logs.some(line => line.startsWith('Schedule triggered:')));
+});
+
+test('schedule cancellation while awaiting audioRestore logs before trigger once', async t => {
+  const { assistant, rule, logs } = scheduleHarness(t);
+  const restoreGate = Promise.withResolvers();
+  assistant.audioRestore = restoreGate.promise;
+  const trigger = assistant.triggerScheduleNow(rule.id, false, triggerTime);
+  await new Promise(resolve => setImmediate(resolve));
+  assistant.cancelSession();
+  restoreGate.resolve();
+  await trigger;
+  assert.deepEqual(
+    logs.filter(line => line === `Schedule cancelled before trigger: ${rule.name} retry=false`),
+    [`Schedule cancelled before trigger: ${rule.name} retry=false`]
+  );
+  assert.ok(!logs.some(line => line.startsWith('Schedule triggered:')));
+});
+
+test('manual prewarm participates in singleflight reuse', async t => {
+  const { assistant, rule, speech, played } = scheduleHarness(t);
+  const gate = Promise.withResolvers();
+  t.after(() => gate.resolve(fakeAudioResponse()));
+  speech.mock.mockImplementationOnce(() => gate.promise);
+  const manual = assistant.prewarmSchedule(rule.id, prewarmTime);
+  await new Promise(resolve => setImmediate(resolve));
+  await assistant.tickSchedule(prewarmTime);
+  const trigger = assistant.triggerScheduleNow(rule.id, false, triggerTime);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(speech.mock.callCount(), 1);
+  gate.resolve(fakeAudioResponse());
+  assert.equal(await manual, true);
+  await trigger;
+  assert.equal(speech.mock.callCount(), 1);
+  assert.deepEqual(played, ['早安。']);
+});
+
+test('dispose aborts in-flight manual prewarm without writing cache', async t => {
+  const { assistant, rule, speech } = scheduleHarness(t);
+  const disposeGate = Promise.withResolvers();
+  t.after(() => disposeGate.resolve(fakeAudioResponse()));
+  speech.mock.mockImplementationOnce(() => disposeGate.promise);
+  const pendingManual = assistant.prewarmSchedule(rule.id, prewarmTime);
+  await new Promise(resolve => setImmediate(resolve));
+  assistant.dispose();
+  assert.ok(speech.mock.calls[0].arguments[0].aborted);
+  disposeGate.resolve(fakeAudioResponse());
+  assert.equal(await pendingManual, false);
+  assert.deepEqual(readdirSync(assistant.storage.cacheDir).filter(file => file.startsWith('schedule-')), []);
+});
+
+test('bedtime prewarm does not block on-time trigger tick', async t => {
+  const { assistant, played } = scheduleHarness(t);
+  const cfg = assistant.storage.getConfig();
+  cfg.schedules[0].enabled = false;
+  const bedtime = cfg.schedules[1];
+  Object.assign(bedtime, { enabled: true, listenAfterSpeak: false, sound: undefined });
+  assistant.storage.saveConfig(cfg);
+  let greetingCalls = 0;
+  let abortedSignal = null;
+  assistant.sources.fetchPrewrittenGreeting = async (_cfg, _tok, _day, _slot, signal) => {
+    greetingCalls += 1;
+    if (greetingCalls === 1) {
+      abortedSignal = signal;
+      return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+    }
+    return '晚安。';
+  };
+  await assistant.tickSchedule(new Date(2026, 10, 30, 23, 26));
+  assert.equal(assistant.scheduleTickActive, false);
+  await assistant.tickSchedule(new Date(2026, 10, 30, 23, 30));
+  assert.ok(abortedSignal?.aborted);
+  assert.deepEqual(played, ['晚安。']);
+});
+
+test('aborted source refresh never overwrites newer external snapshot', async () => {
+  const { assistant } = harness();
+  const oldGate = Promise.withResolvers();
+  let call = 0;
+  assistant.sources.refreshExternal = async (_cfg, _tok, signal) => {
+    call += 1;
+    if (call === 1) {
+      await oldGate.promise;
+      return { fetchedAt: '2026-11-30T00:00:00Z', stageSummary: 'old', latestSummary: 'old' };
+    }
+    assert.ok(!signal?.aborted);
+    return { fetchedAt: '2026-11-30T00:05:00Z', stageSummary: 'new', latestSummary: 'new' };
+  };
+  assistant.sources.refreshNews = async () => ({ fetchedAt: '2026-11-30T00:05:00Z', headlines: [] });
+  const ctrl = new AbortController();
+  const stale = assistant.refreshSources(ctrl.signal).catch(() => {});
+  ctrl.abort();
+  await assistant.refreshSources();
+  oldGate.resolve();
+  await stale;
+  assert.equal(assistant.lastExternal.latestSummary, 'new');
+});
+
+test('out-of-order source refreshes never overwrite newer disk caches', async t => {
+  const cacheDir = mkdtempSync(join(testRoot, 'sources-order-'));
+  const client = new VoiceSourcesClient(cacheDir);
+  const previous = globalThis.uiShotsNode;
+  t.after(() => { globalThis.uiShotsNode = previous; });
+  globalThis.uiShotsNode = false;
+
+  const oldNewsGate = Promise.withResolvers();
+  const oldGenericGate = Promise.withResolvers();
+  const oldReviewGate = Promise.withResolvers();
+  let newsCalls = 0, genericCalls = 0, stageCalls = 0, reviewListCalls = 0;
+  t.mock.method(globalThis, 'fetch', async url => {
+    const href = String(url);
+    if (href.includes('/news')) {
+      newsCalls += 1;
+      if (newsCalls === 1) {
+        await oldNewsGate.promise;
+        return new Response('<rss><channel><item><title>旧要闻第一条测试标题</title></item><item><title>旧要闻第二条测试标题</title></item><item><title>旧要闻第三条测试标题</title></item></channel></rss>');
+      }
+      return new Response('<rss><channel><item><title>新要闻第一条测试标题</title></item><item><title>新要闻第二条测试标题</title></item><item><title>新要闻第三条测试标题</title></item></channel></rss>');
+    }
+    if (href.includes('/generic')) {
+      genericCalls += 1;
+      if (genericCalls === 1) {
+        await oldGenericGate.promise;
+        return Response.json({ stage_summary: 'old-stage', latest_summary: 'old-generic' });
+      }
+      return Response.json({ stage_summary: 'new-stage', latest_summary: 'new-generic' });
+    }
+    if (href.includes('/v2/stage')) {
+      stageCalls += 1;
+      if (stageCalls === 1) {
+        await oldReviewGate.promise;
+        return Response.json({ mainlines: [{ direction: 'old-dir' }], goals: [] });
+      }
+      return Response.json({ mainlines: [{ direction: 'new-dir' }], goals: [] });
+    }
+    if (href.includes('/v2/reviews')) {
+      reviewListCalls += 1;
+      return Response.json({ items: [{ final_content: reviewListCalls === 1 ? 'old-review' : 'new-review' }] });
+    }
+    return new Response('', { status: 404 });
+  });
+
+  const newsCfg = { newsEnabled: true, newsFeeds: ['http://127.0.0.1/news'], external: { enabled: false, kind: 'personal_review', baseUrl: '', usePrewrittenGreetings: false } };
+  const oldNews = client.refreshNews(newsCfg, '');
+  await client.refreshNews(newsCfg, '');
+  oldNewsGate.resolve();
+  await oldNews;
+  assert.deepEqual(client.getCachedNews().headlines, ['新要闻第一条测试标题', '新要闻第二条测试标题', '新要闻第三条测试标题']);
+
+  const genericCfg = { enabled: true, kind: 'generic_json', baseUrl: 'http://127.0.0.1/generic', usePrewrittenGreetings: false };
+  const oldGeneric = client.refreshExternal(genericCfg, '');
+  await client.refreshExternal(genericCfg, '');
+  oldGenericGate.resolve();
+  await oldGeneric;
+  assert.equal(client.getCachedExternal().latestSummary, 'new-generic');
+
+  const reviewCfg = { enabled: true, kind: 'personal_review', baseUrl: 'http://127.0.0.1/review', usePrewrittenGreetings: false };
+  const oldReview = client.refreshExternal(reviewCfg, '');
+  await client.refreshExternal(reviewCfg, '');
+  oldReviewGate.resolve();
+  await oldReview;
+  assert.match(client.getCachedExternal().stageSummary, /new-dir/);
+  assert.equal(client.getCachedExternal().latestSummary, 'new-review');
+});
+
+test('trigger aborts generating prewarm before audio preparation', async t => {
+  const { assistant, rule, played } = scheduleHarness(t);
+  const genGate = Promise.withResolvers();
+  let genSignal = null;
+  assistant.sources.fetchPrewrittenGreeting = async (_cfg, _tok, _day, _slot, signal) => {
+    if (!genSignal) {
+      genSignal = signal;
+      await genGate.promise;
+      return '旧问候。';
+    }
+    return '新问候。';
+  };
+  const prepGate = Promise.withResolvers();
+  assistant.hardware.prepareScheduledAudioSession = async () => {
+    assert.ok(genSignal?.aborted, 'generating prewarm must abort before audio preparation');
+    genGate.resolve();
+    await prepGate.promise;
+    return 'Speaker';
+  };
+  await assistant.tickSchedule(prewarmTime);
+  const trigger = assistant.triggerScheduleNow(rule.id, false, triggerTime);
+  await new Promise(resolve => setImmediate(resolve));
+  prepGate.resolve();
+  await trigger;
+  assert.deepEqual(played, ['新问候。']);
+});
+
+test('cached trigger still aborts another rule in-flight prewarm', async t => {
+  const { assistant, rule: morning, speech } = scheduleHarness(t);
+  const cfg = assistant.storage.getConfig();
+  const bedtime = cfg.schedules[1];
+  Object.assign(bedtime, { enabled: true, listenAfterSpeak: false });
+  assistant.storage.saveConfig(cfg);
+  writeFileSync(join(assistant.storage.cacheDir, `schedule-${morning.id}-2026-11-30.wav`), Buffer.alloc(2048));
+  writeFileSync(join(assistant.storage.cacheDir, `schedule-${morning.id}-2026-11-30.json`), JSON.stringify({ spokenText: '已缓存。', displayText: '已缓存。', intent: 'continue' }));
+  const otherGate = Promise.withResolvers();
+  t.after(() => otherGate.resolve(fakeAudioResponse()));
+  speech.mock.mockImplementationOnce(() => otherGate.promise);
+  const otherPrewarm = assistant.prewarmSchedule(bedtime.id, new Date(2026, 10, 30, 23, 26));
+  await new Promise(resolve => setImmediate(resolve));
+  await assistant.triggerScheduleNow(morning.id, false, triggerTime);
+  assert.ok(speech.mock.calls[0].arguments[0].aborted);
+  otherGate.resolve(fakeAudioResponse());
+  assert.equal(await otherPrewarm, false);
+});
+
+test('dispose during wake sound preparation prevents subsequent prewarm synthesis', async t => {
+  const { assistant, speech } = scheduleHarness(t);
+  const prepGate = Promise.withResolvers();
+  assistant.hardware.prepareScheduledAudioSession = async () => {
+    await prepGate.promise;
+    return 'Speaker';
+  };
+  const tick = assistant.tickSchedule(new Date(2026, 10, 30, 8, 19));
+  await new Promise(resolve => setImmediate(resolve));
+  assistant.dispose();
+  prepGate.resolve();
+  await tick;
+  assert.equal(speech.mock.callCount(), 0);
+  assert.deepEqual(readdirSync(assistant.storage.cacheDir).filter(file => file.startsWith('schedule-')), []);
 });
 
 test('ordinary scheduled broadcast and its followup remain Chinese under an English default', async t => {
