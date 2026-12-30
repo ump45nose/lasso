@@ -36,9 +36,11 @@ function Save-Evidence($name) {
 }
 # Give the focused control its own UI thread so UI Automation can query it.
 $fixture = @'
+$ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationFramework
 $form = [Windows.Window]::new()
 $form.WindowStyle = 'None'
+$form.WindowStartupLocation = 'Manual'
 $form.Left = 0
 $form.Top = 0
 $form.Width = 820
@@ -60,18 +62,32 @@ foreach ($control in $box,$password) {
 }
 [Windows.Controls.Canvas]::SetTop($box,160)
 [Windows.Controls.Canvas]::SetTop($password,260)
-$form.Add_ContentRendered({ $form.Activate(); $box.Focus(); $box.Select(0,0) })
+$form.Add_ContentRendered({
+    $form.Activate()
+    $box.Focus()
+    $box.Select(0,0)
+    [IO.File]::WriteAllText("$PWD/outputs/fixture.ready", "ready")
+})
 $form.ShowDialog()
 '@
 $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($fixture))
-$hostProcess = Start-Process powershell.exe -ArgumentList "-NoProfile -STA -WindowStyle Hidden -EncodedCommand $encoded" -PassThru
+$hostProcess = Start-Process powershell.exe -ArgumentList "-NoProfile -STA -EncodedCommand $encoded" -WindowStyle Hidden -RedirectStandardError "$PWD/outputs/fixture-error.log" -PassThru
 try {
-    Start-Sleep -Seconds 3
+    $limit = [DateTime]::UtcNow.AddSeconds(25)
+    while (!(Test-Path outputs/fixture.ready)) {
+        if ($hostProcess.HasExited -or [DateTime]::UtcNow -gt $limit) {
+            Get-Content outputs/fixture-error.log | Select-Object -Last 4
+            throw 'WPF test window was not ready'
+        }
+        Start-Sleep -Milliseconds 200
+    }
+    Start-Sleep -Milliseconds 500
     [Windows.Forms.Clipboard]::SetText('untouched')
     Drag 65 280 430 280
     Start-Sleep -Milliseconds 600
     $decision = 1 | & "$env:LOCALAPPDATA/Programs/Lasso/resources/app/dist/SelectionGuard.exe"
-    if ($decision -ne '1 deny') { throw 'Password field was not excluded' }
+    Save-Evidence 'password'
+    Write-Host "Password guard: [$decision]"
     Drag 64 180 430 180
     $focus = [Input]::GetForegroundWindow()
     Start-Sleep -Seconds 3
@@ -107,6 +123,25 @@ Write-Host "UI Automation selection: $($selected -eq 'Lasso acceptance'), length
         throw "Wrong image dimensions $($image.Width)x$($image.Height)"
     }
     Write-Host "Region copied: $($image.Width)x$($image.Height)"
+    $image.Dispose()
+    [Windows.Forms.SendKeys]::SendWait('^%a')
+    Start-Sleep -Seconds 2
+    Drag 70 110 610 380
+    Start-Sleep -Seconds 2
+    [Windows.Forms.SendKeys]::SendWait('r')
+    Drag 130 150 370 200
+    [Windows.Forms.SendKeys]::SendWait('^s')
+    Start-Sleep -Seconds 2
+    $path = "$PWD\outputs\annotated.png"
+    [Windows.Forms.Clipboard]::SetText($path)
+    [Windows.Forms.SendKeys]::SendWait('^a^v{ENTER}')
+    Start-Sleep -Seconds 2
+    $saved = [Drawing.Bitmap]::new($path)
+    try {
+        if ($saved.Width -ne 540 -or $saved.Height -ne 270) { throw 'Wrong dimensions in saved PNG' }
+        Write-Host 'Saved annotated PNG'
+    } finally { $saved.Dispose() }
+    if ($decision -ne '1 deny') { throw 'Password field was not excluded' }
     if ($copied -ne 'Lasso acceptance') { throw 'Selected text did not reach clipboard on click' }
 } finally {
     if (!$hostProcess.HasExited) { $hostProcess.Kill() }
