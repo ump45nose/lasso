@@ -18,7 +18,7 @@ const EXCLUDED = [
 
 type Selection = { text: string; anchor: Point };
 
-function canOfferCopy(data: TextSelectionData) {
+function canOfferCopy(data: Pick<TextSelectionData, 'text' | 'programName' | 'method'>) {
   return (data.method === SelectionHook.SelectionMethod.UIA || data.method === SelectionHook.SelectionMethod.ACCESSIBLE)
     && data.programName && !EXCLUDED.includes(data.programName.toLowerCase())
     && data.text.trim() && !/^[\s*●•·⬤]+$/u.test(data.text) && !data.text.includes('\0');
@@ -30,6 +30,8 @@ export function createWindowsSelection({ report }: { report: (message: string) =
   let hook: SelectionHook | null = null;
   let guard: ChildProcessWithoutNullStreams | null = null;
   let disposed = false;
+  let down: Point | null = null;
+  let retry: ReturnType<typeof setTimeout> | undefined;
   let release: Point | null = null;
   let request = 0;
   let pending: Selection | null = null;
@@ -37,7 +39,9 @@ export function createWindowsSelection({ report }: { report: (message: string) =
   let timeout: ReturnType<typeof setTimeout> | undefined;
 
   function dismiss() {
+    clearTimeout(retry);
     clearTimeout(timeout);
+    down = null;
     pending = active = release = null;
     if (bar?.isVisible()) bar.hide();
   }
@@ -130,11 +134,18 @@ export function createWindowsSelection({ report }: { report: (message: string) =
     child.on('exit', fail);
     child.stdin.on('error', fail);
     createInterface({ input: child.stdout }).on('line', line => {
-      trace('guard %s', line);
+      const [, decision, program, encoded] = line.split(' ');
       if (child !== guard || !pending || !line.startsWith(request + ' ')) return;
       clearTimeout(timeout);
-      if (line !== request + ' allow' || BrowserWindow.getFocusedWindow()) return dismiss();
+      if (BrowserWindow.getFocusedWindow()) return dismiss();
+      if (decision === 'selected' && program && encoded && !pending.text) {
+        const text = Buffer.from(encoded, 'base64').toString('utf8');
+        const programName = Buffer.from(program, 'base64').toString('utf8');
+        if (!canOfferCopy({ text, programName, method: SelectionHook.SelectionMethod.UIA })) return dismiss();
+        pending.text = text;
+      } else if (decision !== 'allow' || !pending.text) return dismiss();
       active = pending;
+      trace('protected field check passed');
       pending = null;
       ensureBar();
       place();
@@ -148,8 +159,13 @@ export function createWindowsSelection({ report }: { report: (message: string) =
     if (!guard || !point || point.x !== data.mousePosEnd.x || point.y !== data.mousePosEnd.y) return;
     dismiss();
     if (BrowserWindow.getFocusedWindow() || !canOfferCopy(data)) return;
-    pending = { text: data.text, anchor: screen.screenToDipPoint(point) };
-    guard.stdin.write(++request + '\n');
+    check(point, data.text);
+  }
+
+  function check(point: Point, text: string) {
+    if (!guard || BrowserWindow.getFocusedWindow()) return;
+    pending = { text, anchor: screen.screenToDipPoint(point) };
+    guard.stdin.write(++request + (text ? '' : ' selection') + '\n');
     timeout = setTimeout(() => {
       stop();
       report('密码框检查超时，划词已暂停');
@@ -170,10 +186,20 @@ export function createWindowsSelection({ report }: { report: (message: string) =
           if (x >= b.x + SIDE && x < b.x + SIDE + width && y >= b.y + TIP && y < b.y + TIP + BAR) return;
         }
         dismiss();
+        if (point.button === 0) down = point;
       });
       hook.on('mouse-up', point => {
-        trace('mouse up %d', point.button);
-        if (point.button === 0 && !active) release = { x: point.x, y: point.y };
+        if (point.button !== 0 || active) return;
+        release = { x: point.x, y: point.y };
+        if (down && Math.hypot(point.x - down.x, point.y - down.y) >= 5) {
+          retry = setTimeout(() => {
+            if (!release) return;
+            const end = release;
+            dismiss();
+            check(end, '');
+          }, 180);
+        }
+        down = null;
       });
       hook.on('mouse-wheel', dismiss);
       hook.on('key-down', dismiss);

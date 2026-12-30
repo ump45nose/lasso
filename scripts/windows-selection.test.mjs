@@ -65,7 +65,7 @@ function fixture(t) {
   };
   const module = { exports: {} };
   runInNewContext(outputFiles[0].text, {
-    module, __dirname: '/app.asar/dist', require: id => modules[id] ?? require(id), setTimeout, clearTimeout
+    module, Buffer, __dirname: '/app.asar/dist', require: id => modules[id] ?? require(id), setTimeout, clearTimeout
   });
   const selection = module.exports.createWindowsSelection({ report: message => reports.push(message) });
   t.after(selection.dispose);
@@ -163,4 +163,17 @@ test('guard exit fails closed without logging selected text', t => {
   assert.equal(hooks[0].listenerCount('text-selection'), 0);
   assert.equal(reports.length, 1);
   assert.doesNotMatch(reports[0], /sensitive/);
+});
+
+test('a drag with no native range retries UI Automation once and discards a late reply', async t => {
+  const { hooks, checks, children, windows, writes } = fixture(t);
+  const hook = hooks[0];
+  hook.emit('mouse-down', { x: 20, y: 100, button: 0 });
+  hook.emit('mouse-up', { x: 150, y: 100, button: 0 });
+  await new Promise(resolve => setTimeout(resolve, 220));
+  assert.deepEqual(checks, ['1 selection\n']);
+  hook.emit('key-down', { uniKey: 'Escape' });
+  children[0].stdout.write('1 selected bm90ZXBhZC5leGU= TGFzc28=\n');
+  assert.equal(windows.length, 0);
+  assert.deepEqual(writes, []);
 });

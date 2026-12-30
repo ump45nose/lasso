@@ -172,7 +172,7 @@ function Check-Selection($name, $exe, $arguments) {
     if (!(Test-Path $exe)) { Write-Warning "$name not installed"; return }
     $proc = Start-Process $exe -ArgumentList $arguments -PassThru
     try {
-        Start-Sleep -Seconds 4
+        Start-Sleep -Seconds 8
         Save-Evidence "$name-start"
         if ($name -eq 'Notepad') {
             $edit = [Input]::FindWindowEx([Input]::GetForegroundWindow(), [IntPtr]::Zero, 'Edit', $null)
@@ -201,7 +201,7 @@ function Check-Selection($name, $exe, $arguments) {
             } finally { $pic.Dispose() }
             if (!$x) { Write-Warning "$name did not load the test page"; return }
         }
-        $width = 180
+        $width = 110
         [Windows.Forms.Clipboard]::SetText('untouched')
         Drag ($x+1) $y ($x+$width-1) $y
         $focus = [Input]::GetForegroundWindow()
@@ -211,7 +211,7 @@ function Check-Selection($name, $exe, $arguments) {
             throw "$name selection changed focus or clipboard"
         }
         $cy = if ($y -ge 60) { $y - 40 } else { $y + 40 }
-        Move-To ($x+$width+14) $cy
+        Move-To ($x+$width+10) $cy
         [Input]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
         Start-Sleep -Milliseconds 100
         [Input]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
