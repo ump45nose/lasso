@@ -29,7 +29,8 @@ Invoke-Setup $setup
 if ((Get-ItemProperty $key).DisplayVersion -ne $version) { throw 'Installation not registered' }
 $first = Start-Lasso
 if (!(Get-Process SelectionGuard -ErrorAction SilentlyContinue)) { throw 'Selection guard failed to start' }
-try { & "$PSScriptRoot/desktop.ps1" } finally { Stop-Lasso $first }
+$desktopError = $null
+try { & "$PSScriptRoot/desktop.ps1" } catch { $desktopError = $_ } finally { Stop-Lasso $first }
 @{selection=$false; shortcut='Ctrl+Shift+4'} | ConvertTo-Json | Set-Content $settings -Encoding ascii
 Invoke-Setup $setup
 $second = Start-Lasso
@@ -40,3 +41,5 @@ if ($prefs.selection -ne $false -or $prefs.shortcut -ne 'Ctrl+Shift+4' -or (Get-
 Stop-Lasso $second
 Invoke-Setup "$dir\Uninstall.exe"
 if ((Test-Path $app) -or (Test-Path $key)) { throw 'Uninstall incomplete' }
+Write-Host "Preferences survived reinstall and uninstall succeeded"
+if ($desktopError) { throw $desktopError }
