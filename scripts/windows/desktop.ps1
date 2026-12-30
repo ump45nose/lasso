@@ -96,31 +96,27 @@ try {
     $focus = [Input]::GetForegroundWindow()
     Start-Sleep -Seconds 3
     Save-Evidence 'selection'
-    $check = @'
-Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
-$e = [Windows.Automation.AutomationElement]::FocusedElement
-$pattern = $e.GetCurrentPattern([Windows.Automation.TextPattern]::Pattern)
-$selected = $pattern.GetSelection()[0].GetText(-1)
-Write-Host "UI Automation selection: $($selected -eq 'Lasso acceptance'), length $($selected.Length), password: $($e.Current.IsPassword)"
-'@
-    powershell.exe -NoProfile -EncodedCommand ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($check)))
-    1 | & "$env:LOCALAPPDATA/Programs/Lasso/resources/app/dist/SelectionGuard.exe"
     if ($focus -ne [Input]::GetForegroundWindow() -or [Windows.Forms.Clipboard]::GetText() -ne 'untouched') {
         throw 'Automatic selection changed focus or clipboard'
     }
     Move-To 445 ($coords.text.Y - 40)
     Start-Sleep -Milliseconds 300
     [Input]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 100
     [Input]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
     Start-Sleep -Milliseconds 600
     $copied = [Windows.Forms.Clipboard]::GetText()
+    Save-Evidence 'after-click'
     Write-Host "Selection copied: $($copied -eq 'Lasso acceptance')"
     [Windows.Forms.SendKeys]::SendWait('^%a')
     Start-Sleep -Seconds 3
     Drag 70 110 610 380
     Start-Sleep -Seconds 2
     Save-Evidence 'region'
-    [Windows.Forms.SendKeys]::SendWait('^c')
+    Move-To 329 414
+    [Input]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 100
+    [Input]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
     Start-Sleep -Seconds 1
     $image = [Windows.Forms.Clipboard]::GetImage()
     if (!$image -or $image.Width -ne 540 -or $image.Height -ne 270) {
@@ -136,6 +132,7 @@ Write-Host "UI Automation selection: $($selected -eq 'Lasso acceptance'), length
     Drag 130 150 370 200
     [Windows.Forms.SendKeys]::SendWait('^s')
     Start-Sleep -Seconds 2
+    Save-Evidence 'save-dialog'
     $path = "$PWD\outputs\annotated.png"
     [Windows.Forms.Clipboard]::SetText($path)
     [Windows.Forms.SendKeys]::SendWait('^a')

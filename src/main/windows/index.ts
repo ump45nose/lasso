@@ -15,6 +15,7 @@ function report(message: string) {
 }
 
 function start() {
+  Menu.setApplicationMenu(null);
   const file = join(app.getPath('userData'), 'windows.json');
   let enabled = true, shortcut = shortcuts[0];
   try {

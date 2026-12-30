@@ -54,8 +54,10 @@ export function createWindowsSelection({ report }: { report: (message: string) =
       height: HEIGHT
     }, { ...area, y: area.y - TIP, height: area.height + 2 * TIP });
     bar.setBounds(bounds);
+    // Exclude the transparent padding without relying on Chromium to forward
+    // mouse movement through a click-through, non-activating window.
+    bar.setShape([{ x: SIDE, y: TIP, width, height: BAR }]);
     if (bar.isVisible()) return;
-    bar.setIgnoreMouseEvents(true, { forward: true });
     trace('show bar');
     bar.showInactive();
     const side = above ? 'above' : 'below';
@@ -94,14 +96,10 @@ export function createWindowsSelection({ report }: { report: (message: string) =
     place();
   }
 
-  function hit(event: IpcMainEvent, inside: boolean) {
-    if (fromMainFrame(event, bar) && bar?.isVisible()) bar.setIgnoreMouseEvents(!inside, { forward: true });
-  }
-
   ipcMain.on('bar:resize', resize);
-  ipcMain.on('bar:hit', hit);
   ipcMain.handle('bar:run', async (event, id: string) => {
     if (!fromMainFrame(event, bar) || !bar?.isVisible() || !active || id !== 'copy') return;
+    trace('explicit copy');
     const { text } = active;
     dismiss();
     try {
@@ -196,7 +194,6 @@ export function createWindowsSelection({ report }: { report: (message: string) =
     stop();
     bar?.destroy();
     ipcMain.removeListener('bar:resize', resize);
-    ipcMain.removeListener('bar:hit', hit);
     ipcMain.removeHandler('bar:run');
   }
 

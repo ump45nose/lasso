@@ -30,7 +30,7 @@ function fixture(t) {
       assert.equal(query.surface, 'action-bar');
       assert.equal(query.copyOnly, '1');
     }
-    setIgnoreMouseEvents(ignore) { this.ignore = ignore; }
+    setShape(rects) { this.shape = rects; }
     isVisible() { return this.visible; }
     showInactive() { this.visible = true; }
     hide() { this.visible = false; }
@@ -99,8 +99,7 @@ test('copy only on an explicit click in the inactive bar, with physical coordina
   assert.ok(bar.visible);
   assert.equal(bar.bounds.x + bar.bounds.width, 0);
   assert.equal(bar.bounds.y + 36, 40);
-  ipcMain.emit('bar:hit', frame(), true);
-  assert.equal(bar.ignore, false);
+  assert.deepEqual({ ...bar.shape[0] }, { x: 16, y: 36, width: 108, height: 40 });
   hook.emit('mouse-down', { x: -120, y: 122, button: 0 });
   await ipcMain['bar:run']({ ...frame(), senderFrame: {} }, 'copy');
   await ipcMain['bar:run'](frame(), 'translate');
