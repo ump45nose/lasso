@@ -36,25 +36,43 @@ function Save-Evidence($name) {
 }
 # Give the focused control its own UI thread so UI Automation can query it.
 $fixture = @'
-Add-Type -AssemblyName System.Windows.Forms
-$form = [Windows.Forms.Form]::new()
-$form.StartPosition = 'Manual'
-$form.FormBorderStyle = 'None'
-$form.SetBounds(0,0,820,620)
-$box = [Windows.Forms.TextBox]::new()
-$box.Font = [Drawing.Font]::new('Segoe UI',20)
-$box.SetBounds(60,160,640,42)
+Add-Type -AssemblyName PresentationFramework
+$form = [Windows.Window]::new()
+$form.WindowStyle = 'None'
+$form.Left = 0
+$form.Top = 0
+$form.Width = 820
+$form.Height = 620
+$panel = [Windows.Controls.Canvas]::new()
+$form.Content = $panel
+$box = [Windows.Controls.TextBox]::new()
+$box.FontSize = 25
+$box.Width = 640
+$box.Height = 42
 $box.Text = 'Lasso acceptance'
-$form.Controls.Add($box)
-$form.Add_Shown({$form.Activate(); $box.Focus(); $box.Select(0,0)})
-[Windows.Forms.Application]::Run($form)
+$password = [Windows.Controls.PasswordBox]::new()
+$password.Width = 640
+$password.Height = 42
+$password.Password = 'test-only'
+foreach ($control in $box,$password) {
+    $panel.Children.Add($control)
+    [Windows.Controls.Canvas]::SetLeft($control,60)
+}
+[Windows.Controls.Canvas]::SetTop($box,160)
+[Windows.Controls.Canvas]::SetTop($password,260)
+$form.Add_ContentRendered({ $form.Activate(); $box.Focus(); $box.Select(0,0) })
+$form.ShowDialog()
 '@
 $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($fixture))
 $hostProcess = Start-Process powershell.exe -ArgumentList "-NoProfile -STA -WindowStyle Hidden -EncodedCommand $encoded" -PassThru
 try {
     Start-Sleep -Seconds 3
     [Windows.Forms.Clipboard]::SetText('untouched')
-    Drag 65 183 430 183
+    Drag 65 280 430 280
+    Start-Sleep -Milliseconds 600
+    $decision = 1 | & "$env:LOCALAPPDATA/Programs/Lasso/resources/app/dist/SelectionGuard.exe"
+    if ($decision -ne '1 deny') { throw 'Password field was not excluded' }
+    Drag 64 180 430 180
     $focus = [Input]::GetForegroundWindow()
     Start-Sleep -Seconds 3
     Save-Evidence 'selection'
@@ -70,7 +88,7 @@ Write-Host "UI Automation selection: $($selected -eq 'Lasso acceptance'), length
     if ($focus -ne [Input]::GetForegroundWindow() -or [Windows.Forms.Clipboard]::GetText() -ne 'untouched') {
         throw 'Automatic selection changed focus or clipboard'
     }
-    Move-To 445 143
+    Move-To 445 140
     Start-Sleep -Milliseconds 300
     [Input]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
     [Input]::mouse_event(4,0,0,0,[UIntPtr]::Zero)

@@ -25,16 +25,19 @@ function Stop-Lasso($process) {
     if ($process.HasExited) { throw 'Lasso exited unexpectedly' }
     taskkill /pid $process.Id /T /F | Out-Host
     $process.WaitForExit()
-    Get-Content outputs/desktop.log | Select-String 'lasso-selection|error'
+    Get-Content outputs/desktop.log | Where-Object { $_ -match 'lasso-selection|error' } | Write-Host
 }
-Invoke-Setup $setup
-if ((Get-ItemProperty $key).DisplayVersion -ne $version) { throw 'Installation not registered' }
+Invoke-Setup (Resolve-Path 'release/Lasso-0.0.1-windows-x64-setup.exe').Path
+if ((Get-ItemProperty $key).DisplayVersion -ne '0.0.1') { throw 'Installation not registered' }
 $first = Start-Lasso
 if (!(Get-Process SelectionGuard -ErrorAction SilentlyContinue)) { throw 'Selection guard failed to start' }
 $desktopError = $null
 try { & "$PSScriptRoot/desktop.ps1" } catch { $desktopError = $_ } finally { Stop-Lasso $first }
 @{selection=$false; shortcut='Ctrl+Shift+4'} | ConvertTo-Json | Set-Content $settings -Encoding ascii
 Invoke-Setup $setup
+if ((Get-ItemProperty $key).DisplayVersion -ne $version -or (Get-Item $app).VersionInfo.ProductVersion -notlike "$version*") {
+    throw 'Installed application was not updated'
+}
 $second = Start-Lasso
 $prefs = Get-Content $settings -Raw | ConvertFrom-Json
 if ($prefs.selection -ne $false -or $prefs.shortcut -ne 'Ctrl+Shift+4' -or (Get-Process SelectionGuard -ErrorAction SilentlyContinue)) {
@@ -43,5 +46,5 @@ if ($prefs.selection -ne $false -or $prefs.shortcut -ne 'Ctrl+Shift+4' -or (Get-
 Stop-Lasso $second
 Invoke-Setup "$dir\Uninstall.exe"
 if ((Test-Path $app) -or (Test-Path $key)) { throw 'Uninstall incomplete' }
-Write-Host "Preferences survived reinstall and uninstall succeeded"
+Write-Host "Preferences survived upgrade and uninstall succeeded"
 if ($desktopError) { throw $desktopError }
