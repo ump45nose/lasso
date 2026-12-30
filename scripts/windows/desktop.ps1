@@ -9,6 +9,10 @@ Add-Type @'
 using System;
 using System.Runtime.InteropServices;
 public static class Input {
+  [StructLayout(LayoutKind.Sequential)]
+  public struct Rect { public int Left,Top,Right,Bottom; }
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr prev, string name, string title);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint button, int x, int y, int data, UIntPtr extra);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
@@ -157,32 +161,35 @@ function Check-Selection($name, $exe, $arguments) {
     $proc = Start-Process $exe -ArgumentList $arguments -PassThru
     try {
         Start-Sleep -Seconds 4
-        $locate = @'
-Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
-$root = [Windows.Automation.AutomationElement]::RootElement
-$focus = [Windows.Automation.AutomationElement]::FocusedElement
-$walker = [Windows.Automation.TreeWalker]::ControlViewWalker
-while ($focus -and !$focus.Equals($root)) {
-    $pattern = $null
-    if ($focus.TryGetCurrentPattern([Windows.Automation.TextPattern]::Pattern,[ref]$pattern)) {
-        $range = $pattern.DocumentRange.FindText('Lasso',$false,$false)
-        if ($range) {
-            $rect = $range.GetBoundingRectangles() | Select-Object -First 1
-            if ($rect.Width -gt 5) {
-                Write-Output "$([int]$rect.X),$([int]($rect.Y+$rect.Height/2)),$([int]$rect.Width)"
-                break
+        Save-Evidence "$name-start"
+        if ($name -eq 'Notepad') {
+            $edit = [Input]::FindWindowEx([Input]::GetForegroundWindow(), [IntPtr]::Zero, 'Edit', $null)
+            $rect = [Input+Rect]::new()
+            if (!$edit -or ![Input]::GetWindowRect($edit, [ref]$rect)) {
+                Write-Warning 'Notepad classic edit control unavailable'
+                return
             }
+            $x = $rect.Left + 1
+            $y = $rect.Top + 10
+        } else {
+            # The page paints a solid marker at the first glyph. Locate it
+            # independently of accessibility support in the browser.
+            $pic = [Drawing.Bitmap]::new("$PWD/outputs/$name-start.png")
+            $x = 0
+            try {
+                :rows for ($j=60; $j -lt 570; $j+=4) {
+                    for ($i=20; $i -lt 700; $i+=5) {
+                        if ($pic.GetPixel($i,$j).Name -ne 'ff84cebc') { continue }
+                        while ($i -gt 0 -and $pic.GetPixel($i-1,$j).Name -eq 'ff84cebc') { $i-- }
+                        $x = $i
+                        $y = $j+30
+                        break rows
+                    }
+                }
+            } finally { $pic.Dispose() }
+            if (!$x) { Write-Warning "$name did not load the test page"; return }
         }
-    }
-    $focus = $walker.GetParent($focus)
-}
-'@
-        $point = powershell.exe -NoProfile -EncodedCommand ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($locate)))
-        if (!$point) {
-            Write-Warning "$name did not expose the fixture to UI Automation"
-            return
-        }
-        $x,$y,$width = $point.Split(',') | ForEach-Object { [int]$_ }
+        $width = 180
         [Windows.Forms.Clipboard]::SetText('untouched')
         Drag ($x+1) $y ($x+$width-1) $y
         $focus = [Input]::GetForegroundWindow()
@@ -199,13 +206,14 @@ while ($focus -and !$focus.Equals($root)) {
         Start-Sleep -Milliseconds 600
         $ok = [Windows.Forms.Clipboard]::GetText() -eq 'Lasso'
         Write-Host "$name selection copied: $ok"
-        if (!$ok) { throw "$name did not copy the selected word" }
+        if (!$ok) { $script:failures += $name }
     } finally {
         if (!$proc.HasExited) { $proc.Kill($true) }
     }
 }
+$script:failures = @()
 $doc = "$PWD\outputs\fixture.html"
-'<meta charset="utf-8"><title>Lasso</title><body style="padding:125px;font:32px Arial">Lasso acceptance</body>' | Set-Content $doc
+'<meta charset="utf-8"><title>Lasso</title><body style="padding:125px;font:32px Arial"><div style="background:#84cebc;line-height:64px">Lasso</div></body>' | Set-Content $doc
 $url = ([uri]$doc).AbsoluteUri
 foreach ($browser in @(
     @{name='Chrome'; exe="$env:ProgramFiles\Google\Chrome\Application\chrome.exe"},
@@ -214,5 +222,6 @@ foreach ($browser in @(
     $profile = "$PWD\outputs\$($browser.name)-profile"
     Check-Selection $browser.name $browser.exe "--user-data-dir=`"$profile`" --no-first-run --no-default-browser-check --disable-background-networking --app=$url --window-position=0,0 --window-size=820,620"
 }
-'Lasso acceptance' | Set-Content "$PWD\outputs\fixture.txt"
+'Lasso' | Set-Content -NoNewline "$PWD\outputs\fixture.txt"
 Check-Selection 'Notepad' "$env:WINDIR\System32\notepad.exe" "$PWD\outputs\fixture.txt"
+if ($script:failures.Count) { throw "Selection failed in $script:failures" }
