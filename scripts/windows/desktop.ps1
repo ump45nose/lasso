@@ -1,0 +1,85 @@
+# This file may only run on a disposable VM, never on a developer desktop.
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') {
+    throw 'Requires a disposable GitHub-hosted Windows runner'
+}
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class Input {
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint button, int x, int y, int data, UIntPtr extra);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+}
+'@
+function Move-To($x,$y) {
+    if (![Input]::SetCursorPos($x,$y)) { throw 'Interactive desktop unavailable' }
+    Start-Sleep -Milliseconds 120
+}
+function Drag($x,$y,$endX,$endY) {
+    Move-To $x $y
+    [Input]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
+    try {
+        Move-To (($x+$endX)/2) (($y+$endY)/2)
+        Move-To $endX $endY
+    } finally { [Input]::mouse_event(4,0,0,0,[UIntPtr]::Zero) }
+}
+function Save-Evidence($name) {
+    $pic = [Drawing.Bitmap]::new(800,600)
+    $canvas = [Drawing.Graphics]::FromImage($pic)
+    $canvas.CopyFromScreen(0,0,0,0,$pic.Size)
+    $pic.Save("$PWD\outputs\$name.png", [Drawing.Imaging.ImageFormat]::Png)
+    $canvas.Dispose()
+    $pic.Dispose()
+}
+# Give the focused control its own UI thread so UI Automation can query it.
+$fixture = @'
+Add-Type -AssemblyName System.Windows.Forms
+$form = [Windows.Forms.Form]::new()
+$form.StartPosition = 'Manual'
+$form.FormBorderStyle = 'None'
+$form.SetBounds(60,160,640,200)
+$box = [Windows.Forms.TextBox]::new()
+$box.Font = [Drawing.Font]::new('Segoe UI',20)
+$box.Dock = 'Top'
+$box.Text = 'Lasso acceptance'
+$form.Controls.Add($box)
+$form.Add_Shown({$form.Activate(); $box.Focus(); $box.Select(0,0)})
+[Windows.Forms.Application]::Run($form)
+'@
+$encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($fixture))
+$hostProcess = Start-Process powershell.exe -ArgumentList "-NoProfile -STA -WindowStyle Hidden -EncodedCommand $encoded" -PassThru
+try {
+    Start-Sleep -Seconds 3
+    [Windows.Forms.Clipboard]::SetText('untouched')
+    Drag 62 183 430 183
+    $focus = [Input]::GetForegroundWindow()
+    Start-Sleep -Seconds 3
+    Save-Evidence 'selection'
+    if ($focus -ne [Input]::GetForegroundWindow() -or [Windows.Forms.Clipboard]::GetText() -ne 'untouched') {
+        throw 'Automatic selection changed focus or clipboard'
+    }
+    Move-To 445 143
+    [Input]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
+    [Input]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 600
+    $copied = [Windows.Forms.Clipboard]::GetText()
+    Write-Host "Selection copied: $($copied -eq 'Lasso acceptance')"
+    [Windows.Forms.SendKeys]::SendWait('^%a')
+    Start-Sleep -Seconds 3
+    Drag 70 110 610 380
+    Start-Sleep -Seconds 2
+    Save-Evidence 'region'
+    [Windows.Forms.SendKeys]::SendWait('^c')
+    Start-Sleep -Seconds 1
+    $image = [Windows.Forms.Clipboard]::GetImage()
+    if (!$image -or $image.Width -ne 540 -or $image.Height -ne 270) {
+        throw "Wrong image dimensions $($image.Width)x$($image.Height)"
+    }
+    Write-Host "Region copied: $($image.Width)x$($image.Height)"
+    if ($copied -ne 'Lasso acceptance') { throw 'Selected text did not reach clipboard on click' }
+} finally {
+    if (!$hostProcess.HasExited) { $hostProcess.Kill() }
+}

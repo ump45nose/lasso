@@ -240,6 +240,7 @@ function FastApiCard({ card, side }: { card: FastApiCardState; side: 'above' | '
 }
 
 export function ActionBar() {
+  const copyOnly = new URLSearchParams(window.location.search).get('copyOnly') === '1';
   const [state, setState] = useState<ActionBarState | null>(null);
   const [layout, setLayout] = useState<ActionBarLayout>({ tip: 'above', menu: 'above' });
   const tipSide = layout.tip;
@@ -278,7 +279,7 @@ export function ActionBar() {
         void controls.start({ opacity: [0, 1], y: [next.tip === 'above' ? 4 : -4, 0], scale: [0.96, 1], transition: spring });
       })
     ];
-    void window.actionBar.getState().then(setState);
+    if (!copyOnly) void window.actionBar.getState().then(setState);
     const observer = new ResizeObserver(() => {
       if (capsule.current) window.actionBar.resize(capsule.current.offsetWidth);
     });
@@ -296,6 +297,7 @@ export function ActionBar() {
     lastSpot.current = spot;
     setSpot(next);
     clearTimeout(tipTimer.current);
+    if (copyOnly) return;
     if (tip) setTip(next);
     else tipTimer.current = setTimeout(() => setTip(next), TIP_DELAY);
   }
@@ -422,17 +424,28 @@ export function ActionBar() {
                   </button>
                 </Fragment>
               ))}
-              <button
-                type="button"
-                className={'sk-wiggle icon-only' + (spot?.id === 'more' ? ' on' : menu ? ' act' : '')}
-                aria-label="更多动作与设置"
-                aria-haspopup="menu"
-                aria-expanded={menu}
-                onPointerEnter={event => enter('more', event)}
-                onClick={() => toggleMenu(!menu)}
-              >
-                <Ellipsis size={17} />
-              </button>
+              {copyOnly ? (
+                <button
+                  type="button"
+                  className={'sk-wiggle' + (spot?.id === 'copy' ? ' on' : '')}
+                  onPointerEnter={event => enter('copy', event)}
+                  onClick={() => void window.actionBar.runItem('copy')}
+                >
+                  <Copy size={17} />复制
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className={'sk-wiggle icon-only' + (spot?.id === 'more' ? ' on' : menu ? ' act' : '')}
+                  aria-label="更多动作与设置"
+                  aria-haspopup="menu"
+                  aria-expanded={menu}
+                  onPointerEnter={event => enter('more', event)}
+                  onClick={() => toggleMenu(!menu)}
+                >
+                  <Ellipsis size={17} />
+                </button>
+              )}
             </motion.span>
           )}
         </AnimatePresence>

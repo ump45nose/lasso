@@ -3,6 +3,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 const done = async () => ({ error: null });
 let checkpoint, copiedText;
 contextBridge.exposeInMainWorld('screenshot', {
+  selectRegion: (editId, crop) => ipcRenderer.send('ui-shots:select-region', editId, crop),
   updateRegion: r => ipcRenderer.invoke('ui-shots:region', r),
   lastRegion: async () => null,
   clearRegion: () => ipcRenderer.invoke('ui-shots:clear-region'),

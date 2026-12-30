@@ -235,7 +235,9 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
     ...(memory.current.rememberToolStyles ? memory.current.perTool[next] : {})
   });
   const settings = state.screenshotSettings ?? screenshotDefaults();
-  const visibleTool = (id: string) => !state.toolbarTools?.length || state.toolbarTools.includes(id);
+  const visibleTool = (id: string) => state.windowsRect
+    ? !['text-select', 'auto-mosaic', 'picker'].includes(id)
+    : !state.toolbarTools?.length || state.toolbarTools.includes(id);
   const shortcuts: EditorShortcutMap & Partial<Record<Tool, string>> = { ...defaultEditorShortcuts(), ...state.editorShortcuts };
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -326,7 +328,9 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
     setIntelligence(null);
     setTranslations([]);
   };
-  const notifyOCR = () => window.screenshot.invalidateOCR({ id: state.editId, revision: version.current });
+  const notifyOCR = () => {
+    if (!state.windowsRect) window.screenshot.invalidateOCR({ id: state.editId, revision: version.current });
+  };
   const invalidate = () => {
     if (!alive.current) return;
     mutating.current = true;
@@ -475,7 +479,7 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
     const notifyReady = () => {
       window.screenshot.ready(state.id, state.editId);
       // First OCR encodes the entire crop. Let the editor paint before starting it.
-      setReadyForOCR(true);
+      if (!state.windowsRect) setReadyForOCR(true);
     };
     if (!region) return notifyReady();
     editorRoot.current?.focus({ preventScroll: true });
@@ -579,6 +583,7 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
       ...(current.rememberToolStyles ? { perTool: { ...current.perTool, [next]: { ...config } } } : { defaultStyle: { ...config } })
     };
     memory.current = value;
+    if (state.windowsRect) return;
     memorySave.current = memorySave.current
       .then(() => window.screenshot.saveAnnotationMemory(value))
       .catch(e => {
@@ -662,7 +667,8 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
     closeMenus();
     try {
       const plainCopy = action === 'copy' && (contentMode ?? settings.exportContentMode) === 'result' && settings.copyMode === 'image' && !settings.cornerRadius && !settings.borderWidth;
-      const result = await window.screenshot.export(await frame(true, action === 'copy', plainCopy), action, format, contentMode, presetId);
+      const flattened = state.windowsRect ? await frame(false, true) : await frame(true, action === 'copy', plainCopy);
+      const result = await window.screenshot.export(flattened, action, format, contentMode, presetId);
       if (result.error) setError(result.error);
     } catch (e) {
       setError((e as Error).message);
@@ -1743,7 +1749,7 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
                   <Download />
                   <span>保存</span>
                 </button>
-                <button
+                {!state.windowsRect && <button
                   type="button"
                   className="ed-caret"
                   aria-label="保存格式与更多导出"
@@ -1756,7 +1762,7 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
                   }}
                 >
                   <ChevronDown />
-                </button>
+                </button>}
               </span>
 
               <AnimatePresence>
@@ -1798,6 +1804,7 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
               </AnimatePresence>
             </div>
 
+            {!state.windowsRect && <>
             <button
               type="button"
               className="ed-tool"
@@ -2058,6 +2065,8 @@ export function Editor({ state, source: given }: { state: ScreenshotState; sourc
                 )}
               </AnimatePresence>
             </div>
+
+            </>}
 
             {/* 标注 ▾: annotation tools stay folded until asked for */}
             <button
