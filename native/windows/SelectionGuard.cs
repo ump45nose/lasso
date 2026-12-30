@@ -6,7 +6,7 @@ using System.Windows.Automation;
 // UI Automation providers can block. Keep their calls out of the Electron loop.
 internal static class SelectionGuard
 {
-    private static string Check(bool readSelection)
+    private static string Check(bool readSelection, string[] excluded)
     {
         var focus = AutomationElement.FocusedElement;
         if (focus == null) return "deny";
@@ -21,6 +21,8 @@ internal static class SelectionGuard
         using (var process = Process.GetProcessById(focus.Current.ProcessId))
         {
             var app = process.ProcessName + ".exe";
+            if (Array.Exists(excluded, name => String.Equals(app, name, StringComparison.OrdinalIgnoreCase)))
+                return "deny";
             object value;
             if (!focus.TryGetCurrentPattern(TextPattern.Pattern, out value)) return "deny";
             foreach (var range in ((TextPattern)value).GetSelection())
@@ -39,7 +41,7 @@ internal static class SelectionGuard
     }
 
     [MTAThread]
-    public static void Main()
+    public static void Main(string[] excluded)
     {
         string line;
         while ((line = Console.ReadLine()) != null)
@@ -47,7 +49,7 @@ internal static class SelectionGuard
             long id;
             var parts = line.Split(' ');
             if (!long.TryParse(parts[0], out id)) continue;
-            try { Console.WriteLine(id + " " + Check(parts.Length == 2 && parts[1] == "selection")); }
+            try { Console.WriteLine(id + " " + Check(parts.Length == 2 && parts[1] == "selection", excluded)); }
             catch (Exception) { Console.WriteLine(id + " deny"); }
         }
     }

@@ -45,6 +45,7 @@ function fixture(t) {
   function spawn(file, args, { windowsHide }) {
     assert.match(file, /app\.asar\.unpacked[\\/]dist[\\/]SelectionGuard\.exe$/);
     assert.equal(windowsHide, true);
+    assert.ok(args.includes('keepass.exe'));
     const child = Object.assign(new EventEmitter(), {
       stdin: new PassThrough(), stdout: new PassThrough(),
       kill() { this.killed = true; this.stdout.end(); }

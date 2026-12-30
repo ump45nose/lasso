@@ -124,7 +124,7 @@ export function createWindowsSelection({ report }: { report: (message: string) =
 
   function startGuard() {
     const executable = join(__dirname.replace(/app\.asar(?=[\\/])/, 'app.asar.unpacked'), 'SelectionGuard.exe');
-    const child = guard = spawn(executable, [], { windowsHide: true });
+    const child = guard = spawn(executable, EXCLUDED, { windowsHide: true });
     const fail = () => {
       if (child !== guard) return;
       stop();
