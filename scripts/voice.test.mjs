@@ -86,7 +86,7 @@ function loadVoiceModule(path) {
   new Function('exports', 'require', 'module', result.outputFiles[0].text)(module.exports, name => name === 'electron' ? electronMock : require(name), module);
   return module.exports;
 }
-const { VoiceSourcesClient, summarizeVoiceReview, transcribeVoiceWav, synthesizeVoiceAudio, generateEnglishPolish, buildApiSystemPrompt } = loadVoiceModule('src/main/voice/clients.ts');
+const { VoiceSourcesClient, callVoiceApiBrain, summarizeVoiceReview, transcribeVoiceWav, synthesizeVoiceAudio, generateEnglishPolish, buildApiSystemPrompt } = loadVoiceModule('src/main/voice/clients.ts');
 const { VoiceStorage } = loadVoiceModule('src/main/voice/storage.ts');
 const { VoiceAssistant } = loadVoiceModule('src/main/voice/coordinator.ts');
 const secretBox = { encrypt: text => Buffer.from(text), decrypt: data => data.toString() };
@@ -1627,4 +1627,407 @@ test('voice session abort interrupts combined timeout signal without direct fall
   setImmediate(() => sessionCtrl.abort(new DOMException('Session cancelled', 'AbortError')));
   await assert.rejects(result, error => error === sessionCtrl.signal.reason);
   assert.deepEqual(calls, ['proxy']);
+});
+
+test('schedule text generation failure falls back to natural TTS broadcast for initial and snooze triggers', async t => {
+  for (const scenario of [
+    { isSnoozeRetry: false, kind: 'wake', expected: '测试者，工作日早安叫醒时间到了，先醒醒神，记得看一下今天的安排哦。', expectedSpoken: '测试者，工作日早安教醒时间到了，先醒醒神，记得看一下今天的安排哦。' },
+    { isSnoozeRetry: false, kind: 'bedtime', expected: '测试者，时间不早了，放下手里的事准备洗漱休息吧。', expectedSpoken: '测试者，时间不早了，放下手里的事准备洗漱休息吧。' },
+    { isSnoozeRetry: false, kind: 'other', expected: '测试者，喝水提醒时间到了，记得处理一下哦。', expectedSpoken: '测试者，喝水提醒时间到了，记得处理一下哦。' },
+    { isSnoozeRetry: true, kind: 'wake', expected: '测试者，还没起来吗？刚才已经叫过你一次啦，快醒醒神应我一声。', expectedSpoken: '测试者，还没起来吗？刚才已经叫过你一次啦，快醒醒神应我一声。' },
+    { isSnoozeRetry: true, kind: 'bedtime', expected: '测试者，刚才已经提醒过你准备休息啦，早点放下手里的事去睡吧。', expectedSpoken: '测试者，刚才已经提醒过你准备休息啦，早点放下手里的事去睡吧。' },
+    { isSnoozeRetry: true, kind: 'other', expected: '测试者，刚才已经提醒过一次「喝水提醒」了，有空的话应我一声哦。', expectedSpoken: '测试者，刚才已经提醒过一次「喝水提醒」了，有空的话应我一声哦。' }
+  ]) {
+    const { assistant, logs, played } = scheduleHarness(t);
+    const cfg = assistant.storage.getConfig();
+    cfg.userName = '测试者';
+    cfg.pronunciationRules = [{ id: 'p1', display: '叫醒', spoken: '教醒', enabled: true }];
+    let rule;
+    if (scenario.kind === 'wake') {
+      rule = cfg.schedules[0];
+    } else if (scenario.kind === 'bedtime') {
+      rule = cfg.schedules[1];
+      rule.sound = { scene: 'bedtime', id: 'rain', durationMinutes: 30, fadeOutSeconds: 60 };
+    } else {
+      rule = { ...cfg.schedules[0], id: 'water-reminder', name: '喝水提醒', sound: undefined, externalGreetingSlot: '' };
+      cfg.schedules.push(rule);
+    }
+    rule.enabled = true;
+    rule.listenAfterSpeak = true;
+    assistant.storage.saveConfig(cfg);
+    assistant.sources.fetchPrewrittenGreeting = async () => null;
+    assistant.geminiWeb.ask = async () => { throw new Error('web timed out'); };
+    assistant.storage.saveConfig({ ...assistant.storage.getConfig(), brains: { ...cfg.brains, api: { ...cfg.brains.api, enabled: false } } });
+    const ttsTexts = [];
+    const emergencyCalls = [];
+    const loops = [];
+    let bedtimeStarted = false;
+    t.mock.method(globalThis, 'fetch', async (_url, init) => {
+      const body = JSON.parse(init.body);
+      ttsTexts.push(body.contents[0].parts[0].text);
+      return fakeAudioResponse();
+    });
+    assistant.hardware.speakEmergencyFallback = async text => { emergencyCalls.push(text); };
+    assistant.runConversationLoop = async opts => { loops.push(opts.scheduleRuleId); return true; };
+    assistant.playBedtime = async () => { bedtimeStarted = true; };
+
+    await assistant.triggerScheduleNow(rule.id, scenario.isSnoozeRetry, triggerTime);
+
+    assert.ok(logs.includes('Schedule text error: web timed out'));
+    assert.ok(!logs.some(line => line.startsWith('Schedule synth error:')));
+    assert.equal(assistant.shellState.lastError, 'web timed out');
+    assert.equal(ttsTexts.length, 1);
+    assert.ok(ttsTexts[0].includes(scenario.expectedSpoken));
+    assert.deepEqual(played, [scenario.expected]);
+    assert.equal(emergencyCalls.length, 0);
+    assert.deepEqual(loops, [rule.id]);
+    assert.equal(assistant.storage.getMemory().recentTurns.at(-1)?.text, scenario.expected);
+    if (scenario.kind === 'bedtime') assert.equal(bedtimeStarted, true);
+  }
+});
+
+test('empty cleaned speech from web or API falls back to built-in TTS instead of say', async t => {
+  for (const mode of ['gemini_web', 'api']) {
+    const { assistant, rule, logs, played } = scheduleHarness(t);
+    const cfg = assistant.storage.getConfig();
+    cfg.userName = '测试者';
+    cfg.schedules[0].brainChannel = mode;
+    cfg.brains.api = { enabled: mode === 'api', baseUrl: 'https://llm.example/v1', model: 'synthetic', fallbackModel: '' };
+    assistant.storage.saveConfig(cfg);
+    assistant.sources.fetchPrewrittenGreeting = async () => null;
+    assistant.geminiWeb.ask = async () => '[轻声]';
+    const ttsTexts = [];
+    const emergencyCalls = [];
+    assistant.hardware.speakEmergencyFallback = async text => { emergencyCalls.push(text); };
+    t.mock.method(globalThis, 'fetch', async (_url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.messages) {
+        return Response.json({ choices: [{ message: { content: '{"spoken_text":"[轻声]"}' } }] });
+      }
+      ttsTexts.push(body.contents[0].parts[0].text);
+      return fakeAudioResponse();
+    });
+
+    await assistant.triggerScheduleNow(rule.id, true, triggerTime);
+
+    assert.ok(logs.some(line => line.startsWith('Schedule text error:')));
+    assert.ok(!logs.some(line => line.startsWith('Schedule synth error:')));
+    assert.equal(ttsTexts.length, 1);
+    assert.equal(emergencyCalls.length, 0);
+    assert.deepEqual(played, ['测试者，还没起来吗？刚才已经叫过你一次啦，快醒醒神应我一声。']);
+  }
+
+  // auto mode falls back from empty web speech to API brain
+  const { assistant, rule, logs, played } = scheduleHarness(t);
+  const cfg = assistant.storage.getConfig();
+  cfg.brains.api = { enabled: true, baseUrl: 'https://llm.example/v1', model: 'synthetic', fallbackModel: '' };
+  assistant.storage.saveConfig(cfg);
+  assistant.sources.fetchPrewrittenGreeting = async () => null;
+  assistant.geminiWeb.ask = async () => '[轻声]';
+  await assistant.triggerScheduleNow(rule.id, false, triggerTime);
+  assert.ok(logs.includes(`Schedule "${rule.name}" Gemini web fallback: Gemini 网页返回内容为空`));
+  assert.deepEqual(played, ['备用问候。']);
+});
+
+test('schedule falls back to emergency say only when TTS synthesis fails', async t => {
+  const { assistant, rule, logs, played } = scheduleHarness(t);
+  const emergencyCalls = [];
+  assistant.hardware.speakEmergencyFallback = async text => { emergencyCalls.push(text); };
+  t.mock.method(globalThis, 'fetch', async () => new Response('tts down', { status: 503 }));
+  let lastErrorSeen = null;
+  assistant.subscribers.add(() => {
+    if (assistant.shellState.lastError) lastErrorSeen = assistant.shellState.lastError;
+  });
+
+  await assistant.triggerScheduleNow(rule.id, false, triggerTime);
+
+  assert.ok(!logs.some(line => line.startsWith('Schedule text error:')));
+  assert.ok(logs.some(line => line.startsWith('Schedule synth error: Gemini 发声失败 (HTTP 503)')));
+  assert.match(lastErrorSeen, /Gemini 发声失败 \(HTTP 503\)/);
+  assert.deepEqual(played, []);
+  assert.equal(emergencyCalls.length, 1);
+  assert.match(emergencyCalls[0], /网络刚刚没连上/);
+  assert.equal(assistant.storage.getMemory().recentTurns.length, 0);
+});
+
+test('schedule cancellation during text generation or TTS never logs errors or triggers fallback say', async t => {
+  for (const phase of ['text', 'synth']) {
+    const { assistant, rule, logs, played } = scheduleHarness(t);
+    assistant.sources.fetchPrewrittenGreeting = async () => null;
+    const emergencyCalls = [];
+    assistant.hardware.speakEmergencyFallback = async text => { emergencyCalls.push(text); };
+    const gate = Promise.withResolvers();
+    if (phase === 'text') {
+      assistant.geminiWeb.ask = async (_p, _c, { signal }) => {
+        gate.resolve(signal);
+        return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+      };
+    } else {
+      t.mock.method(globalThis, 'fetch', async (_url, init) => {
+        gate.resolve(init.signal);
+        return new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason)));
+      });
+    }
+    const trigger = assistant.triggerScheduleNow(rule.id, false, triggerTime);
+    const sig = await gate.promise;
+    assistant.cancelSession();
+    assert.ok(sig.aborted);
+    await trigger;
+    assert.ok(!logs.some(line => /Schedule (text|synth) error/.test(line)));
+    assert.deepEqual(played, []);
+    assert.equal(emergencyCalls.length, 0);
+  }
+});
+
+test('schedule prewarm failure throws without writing fallback cache', async t => {
+  const { assistant, rule, logs } = scheduleHarness(t);
+  assistant.sources.fetchPrewrittenGreeting = async () => null;
+  assistant.geminiWeb.ask = async () => { throw new Error('prewarm web failed'); };
+  const cfg = assistant.storage.getConfig();
+  cfg.brains.api.enabled = false;
+  assistant.storage.saveConfig(cfg);
+
+  await assert.rejects(assistant.prewarmSchedule(rule.id, prewarmTime), /prewarm web failed/);
+  assert.ok(!logs.some(line => line.startsWith('Schedule text error:')));
+  assert.equal(assistant.storage.hasPrewarmed(rule.id, '2026-11-30'), false);
+  assert.deepEqual(readdirSync(assistant.storage.cacheDir).filter(f => f.startsWith('schedule-')), []);
+});
+
+test('snooze retry slims web and API context and converges API timeoutMs', async t => {
+  const { assistant, rule } = scheduleHarness(t);
+  const cfg = assistant.storage.getConfig();
+  cfg.brains.api = { enabled: true, baseUrl: 'https://llm.example/v1', model: 'synthetic', fallbackModel: '' };
+  assistant.storage.saveConfig(cfg);
+  for (let i = 1; i <= 5; i++) {
+    assistant.storage.appendTurn('user', `历史问话${i}`);
+    assistant.storage.appendTurn('assistant', `历史回答${i}`);
+  }
+  assistant.lastExternal = { fetchedAt: '2026-11-30T08:00:00Z', stageSummary: '阶段主线A', latestSummary: '近期复盘内容B' };
+  assistant.lastNews = { fetchedAt: '2026-11-30T08:00:00Z', headlines: ['要闻条目C'] };
+  let prewrittenCalls = 0;
+  assistant.sources.fetchPrewrittenGreeting = async () => { prewrittenCalls += 1; return null; };
+
+  const webPrompts = [];
+  assistant.geminiWeb.ask = async prompt => { webPrompts.push(prompt); return '网页催醒。'; };
+  await assistant.generateScheduleReply(rule, '2026-11-30', triggerTime, true);
+  assert.equal(prewrittenCalls, 0);
+  assert.equal(webPrompts.length, 1);
+  assert.doesNotMatch(webPrompts[0], /近期复盘内容B|要闻条目C/);
+
+  await assistant.generateScheduleReply(rule, '2026-11-30', triggerTime, false);
+  assert.equal(prewrittenCalls, 1);
+  assert.equal(webPrompts.length, 2);
+  assert.match(webPrompts[1], /近期复盘内容B/);
+  assert.match(webPrompts[1], /要闻条目C/);
+
+  const apiRule = { ...rule, brainChannel: 'api' };
+  const apiBodies = [];
+  const timeouts = [];
+  const origSetTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+    if (ms >= 10_000) timeouts.push(ms);
+    return origSetTimeout(fn, ms, ...args);
+  });
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    apiBodies.push(JSON.parse(init.body));
+    return Response.json({ choices: [{ message: { content: '{"spoken_text":"接口回复。"}' } }] });
+  });
+
+  await assistant.generateScheduleReply(apiRule, '2026-11-30', triggerTime, true);
+  await assistant.generateScheduleReply(apiRule, '2026-11-30', triggerTime, false);
+
+  assert.equal(apiBodies.length, 2);
+  const [snoozeBody, normalBody] = apiBodies;
+  assert.doesNotMatch(snoozeBody.messages[0].content, /阶段主线A|近期复盘内容B|要闻条目C/);
+  assert.deepEqual(
+    snoozeBody.messages.slice(1, -1).map(m => m.content),
+    ['历史问话5', '历史回答5']
+  );
+  assert.match(normalBody.messages[0].content, /阶段主线A/);
+  assert.match(normalBody.messages[0].content, /近期复盘内容B/);
+  assert.match(normalBody.messages[0].content, /要闻条目C/);
+  assert.equal(normalBody.messages.slice(1, -1).length, 8);
+  assert.deepEqual(timeouts, [20_000, 45_000]);
+
+  // callVoiceApiBrain respects custom timeoutMs and falls back to 45_000 for invalid/non-positive values
+  const ctx = {
+    config: cfg,
+    language: 'zh',
+    personaMarkdown: '温和',
+    memory: assistant.storage.getMemory(),
+    external: null,
+    news: null,
+    now: triggerTime
+  };
+  for (const invalidTimeout of [0, -50, NaN, Infinity]) {
+    timeouts.length = 0;
+    await callVoiceApiBrain('测试', ctx, 'key', { isSystemTrigger: false, timeoutMs: invalidTimeout });
+    assert.deepEqual(timeouts, [45_000]);
+  }
+  t.mock.method(globalThis, 'fetch', (_url, init) => new Promise((_, reject) => {
+    init.signal.addEventListener('abort', () => reject(init.signal.reason));
+  }));
+  await assert.rejects(
+    callVoiceApiBrain('超时测试', ctx, 'key', { isSystemTrigger: true, timeoutMs: 25 }),
+    { name: 'AbortError' }
+  );
+});
+
+test('prewritten greeting cache reuses same-day text and invalidates across day, source, config, dispose and bound', async t => {
+  const prevShots = globalThis.uiShotsNode;
+  t.after(() => { globalThis.uiShotsNode = prevShots; });
+  globalThis.uiShotsNode = false;
+
+  const { assistant, rule, events, logs } = scheduleHarness(t);
+  const cfg = assistant.storage.getConfig();
+  cfg.sources.external = { enabled: true, kind: 'personal_review', baseUrl: 'https://source.example', usePrewrittenGreetings: true };
+  assistant.storage.saveConfig(cfg);
+
+  let greetingReply = '今日预写问候。';
+  let fetchCount = 0;
+  assistant.sources.fetchPrewrittenGreeting = async (extCfg, _tok, day, slot, signal) => {
+    if (!extCfg.enabled || !extCfg.usePrewrittenGreetings || !extCfg.baseUrl.trim() || !slot.trim()) return null;
+    fetchCount += 1;
+    return typeof greetingReply === 'function' ? greetingReply(day, slot, signal) : greetingReply;
+  };
+
+  // 1. Fresh hit populates cache
+  const r1 = await assistant.generateScheduleReply(rule, '2026-11-30', triggerTime, false, undefined, async () => { events.push('refresh'); });
+  assert.equal(r1.displayText, '今日预写问候。');
+  assert.equal(fetchCount, 1);
+  assert.ok(logs.includes(`Schedule "${rule.name}" using prewritten external greeting`));
+  assert.deepEqual(events, []);
+
+  // 2. Subsequent miss on same day/source reuses cache without refreshSources or web/API
+  greetingReply = null;
+  const r2 = await assistant.generateScheduleReply(rule, '2026-11-30', triggerTime, false, undefined, async () => { events.push('refresh'); });
+  assert.equal(r2.displayText, '今日预写问候。');
+  assert.equal(fetchCount, 2);
+  assert.ok(logs.includes(`Schedule "${rule.name}" reusing cached prewritten external greeting`));
+  assert.deepEqual(events, []);
+
+  // 3. Cross-day misses cache
+  const r3 = await assistant.generateScheduleReply(rule, '2026-12-01', triggerTime, false, undefined, async () => { events.push('refresh'); });
+  assert.equal(r3.displayText, '网页问候。');
+  assert.deepEqual(events, ['refresh', 'web']);
+
+  // 4. Changing slot, baseUrl, or kind misses cache
+  events.length = 0;
+  await assistant.generateScheduleReply({ ...rule, externalGreetingSlot: 'bedtime' }, '2026-11-30', triggerTime, false);
+  assert.deepEqual(events, ['web']);
+
+  events.length = 0;
+  const changedUrlCfg = assistant.storage.getConfig();
+  changedUrlCfg.sources.external.baseUrl = 'https://other.example';
+  assistant.storage.saveConfig(changedUrlCfg);
+  await assistant.generateScheduleReply(rule, '2026-11-30', triggerTime, false);
+  assert.deepEqual(events, ['web']);
+
+  events.length = 0;
+  const changedKindCfg = assistant.storage.getConfig();
+  changedKindCfg.sources.external = { ...cfg.sources.external, kind: 'generic_json' };
+  assistant.storage.saveConfig(changedKindCfg);
+  await assistant.generateScheduleReply(rule, '2026-11-30', triggerTime, false);
+  assert.deepEqual(events, ['web']);
+
+  // Restore original external source config and verify disabling usePrewrittenGreetings / external.enabled skips reuse
+  assistant.storage.saveConfig(cfg);
+  events.length = 0;
+  const noPrewrittenCfg = assistant.storage.getConfig();
+  noPrewrittenCfg.sources.external.usePrewrittenGreetings = false;
+  assistant.storage.saveConfig(noPrewrittenCfg);
+  await assistant.generateScheduleReply(rule, '2026-11-30', triggerTime, false);
+  assert.deepEqual(events, ['web']);
+
+  events.length = 0;
+  const disabledExtCfg = assistant.storage.getConfig();
+  disabledExtCfg.sources.external.enabled = false;
+  disabledExtCfg.sources.external.usePrewrittenGreetings = true;
+  assistant.storage.saveConfig(disabledExtCfg);
+  await assistant.generateScheduleReply(rule, '2026-11-30', triggerTime, false);
+  assert.deepEqual(events, ['web']);
+
+  // 5. Cache size is bounded to 16 entries (oldest evicted)
+  assistant.storage.saveConfig(cfg);
+  greetingReply = (_day, slot) => `问候-${slot}`;
+  for (let i = 1; i <= 18; i++) {
+    await assistant.generateScheduleReply(
+      { ...rule, id: `rule-${i}` },
+      '2026-11-30',
+      triggerTime,
+      false
+    );
+  }
+  assert.equal(assistant.prewrittenTextCache.size, 16);
+  assert.equal(assistant.prewrittenTextCache.has('rule-1:2026-11-30'), false);
+  assert.equal(assistant.prewrittenTextCache.has('rule-2:2026-11-30'), false);
+  assert.equal(assistant.prewrittenTextCache.has('rule-18:2026-11-30'), true);
+
+  // 6. dispose() clears cache
+  assistant.dispose();
+  assert.equal(assistant.prewrittenTextCache.size, 0);
+});
+
+test('mid-flight external source config mutation prevents reusing or caching stale prewritten greeting', async t => {
+  for (const mutation of ['baseUrl', 'kind', 'slot', 'disableExternal', 'disablePrewritten']) {
+    const { assistant, rule, events, logs } = scheduleHarness(t);
+    const cfg = assistant.storage.getConfig();
+    cfg.sources.external = { enabled: true, kind: 'personal_review', baseUrl: 'https://source-a.example', usePrewrittenGreetings: true };
+    assistant.storage.saveConfig(cfg);
+
+    let call = 0;
+    const gate = Promise.withResolvers();
+    assistant.sources.fetchPrewrittenGreeting = async () => {
+      call += 1;
+      if (call === 1) return '来自来源A的旧问候。';
+      return gate.promise;
+    };
+
+    // Populate cache from source A (simulate first prewarm where TTS failed)
+    const first = await assistant.generateScheduleReply(rule, '2026-11-30', triggerTime, false);
+    assert.equal(first.displayText, '来自来源A的旧问候。');
+
+    // Start second prewarm, mutate config while in-flight, then resolve miss
+    const pending = assistant.prewarmSchedule(rule.id, prewarmTime);
+    await new Promise(resolve => setImmediate(resolve));
+    const nextCfg = assistant.storage.getConfig();
+    if (mutation === 'baseUrl') nextCfg.sources.external.baseUrl = 'https://source-b.example';
+    else if (mutation === 'kind') nextCfg.sources.external.kind = 'generic_json';
+    else if (mutation === 'slot') nextCfg.schedules[0].externalGreetingSlot = 'bedtime';
+    else if (mutation === 'disableExternal') nextCfg.sources.external.enabled = false;
+    else if (mutation === 'disablePrewritten') nextCfg.sources.external.usePrewrittenGreetings = false;
+    assistant.storage.saveConfig(nextCfg);
+    gate.resolve(null);
+
+    assert.equal(await pending, true, `mutation=${mutation}`);
+    assert.equal(assistant.findCachedScheduleAudio(rule.id, '2026-11-30')?.reply?.displayText, '网页问候。', `mutation=${mutation}`);
+    assert.ok(events.includes('web'), `mutation=${mutation}`);
+    assert.ok(!logs.some(line => line.includes('reusing cached prewritten')), `mutation=${mutation}`);
+  }
+});
+
+test('gemini_native TTS converges default timeout to 45_000ms and aborts on opts.timeoutMs', async t => {
+  const cfg = voice.defaultVoiceConfig();
+  const secrets = { geminiApiKey: 'synthetic-gemini-key', fishApiKey: '', openaiTtsApiKey: '', colabStudioApiKey: '' };
+  const timeouts = [];
+  const origSetTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+    if (ms >= 10_000) timeouts.push(ms);
+    return origSetTimeout(fn, ms, ...args);
+  });
+  t.mock.method(globalThis, 'fetch', async () => fakeAudioResponse());
+
+  for (const timeoutMs of [undefined, 0, -1, NaN]) {
+    timeouts.length = 0;
+    await synthesizeVoiceAudio('测试超时收敛。', cfg.tts, secrets, { legacySupportDir: testRoot, timeoutMs });
+    assert.deepEqual(timeouts, [45_000]);
+  }
+
+  t.mock.method(globalThis, 'fetch', (_url, init) => new Promise((_, reject) => {
+    init.signal.addEventListener('abort', () => reject(init.signal.reason));
+  }));
+  await assert.rejects(
+    synthesizeVoiceAudio('触发超时。', cfg.tts, secrets, { legacySupportDir: testRoot, timeoutMs: 20 }),
+    { name: 'AbortError' }
+  );
 });
