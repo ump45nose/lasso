@@ -106,6 +106,7 @@ export class VoiceAssistant {
     ctrl: AbortController;
     synthesizing: boolean;
   } | null = null;
+  private prewrittenTextCache = new Map<string, { sourceKey: string; text: string }>();
   private waking: { id: string; dayKey: string; output: string } | null = null;
   private soundError: string | null = null;
   private sound: {
@@ -223,6 +224,7 @@ export class VoiceAssistant {
     this.disposed = true;
     this.prewarmInFlight?.ctrl.abort();
     this.prewarmInFlight = null;
+    this.prewrittenTextCache.clear();
     this.capsuleIdle.dispose();
     if (this.schedulerTimer) {
       clearInterval(this.schedulerTimer);
@@ -1583,6 +1585,41 @@ export class VoiceAssistant {
     return run;
   }
 
+  private setPrewrittenTextCache(cacheKey: string, sourceKey: string, text: string): void {
+    if (this.prewrittenTextCache.has(cacheKey)) this.prewrittenTextCache.delete(cacheKey);
+    this.prewrittenTextCache.set(cacheKey, { sourceKey, text });
+    while (this.prewrittenTextCache.size > 16) {
+      const oldestKey = this.prewrittenTextCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.prewrittenTextCache.delete(oldestKey);
+    }
+  }
+
+  private buildScheduleReply(text: string, rules: VoiceConfig['pronunciationRules']): VoiceBrainReply {
+    return {
+      spokenText: applyPronunciationForSpeech(text, rules),
+      displayText: applyPronunciationForDisplay(text, rules),
+      intent: 'continue'
+    };
+  }
+
+  private buildScheduleFallbackReply(rule: VoiceScheduleRule, cfg: VoiceConfig, isSnoozeRetry: boolean): VoiceBrainReply {
+    const isWake = rule.sound?.scene === 'wake' || rule.id === 'morning-wakeup';
+    const isBedtime = rule.sound?.scene === 'bedtime' || rule.id === 'bedtime-reminder';
+    const text = isSnoozeRetry
+      ? (isWake
+          ? `${cfg.userName}，还没起来吗？刚才已经叫过你一次啦，快醒醒神应我一声。`
+          : isBedtime
+            ? `${cfg.userName}，刚才已经提醒过你准备休息啦，早点放下手里的事去睡吧。`
+            : `${cfg.userName}，刚才已经提醒过一次「${rule.name}」了，有空的话应我一声哦。`)
+      : (isWake
+          ? `${cfg.userName}，${rule.name}时间到了，先醒醒神，记得看一下今天的安排哦。`
+          : isBedtime
+            ? `${cfg.userName}，时间不早了，放下手里的事准备洗漱休息吧。`
+            : `${cfg.userName}，${rule.name}时间到了，记得处理一下哦。`);
+    return this.buildScheduleReply(text, cfg.pronunciationRules);
+  }
+
   private async generateScheduleReply(
     rule: VoiceScheduleRule,
     dayKey: string,
@@ -1592,27 +1629,58 @@ export class VoiceAssistant {
     refreshSources?: () => Promise<unknown>
   ): Promise<VoiceBrainReply> {
     signal?.throwIfAborted();
-    const cfg = this.storage.getConfig();
-    if (!isSnoozeRetry && rule.externalGreetingSlot.trim()) {
+    let cfg = this.storage.getConfig();
+    const slot = rule.externalGreetingSlot.trim();
+    const ext = cfg.sources.external;
+    const storedSlotBefore = cfg.schedules.find(s => s.id === rule.id)?.externalGreetingSlot.trim();
+    const canUsePrewrittenCache = Boolean(!isSnoozeRetry && slot && ext.enabled && ext.usePrewrittenGreetings && ext.baseUrl.trim());
+    const cacheKey = `${rule.id}:${dayKey}`;
+    const sourceKey = `${ext.kind}\0${ext.baseUrl.trim()}\0${slot}`;
+    if (!isSnoozeRetry && slot) {
       const prewritten = await this.sources.fetchPrewrittenGreeting(
-        cfg.sources.external,
+        ext,
         this.storage.getSecret('externalSourceToken'),
         dayKey,
-        rule.externalGreetingSlot.trim(),
+        slot,
         signal
       );
       signal?.throwIfAborted();
+      cfg = this.storage.getConfig();
+      const latestExt = cfg.sources.external;
+      const storedSlotAfter = cfg.schedules.find(s => s.id === rule.id)?.externalGreetingSlot.trim();
+      const slotChangedInConfig = storedSlotAfter !== storedSlotBefore;
+      const latestCanUse = Boolean(
+        !slotChangedInConfig &&
+        latestExt.enabled &&
+        latestExt.usePrewrittenGreetings &&
+        latestExt.baseUrl.trim()
+      );
+      const latestSourceKey = `${latestExt.kind}\0${latestExt.baseUrl.trim()}\0${slot}`;
+      const cacheStillValid = canUsePrewrittenCache && latestCanUse && latestSourceKey === sourceKey;
       if (prewritten) {
-        this.storage.log(`Schedule "${rule.name}" using prewritten external greeting`);
-        return {
-          spokenText: applyPronunciationForSpeech(prewritten, cfg.pronunciationRules),
-          displayText: applyPronunciationForDisplay(prewritten, cfg.pronunciationRules),
-          intent: 'continue'
-        };
+        if (!canUsePrewrittenCache || cacheStillValid) {
+          const reply = this.buildScheduleReply(prewritten, cfg.pronunciationRules);
+          if (stripSpeechArtifacts(reply.spokenText)) {
+            if (cacheStillValid) {
+              this.setPrewrittenTextCache(cacheKey, sourceKey, prewritten);
+            }
+            this.storage.log(`Schedule "${rule.name}" using prewritten external greeting`);
+            return reply;
+          }
+        }
+      } else if (cacheStillValid) {
+        const cachedGreeting = this.prewrittenTextCache.get(cacheKey);
+        if (cachedGreeting && cachedGreeting.sourceKey === sourceKey) {
+          const reply = this.buildScheduleReply(cachedGreeting.text, cfg.pronunciationRules);
+          if (stripSpeechArtifacts(reply.spokenText)) {
+            this.storage.log(`Schedule "${rule.name}" reusing cached prewritten external greeting`);
+            return reply;
+          }
+        }
       }
     }
 
-    if (refreshSources) await refreshSources();
+    if (!isSnoozeRetry && refreshSources) await refreshSources();
     signal?.throwIfAborted();
     const basePrompt = renderVoiceTemplate(rule.promptTemplate, {
       time: formatChineseDateTime(now),
@@ -1631,16 +1699,16 @@ export class VoiceAssistant {
           `[桌面语音播报 · ${formatChineseDateTime(now)}] 请直接输出纯中文自然口语台词（不要加解释、Markdown、编号或括号动作）：`,
           prompt
         ];
-        if (this.lastExternal?.latestSummary?.trim()) extra.push(`近期复盘与待办参考：\n${this.lastExternal.latestSummary.slice(0, 1800)}`);
-        if (rule.includeNews && this.lastNews?.headlines?.length) extra.push(`今日要闻参考：\n${this.lastNews.headlines.slice(0, 6).join('\n')}`);
+        if (!isSnoozeRetry && this.lastExternal?.latestSummary?.trim()) extra.push(`近期复盘与待办参考：\n${this.lastExternal.latestSummary.slice(0, 1800)}`);
+        if (!isSnoozeRetry && rule.includeNews && this.lastNews?.headlines?.length) extra.push(`今日要闻参考：\n${this.lastNews.headlines.slice(0, 6).join('\n')}`);
         const raw = await this.geminiWeb.ask(extra.join('\n\n'), cfg.brains.geminiWeb, { freshSession: true, signal });
         signal?.throwIfAborted();
         const cleaned = stripSpeechArtifacts(raw);
-        return {
-          spokenText: applyPronunciationForSpeech(cleaned, cfg.pronunciationRules),
-          displayText: applyPronunciationForDisplay(cleaned, cfg.pronunciationRules),
-          intent: 'continue'
-        };
+        const reply = this.buildScheduleReply(cleaned, cfg.pronunciationRules);
+        if (!stripSpeechArtifacts(reply.spokenText)) {
+          throw new Error('Gemini 网页返回内容为空');
+        }
+        return reply;
       } catch (err) {
         signal?.throwIfAborted();
         const canFallback = rule.brainChannel === 'auto' && cfg.brains.api.enabled && Boolean(this.storage.getSecret('llmApiKey').trim());
@@ -1649,20 +1717,25 @@ export class VoiceAssistant {
       }
     }
 
-    return callVoiceApiBrain(
+    const memory = this.storage.getMemory();
+    const reply = await callVoiceApiBrain(
       prompt,
       {
         config: cfg,
         language: 'zh',
         personaMarkdown: this.storage.getPersonaMarkdown(),
-        memory: this.storage.getMemory(),
-        external: this.lastExternal,
-        news: rule.includeNews ? this.lastNews : null,
+        memory: isSnoozeRetry ? { ...memory, recentTurns: memory.recentTurns.slice(-2) } : memory,
+        external: isSnoozeRetry ? null : this.lastExternal,
+        news: isSnoozeRetry ? null : (rule.includeNews ? this.lastNews : null),
         now
       },
       this.storage.getSecret('llmApiKey'),
-      { isSystemTrigger: true, signal }
+      { isSystemTrigger: true, signal, ...(isSnoozeRetry ? { timeoutMs: 20_000 } : {}) }
     );
+    if (!stripSpeechArtifacts(reply.spokenText)) {
+      throw new Error('模型接口返回内容为空');
+    }
+    return reply;
   }
 
   async triggerScheduleNow(ruleId: string, isSnoozeRetry = false, now = new Date()): Promise<void> {
@@ -1753,7 +1826,15 @@ export class VoiceAssistant {
           openingReply = await this.generateScheduleReply(rule, dayKey, now, isSnoozeRetry, ctrl.signal, async () => {
             if (!this.lastExternal || (rule.includeNews && !this.lastNews)) await this.refreshSources(ctrl.signal);
           });
+        } catch (err) {
           if (ctrl.signal.aborted) return;
+          const msg = err instanceof Error ? err.message : String(err);
+          this.storage.log(`Schedule text error: ${msg}`);
+          this.updateShell({ lastError: msg });
+          openingReply = this.buildScheduleFallbackReply(rule, cfg, isSnoozeRetry);
+        }
+        if (ctrl.signal.aborted) return;
+        try {
           openingAudio = await synthesizeVoiceAudio(openingReply.spokenText, cfg.tts, this.getTTSSecrets(), {
             proxyUrl: cfg.proxyUrl,
             legacySupportDir: this.storage.legacySupportDir,

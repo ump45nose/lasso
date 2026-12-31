@@ -33,6 +33,10 @@ const execFileAsync = promisify(execFile);
 const VOICE_NET_PARTITION = 'persist:lasso-voice-net';
 let configuredProxy = '';
 
+function resolveTimeoutMs(timeoutMs: number | undefined, fallbackMs = 45_000): number {
+  return typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : fallbackMs;
+}
+
 async function fetchWithOptionalProxy(
   url: string,
   init: RequestInit,
@@ -114,7 +118,7 @@ export async function callVoiceApiBrain(
   userMessage: string,
   ctx: VoicePromptContext,
   apiKey: string,
-  opts: { isSystemTrigger: boolean; imagePath?: string; signal?: AbortSignal; onDelta?: (delta: string) => void }
+  opts: { isSystemTrigger: boolean; imagePath?: string; signal?: AbortSignal; onDelta?: (delta: string) => void; timeoutMs?: number }
 ): Promise<VoiceBrainReply> {
   opts.signal?.throwIfAborted();
   const api = ctx.config.brains.api;
@@ -142,13 +146,14 @@ export async function callVoiceApiBrain(
 
   const models = [api.model, api.fallbackModel].filter((m, i, arr) => m.trim() && arr.indexOf(m) === i);
   const endpoint = `${api.baseUrl.replace(/\/+$/, '')}/chat/completions`;
+  const timeoutMs = resolveTimeoutMs(opts.timeoutMs);
   let lastErr: unknown;
   let emitted = false;
 
   for (const model of models) {
     opts.signal?.throwIfAborted();
     const timeoutCtrl = new AbortController();
-    const timer = setTimeout(() => timeoutCtrl.abort(), 45_000);
+    const timer = setTimeout(() => timeoutCtrl.abort(), timeoutMs);
     const sig = opts.signal ? AbortSignal.any([opts.signal, timeoutCtrl.signal]) : timeoutCtrl.signal;
     try {
       const res = await fetch(endpoint, {
@@ -348,7 +353,7 @@ export async function synthesizeVoiceAudio(
   spokenText: string,
   ttsConfig: VoiceConfig['tts'],
   secrets: { geminiApiKey: string; fishApiKey: string; openaiTtsApiKey: string; colabStudioApiKey: string },
-  opts: { presetId?: string; proxyUrl?: string; legacySupportDir: string; language?: VoiceLanguage; signal?: AbortSignal }
+  opts: { presetId?: string; proxyUrl?: string; legacySupportDir: string; language?: VoiceLanguage; signal?: AbortSignal; timeoutMs?: number }
 ): Promise<SynthesizedVoiceAudio> {
   opts.signal?.throwIfAborted();
   const cleanText = stripSpeechArtifacts(spokenText);
@@ -364,8 +369,9 @@ export async function synthesizeVoiceAudio(
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(secrets.geminiApiKey.trim())}`;
     const style = opts.language === 'en' ? ttsConfig.englishStyleInstruction : ttsConfig.styleInstruction;
     const prompt = style?.trim() ? `[${style.trim()}] ${cleanText}` : cleanText;
+    const timeoutMs = resolveTimeoutMs(opts.timeoutMs);
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 75_000);
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     const signal = opts.signal ? AbortSignal.any([opts.signal, ctrl.signal]) : ctrl.signal;
     try {
       const res = await fetchWithOptionalProxy(
