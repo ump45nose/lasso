@@ -1,7 +1,7 @@
 import { session } from 'electron';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -22,6 +22,7 @@ import {
   type VoiceBrainReply,
   type VoiceConfig,
   type VoiceExternalSnapshot,
+  type VoiceHolidayCalendar,
   type VoiceMemory,
   type VoiceNewsSnapshot,
   type VoicePreset
@@ -454,15 +455,39 @@ export async function synthesizeVoiceAudio(
   return { buffer: Buffer.from(await res.arrayBuffer()), mimeType: 'audio/mpeg', extension: 'mp3' };
 }
 
+const DEFAULT_HOLIDAY_TTL_MS = 7 * 24 * 3600 * 1000;
+const HOLIDAY_CN_BASE_URL = 'https://raw.githubusercontent.com/NateScarlet/holiday-cn/master';
+
+function isValidHolidayDay(item: unknown): item is { date: string; isOffDay: boolean } {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+  const rec = item as Record<string, unknown>;
+  if (typeof rec.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(rec.date)) return false;
+  if (typeof rec.isOffDay !== 'boolean') return false;
+  const parsed = new Date(`${rec.date}T12:00:00Z`);
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === rec.date;
+}
+
+function parseHolidayYearJson(raw: unknown, expectedYear: number): Array<{ date: string; isOffDay: boolean }> | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const data = raw as { year?: unknown; days?: unknown };
+  if (data.year !== expectedYear || !Array.isArray(data.days) || data.days.length === 0) return null;
+  if (!data.days.every(isValidHolidayDay)) return null;
+  return data.days;
+}
+
 export class VoiceSourcesClient {
+  readonly holidaysDir: string;
   private readonly newsCachePath: string;
   private readonly extCachePath: string;
   private newsRefreshSeq = 0;
   private newsRefreshApplied = 0;
   private extRefreshSeq = 0;
   private extRefreshApplied = 0;
+  private holidayYearSeq = new Map<number, number>();
+  private holidayYearApplied = new Map<number, number>();
 
   constructor(cacheDir: string) {
+    this.holidaysDir = join(cacheDir, 'holidays');
     this.newsCachePath = join(cacheDir, 'news-snapshot.json');
     this.extCachePath = join(cacheDir, 'external-snapshot.json');
   }
@@ -553,6 +578,111 @@ export class VoiceSourcesClient {
   getCachedExternal(): VoiceExternalSnapshot | null {
     if (!existsSync(this.extCachePath)) return null;
     try { return JSON.parse(readFileSync(this.extCachePath, 'utf8')) as VoiceExternalSnapshot; } catch { return null; }
+  }
+
+  private readCachedHolidayYear(year: number): Array<{ date: string; isOffDay: boolean }> | null {
+    const filePath = join(this.holidaysDir, `${year}.json`);
+    if (!existsSync(filePath)) return null;
+    try {
+      return parseHolidayYearJson(JSON.parse(readFileSync(filePath, 'utf8')), year);
+    } catch {
+      return null;
+    }
+  }
+
+  getCachedHolidayCalendar(referenceDate = new Date()): VoiceHolidayCalendar {
+    const refYear = referenceDate.getFullYear();
+    const years: number[] = [];
+    const overrides: Record<string, boolean> = {};
+    for (const year of [refYear - 1, refYear, refYear + 1]) {
+      const days = this.readCachedHolidayYear(year);
+      if (!days) continue;
+      years.push(year);
+      for (const day of days) {
+        overrides[day.date] = day.isOffDay;
+      }
+    }
+    return { years, overrides };
+  }
+
+  private holidayTargetYears(referenceDate: Date): number[] {
+    const refYear = referenceDate.getFullYear();
+    const month = referenceDate.getMonth();
+    const targetYears = [refYear];
+    if (month === 11) targetYears.push(refYear + 1);
+    if (month === 0) targetYears.push(refYear - 1);
+    return targetYears;
+  }
+
+  needsHolidayRefresh(referenceDate = new Date(), ttlMs = DEFAULT_HOLIDAY_TTL_MS): boolean {
+    if (isIsolatedShotsEnv()) return false;
+    const effectiveTtl = typeof ttlMs === 'number' && Number.isFinite(ttlMs) && ttlMs >= 0 ? ttlMs : DEFAULT_HOLIDAY_TTL_MS;
+    for (const year of this.holidayTargetYears(referenceDate)) {
+      const filePath = join(this.holidaysDir, `${year}.json`);
+      if (!existsSync(filePath)) return true;
+      try {
+        const ageMs = Date.now() - statSync(filePath).mtimeMs;
+        if (ageMs >= effectiveTtl || !this.readCachedHolidayYear(year)) return true;
+      } catch {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async refreshHolidays(
+    referenceDate = new Date(),
+    proxyUrl?: string,
+    signal?: AbortSignal,
+    opts?: { force?: boolean; ttlMs?: number; baseUrl?: string }
+  ): Promise<VoiceHolidayCalendar> {
+    signal?.throwIfAborted();
+    if (isIsolatedShotsEnv()) return this.getCachedHolidayCalendar(referenceDate);
+
+    const targetYears = this.holidayTargetYears(referenceDate);
+    const ttlMs = typeof opts?.ttlMs === 'number' && Number.isFinite(opts.ttlMs) && opts.ttlMs >= 0 ? opts.ttlMs : DEFAULT_HOLIDAY_TTL_MS;
+    const baseUrl = (opts?.baseUrl ?? HOLIDAY_CN_BASE_URL).replace(/\/+$/, '');
+
+    await Promise.all(
+      targetYears.map(async year => {
+        const filePath = join(this.holidaysDir, `${year}.json`);
+        if (!opts?.force && existsSync(filePath)) {
+          try {
+            const ageMs = Date.now() - statSync(filePath).mtimeMs;
+            if (ageMs < ttlMs && this.readCachedHolidayYear(year)) return;
+          } catch {
+            // Re-fetch if stat fails.
+          }
+        }
+        const seq = (this.holidayYearSeq.get(year) ?? 0) + 1;
+        this.holidayYearSeq.set(year, seq);
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 15_000);
+        try {
+          const res = await fetchWithOptionalProxy(
+            `${baseUrl}/${year}.json`,
+            { headers: { 'User-Agent': 'Mozilla/5.0 LassoVoice/1.0' }, signal: signal ? AbortSignal.any([signal, ctrl.signal]) : ctrl.signal },
+            proxyUrl
+          );
+          if (!res.ok) return;
+          const json = await res.json();
+          const days = parseHolidayYearJson(json, year);
+          if (!days) return;
+          signal?.throwIfAborted();
+          if (seq < (this.holidayYearApplied.get(year) ?? 0)) return;
+          this.holidayYearApplied.set(year, seq);
+          mkdirSync(this.holidaysDir, { recursive: true });
+          writeFileAtomic(filePath, JSON.stringify(json, null, 2) + '\n');
+        } catch {
+          signal?.throwIfAborted();
+        } finally {
+          clearTimeout(timer);
+        }
+      })
+    );
+
+    signal?.throwIfAborted();
+    return this.getCachedHolidayCalendar(referenceDate);
   }
 
   async refreshNews(cfg: VoiceConfig['sources'], proxyUrl: string, signal?: AbortSignal): Promise<VoiceNewsSnapshot> {

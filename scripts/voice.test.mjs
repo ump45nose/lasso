@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test, { after } from 'node:test';
-import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -9,6 +9,7 @@ import esbuild from 'esbuild';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
+const realFetch = globalThis.fetch;
 const built = esbuild.buildSync({
   entryPoints: ['src/shared/voice.ts'],
   bundle: true,
@@ -266,6 +267,11 @@ async function fakeHttp(t, handler) {
         res.writeHead(200, { 'Content-Type': 'text/event-stream' });
         await result.stream(res);
         res.end();
+        return;
+      }
+      if (result?.raw !== undefined) {
+        res.writeHead(result?.status ?? 200, { 'Content-Type': 'application/json' });
+        res.end(result.raw);
         return;
       }
       res.writeHead(result?.status ?? 200, { 'Content-Type': 'application/json' });
@@ -2030,4 +2036,323 @@ test('gemini_native TTS converges default timeout to 45_000ms and aborts on opts
     synthesizeVoiceAudio('触发超时。', cfg.tts, secrets, { legacySupportDir: testRoot, timeoutMs: 20 }),
     { name: 'AbortError' }
   );
+});
+
+const SAMPLE_2027_HOLIDAYS = {
+  year: 2027,
+  days: [
+    { name: '元旦', date: '2027-01-01', isOffDay: true },
+    { name: '元旦', date: '2027-01-02', isOffDay: true },
+    { name: '元旦', date: '2027-01-03', isOffDay: true },
+    { name: '春节', date: '2027-01-31', isOffDay: false },
+    { name: '跨年测试', date: '2026-12-31', isOffDay: true }
+  ]
+};
+
+test('normalizeVoiceConfig normalizes calendarMode while keeping legacy schedules compatible', () => {
+  const cfg = voice.defaultVoiceConfig();
+  cfg.schedules[0].calendarMode = 'cn_workday';
+  cfg.schedules[1].calendarMode = 'invalid_mode';
+  const normalized = voice.normalizeVoiceConfig(cfg);
+  assert.equal(normalized.schedules[0].calendarMode, 'cn_workday');
+  assert.equal(normalized.schedules[1].calendarMode, 'weekdays');
+  assert.equal('calendarMode' in normalized.schedules[2], false);
+});
+
+test('China holiday calendar helpers handle statutory holidays, makeup workdays, cross-year overrides and offline fallback', () => {
+  const calendar = {
+    years: [2027],
+    overrides: {
+      '2027-01-01': true,
+      '2027-01-02': true,
+      '2027-01-03': true,
+      '2027-01-31': false,
+      '2026-12-31': true
+    }
+  };
+  // 2027-01-01 (Fri, statutory offday), 2027-01-02 (Sat, offday), 2027-01-31 (Sun, makeup workday)
+  assert.equal(voice.isChinaOffDay(new Date(2027, 0, 1, 8, 20), calendar), true);
+  assert.equal(voice.isChinaOffDay(new Date(2027, 0, 2, 8, 20), calendar), true);
+  assert.equal(voice.isChinaOffDay(new Date(2027, 0, 31, 8, 20), calendar), false);
+  // Ordinary weekday (2027-01-04 Mon) and ordinary weekend (2027-01-09 Sat)
+  assert.equal(voice.isChinaOffDay(new Date(2027, 0, 4, 8, 20), calendar), false);
+  assert.equal(voice.isChinaOffDay(new Date(2027, 0, 9, 8, 20), calendar), true);
+  // Cross-year adjacent override works even when 2026 is not in years
+  assert.equal(voice.isChinaOffDay(new Date(2026, 11, 31, 8, 20), calendar), true);
+  // Missing year returns null
+  assert.equal(voice.isChinaOffDay(new Date(2028, 0, 2, 8, 20), calendar), null);
+  assert.equal(voice.isChinaOffDay(new Date(2027, 0, 1, 8, 20), null), null);
+
+  const workdayRule = { daysOfWeek: [1, 2, 3, 4, 5], calendarMode: 'cn_workday' };
+  const offdayRule = { daysOfWeek: [0, 6], calendarMode: 'cn_offday' };
+  const weekdayRule = { daysOfWeek: [1, 2, 3, 4, 5], calendarMode: 'weekdays' };
+
+  assert.equal(voice.matchesVoiceScheduleDay(workdayRule, new Date(2027, 0, 1), calendar), false);
+  assert.equal(voice.matchesVoiceScheduleDay(offdayRule, new Date(2027, 0, 1), calendar), true);
+  assert.equal(voice.matchesVoiceScheduleDay(weekdayRule, new Date(2027, 0, 1), calendar), true);
+
+  assert.equal(voice.matchesVoiceScheduleDay(workdayRule, new Date(2027, 0, 31), calendar), true);
+  assert.equal(voice.matchesVoiceScheduleDay(offdayRule, new Date(2027, 0, 31), calendar), false);
+  assert.equal(voice.matchesVoiceScheduleDay(weekdayRule, new Date(2027, 0, 31), calendar), false);
+
+  // Offline fallback when calendar is missing: respects daysOfWeek, or defaults to Mon-Fri / Sat-Sun if empty
+  assert.equal(voice.matchesVoiceScheduleDay(workdayRule, new Date(2027, 0, 1), null), true);
+  assert.equal(voice.matchesVoiceScheduleDay(offdayRule, new Date(2027, 0, 1), null), false);
+  assert.equal(voice.matchesVoiceScheduleDay({ daysOfWeek: [], calendarMode: 'cn_workday' }, new Date(2027, 0, 4), null), true);
+  assert.equal(voice.matchesVoiceScheduleDay({ daysOfWeek: [], calendarMode: 'cn_workday' }, new Date(2027, 0, 9), null), false);
+  assert.equal(voice.matchesVoiceScheduleDay({ daysOfWeek: [], calendarMode: 'cn_offday' }, new Date(2027, 0, 9), null), true);
+  assert.equal(voice.matchesVoiceScheduleDay({ daysOfWeek: [1], calendarMode: 'cn_offday' }, new Date(2027, 0, 4), null), true);
+
+  // evaluateDueWakeSound & evaluateDueVoiceSchedules pass calendar through
+  const base = voice.defaultVoiceConfig().schedules[0];
+  const offWakeRule = {
+    ...base,
+    id: 'offday-wakeup',
+    enabled: true,
+    calendarMode: 'cn_offday',
+    daysOfWeek: [0, 6],
+    hour: 9,
+    minute: 30,
+    prewarmMinutes: 5,
+    sound: { scene: 'wake', id: 'birds', leadMinutes: 10, volume: 40, fadeInSeconds: 600, fadeOutSeconds: 5 }
+  };
+  const workWakeRule = {
+    ...base,
+    id: 'morning-wakeup',
+    enabled: true,
+    calendarMode: 'cn_workday',
+    daysOfWeek: [1, 2, 3, 4, 5],
+    hour: 8,
+    minute: 20,
+    prewarmMinutes: 5
+  };
+
+  assert.equal(voice.evaluateDueVoiceSchedules([workWakeRule], new Date(2027, 0, 1, 8, 20), () => false, () => false, calendar), null);
+  assert.equal(voice.evaluateDueVoiceSchedules([workWakeRule], new Date(2027, 0, 31, 8, 20), () => false, () => false, calendar)?.action, 'trigger');
+  assert.equal(voice.evaluateDueWakeSound([offWakeRule], new Date(2027, 0, 1, 9, 22), () => false, calendar)?.rule.id, 'offday-wakeup');
+  assert.equal(voice.evaluateDueWakeSound([offWakeRule], new Date(2027, 0, 31, 9, 22), () => false, calendar), null);
+});
+
+test('VoiceSourcesClient.refreshHolidays writes valid cache, enforces TTL, and blocks malformed JSON without overwriting good cache', async t => {
+  const previous = globalThis.uiShotsNode;
+  const prevFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.uiShotsNode = previous;
+    globalThis.fetch = prevFetch;
+  });
+  globalThis.uiShotsNode = false;
+  globalThis.fetch = realFetch;
+
+  const cacheDir = mkdtempSync(join(testRoot, 'holidays-client-'));
+  const client = new VoiceSourcesClient(cacheDir);
+
+  let mode = 'valid';
+  const server = await fakeHttp(t, req => {
+    if (mode === 'valid') {
+      if (req.url.pathname === '/2027.json') return { body: SAMPLE_2027_HOLIDAYS };
+      if (req.url.pathname === '/2026.json') return { body: { year: 2026, days: [{ name: '元旦', date: '2026-01-01', isOffDay: true }] } };
+      return { status: 404 };
+    }
+    if (mode === 'bad_schema') return { body: { year: 2027, days: [{ date: 'not-a-date', isOffDay: 'yes' }] } };
+    if (mode === 'wrong_year') return { body: { year: 2025, days: [{ date: '2027-01-01', isOffDay: true }] } };
+    if (mode === 'broken_json') return { raw: '{corrupted json' };
+    return { status: 500 };
+  });
+
+  const jan2027 = new Date(2027, 0, 1);
+  // 1. Valid fetch writes 2027.json and 2026.json (January includes previous year)
+  const cal1 = await client.refreshHolidays(jan2027, '', undefined, { baseUrl: server.baseUrl });
+  assert.deepEqual(cal1.years, [2026, 2027]);
+  assert.equal(cal1.overrides['2027-01-01'], true);
+  assert.equal(cal1.overrides['2027-01-31'], false);
+  assert.equal(cal1.overrides['2026-01-01'], true);
+  assert.equal(server.requests.length, 2);
+
+  // 2. Within TTL: skips network requests completely
+  const cal2 = await client.refreshHolidays(jan2027, '', undefined, { baseUrl: server.baseUrl });
+  assert.deepEqual(cal2.years, [2026, 2027]);
+  assert.equal(server.requests.length, 2);
+
+  // 3. Expired mtime triggers refresh; bad schema / wrong year / broken JSON / 500 never overwrite valid cache
+  const oldTime = new Date(Date.now() - 8 * 24 * 3600 * 1000);
+  utimesSync(join(client.holidaysDir, '2027.json'), oldTime, oldTime);
+  for (const nextMode of ['bad_schema', 'wrong_year', 'broken_json', 'server_error']) {
+    mode = nextMode;
+    const cal = await client.refreshHolidays(jan2027, '', undefined, { baseUrl: server.baseUrl });
+    assert.ok(cal.years.includes(2027), `mode=${nextMode} must retain cached 2027`);
+    assert.equal(cal.overrides['2027-01-01'], true);
+    assert.equal(cal.overrides['2027-01-31'], false);
+  }
+  assert.ok(server.requests.length > 2);
+
+  // 4. Corrupted disk cache file is ignored silently without throwing
+  writeFileSync(join(client.holidaysDir, '2028.json'), '{not valid json');
+  const calCorrupt = client.getCachedHolidayCalendar(new Date(2027, 6, 1));
+  assert.deepEqual(calCorrupt.years, [2026, 2027]);
+
+  // 5. December refreshes current + next year, single-year failure never blocks the other year
+  mode = 'valid';
+  const decServer = await fakeHttp(t, req => {
+    if (req.url.pathname === '/2027.json') return { status: 503 };
+    if (req.url.pathname === '/2028.json') return { body: { year: 2028, days: [{ date: '2028-01-01', isOffDay: true }] } };
+    return { status: 404 };
+  });
+  const decClient = new VoiceSourcesClient(mkdtempSync(join(testRoot, 'holidays-dec-')));
+  const decCal = await decClient.refreshHolidays(new Date(2027, 11, 15), '', undefined, { baseUrl: decServer.baseUrl });
+  assert.deepEqual(decCal.years, [2028]);
+  assert.equal(decCal.overrides['2028-01-01'], true);
+});
+
+test('VoiceAssistant.runScheduleTick switches between cn_workday and cn_offday on 2027 New Year and makeup Sunday', async t => {
+  const { assistant, events, played } = scheduleHarness(t);
+  mkdirSync(assistant.sources.holidaysDir, { recursive: true });
+  writeFileSync(join(assistant.sources.holidaysDir, '2027.json'), JSON.stringify(SAMPLE_2027_HOLIDAYS));
+  assistant.holidayCalendar = assistant.sources.getCachedHolidayCalendar(new Date(2027, 0, 1));
+
+  const wakeCalls = [];
+  assistant.playSound = async (ruleId, scene, choice) => {
+    wakeCalls.push({ ruleId, scene, id: choice.id });
+    return true;
+  };
+
+  const cfg = assistant.storage.getConfig();
+  cfg.schedules[0] = {
+    ...cfg.schedules[0],
+    enabled: true,
+    calendarMode: 'cn_workday',
+    daysOfWeek: [1, 2, 3, 4, 5],
+    hour: 8,
+    minute: 20,
+    prewarmMinutes: 5,
+    listenAfterSpeak: false,
+    sound: undefined
+  };
+  cfg.schedules.push({
+    ...cfg.schedules[0],
+    id: 'offday-wakeup',
+    name: '节假日叫醒',
+    enabled: true,
+    calendarMode: 'cn_offday',
+    daysOfWeek: [0, 6],
+    hour: 9,
+    minute: 30,
+    prewarmMinutes: 5,
+    listenAfterSpeak: false,
+    sound: { scene: 'wake', id: 'birds', volume: 40, leadMinutes: 10, fadeInSeconds: 600, fadeOutSeconds: 5 }
+  });
+  assistant.storage.saveConfig(cfg);
+
+  // 2027-01-01 (Friday, New Year holiday): cn_workday skipped at 08:20; cn_offday prewarms + wakes at 09:25 and triggers at 09:30
+  await assistant.tickSchedule(new Date(2027, 0, 1, 8, 20));
+  assert.deepEqual(played, []);
+
+  await assistant.tickSchedule(new Date(2027, 0, 1, 9, 25));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(wakeCalls, [{ ruleId: 'offday-wakeup', scene: 'wake', id: 'birds' }]);
+  assert.ok(assistant.findCachedScheduleAudio('offday-wakeup', '2027-01-01'));
+
+  await assistant.tickSchedule(new Date(2027, 0, 1, 9, 30));
+  assert.deepEqual(played, ['早安。']);
+
+  // 2027-01-31 (Sunday, Spring Festival makeup workday): cn_workday triggers at 08:20; cn_offday skipped at 09:25 and 09:30
+  played.length = 0;
+  events.length = 0;
+  wakeCalls.length = 0;
+  await assistant.tickSchedule(new Date(2027, 0, 31, 8, 20));
+  assert.deepEqual(played, ['早安。']);
+
+  played.length = 0;
+  await assistant.tickSchedule(new Date(2027, 0, 31, 9, 25));
+  await assistant.tickSchedule(new Date(2027, 0, 31, 9, 30));
+  assert.deepEqual(wakeCalls, []);
+  assert.deepEqual(played, []);
+});
+
+test('holiday refresh stays non-blocking, prevents stale concurrent overwrites, and rejects empty days', async t => {
+  const prevShots = globalThis.uiShotsNode;
+  const prevFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.uiShotsNode = prevShots;
+    globalThis.fetch = prevFetch;
+  });
+  globalThis.uiShotsNode = false;
+  globalThis.fetch = realFetch;
+  {
+    // 1. Concurrent out-of-order refresh & abort must not overwrite newer disk cache; empty days[] rejected.
+    const cacheDir = mkdtempSync(join(testRoot, 'holiday-race-'));
+    const sources = new VoiceSourcesClient(cacheDir);
+    let releaseSlow;
+    const slowGate = new Promise(resolve => { releaseSlow = resolve; });
+    let count = 0;
+    const { baseUrl } = await fakeHttp(t, async entry => {
+      if (entry.url.pathname === '/2027.json') {
+        count++;
+        if (count === 1) {
+          await slowGate;
+          return { status: 200, body: { year: 2027, days: [{ date: '2027-01-01', isOffDay: false }] } };
+        }
+        if (count === 2) {
+          return { status: 200, body: { year: 2027, days: [{ date: '2027-01-01', isOffDay: true }] } };
+        }
+        return { status: 200, body: { year: 2027, days: [] } };
+      }
+      return { status: 404, body: {} };
+    });
+
+    const ref = new Date(2027, 5, 1);
+    const p1 = sources.refreshHolidays(ref, '', undefined, { force: true, baseUrl });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const p2 = sources.refreshHolidays(ref, '', undefined, { force: true, baseUrl });
+    const cal2 = await p2;
+    assert.equal(cal2.overrides['2027-01-01'], true);
+    releaseSlow();
+    await p1;
+    // Older p1 finishing after newer p2 must NOT overwrite disk cache.
+    assert.equal(sources.getCachedHolidayCalendar(ref).overrides['2027-01-01'], true);
+
+    // Empty days: [] must NOT overwrite valid cached calendar.
+    await sources.refreshHolidays(ref, '', undefined, { force: true, baseUrl });
+    assert.equal(sources.getCachedHolidayCalendar(ref).overrides['2027-01-01'], true);
+
+    // Aborted request must NOT write to disk.
+    let releaseAbort;
+    const abortGate = new Promise(resolve => { releaseAbort = resolve; });
+    const { baseUrl: abortUrl } = await fakeHttp(t, async () => {
+      await abortGate;
+      return { status: 200, body: { year: 2027, days: [{ date: '2027-01-01', isOffDay: false }] } };
+    });
+    const ctrl = new AbortController();
+    const aborted = sources.refreshHolidays(ref, '', ctrl.signal, { force: true, baseUrl: abortUrl });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    ctrl.abort();
+    releaseAbort();
+    await assert.rejects(aborted);
+    assert.equal(sources.getCachedHolidayCalendar(ref).overrides['2027-01-01'], true);
+
+    // 2. refreshSources() must never wait on a stalled holiday refresh (legacy skips it; holiday runs in background).
+    const { assistant } = harness();
+    t.after(() => assistant.dispose());
+    const cfg = assistant.storage.getConfig();
+    cfg.sources.newsEnabled = false;
+    cfg.sources.external.enabled = false;
+    for (const r of cfg.schedules) r.calendarMode = 'weekdays';
+    assistant.storage.saveConfig(cfg);
+    let holidayStarted = false;
+    assistant.sources.refreshHolidays = (_date, _proxy, signal) => new Promise((_resolve, reject) => {
+      holidayStarted = true;
+      signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+    const t0 = Date.now();
+    await assistant.refreshSources();
+    assert.ok(Date.now() - t0 < 500, 'legacy refreshSources should not block on holiday calendar fetch');
+    assert.equal(holidayStarted, false);
+
+    cfg.schedules[0].enabled = true;
+    cfg.schedules[0].calendarMode = 'cn_workday';
+    assistant.storage.saveConfig(cfg);
+    const t1 = Date.now();
+    await assistant.refreshSources();
+    assert.ok(Date.now() - t1 < 500, 'holiday refreshSources should not block on stalled holiday fetch');
+    assert.equal(holidayStarted, true);
+  }
 });

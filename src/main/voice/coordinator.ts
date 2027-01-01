@@ -20,6 +20,7 @@ import {
   applyPronunciationForSpeech,
   evaluateDueVoiceSchedules,
   evaluateDueWakeSound,
+  matchesVoiceScheduleDay,
   bedtimeSoundTiming,
   type VoiceSoundScene,
   type VoiceSoundChoice,
@@ -34,6 +35,7 @@ import {
   type VoiceBrainReply,
   type VoiceConfig,
   type VoiceExternalSnapshot,
+  type VoiceHolidayCalendar,
   type VoiceNewsSnapshot,
   type VoicePlayChunkPayload,
   type VoiceScheduleRule,
@@ -99,6 +101,11 @@ export class VoiceAssistant {
   private disposed = false;
   private sourceRefreshSeq = 0;
   private sourceRefreshApplied = 0;
+  private holidayRefreshSeq = 0;
+  private holidayRefreshApplied = 0;
+  private lastHolidayAutoRefreshMs = 0;
+  private holidayRefreshInFlight: { task: Promise<VoiceHolidayCalendar>; ctrl: AbortController } | null = null;
+  private holidayCalendar: VoiceHolidayCalendar;
   private wakeAttempt: { id: string; target: number } | null = null;
   private prewarmInFlight: {
     key: string;
@@ -148,6 +155,7 @@ export class VoiceAssistant {
     this.sources = new VoiceSourcesClient(this.storage.cacheDir);
     this.lastExternal = this.sources.getCachedExternal();
     this.lastNews = this.sources.getCachedNews();
+    this.holidayCalendar = this.sources.getCachedHolidayCalendar();
     this.shellState = this.makeInitialShell();
     this.capsuleIdle = new IdleWindowTimer({
       delayMs: () => deps.capsuleIdleMs ?? DEFAULT_CAPSULE_IDLE_MS,
@@ -224,6 +232,8 @@ export class VoiceAssistant {
     this.disposed = true;
     this.prewarmInFlight?.ctrl.abort();
     this.prewarmInFlight = null;
+    this.holidayRefreshInFlight?.ctrl.abort();
+    this.holidayRefreshInFlight = null;
     this.prewrittenTextCache.clear();
     this.capsuleIdle.dispose();
     if (this.schedulerTimer) {
@@ -456,10 +466,43 @@ export class VoiceAssistant {
     };
   }
 
+  private async refreshHolidayCalendar(
+    referenceDate: Date,
+    proxyUrl: string,
+    signal?: AbortSignal,
+    opts?: { force?: boolean; ttlMs?: number }
+  ): Promise<VoiceHolidayCalendar> {
+    const seq = ++this.holidayRefreshSeq;
+    const calendar = await this.sources.refreshHolidays(referenceDate, proxyUrl, signal, opts);
+    signal?.throwIfAborted();
+    if (!this.disposed && seq >= this.holidayRefreshApplied) {
+      this.holidayRefreshApplied = seq;
+      this.holidayCalendar = calendar;
+    }
+    return calendar;
+  }
+
+  private maybeRefreshHolidaysInBackground(now: Date, proxyUrl: string, forceThrottleBypass = false): void {
+    if (this.disposed || this.holidayRefreshInFlight) return;
+    const nowMs = Date.now();
+    if (!forceThrottleBypass && nowMs - this.lastHolidayAutoRefreshMs < 30 * 60_000) return;
+    this.lastHolidayAutoRefreshMs = nowMs;
+    const ctrl = new AbortController();
+    const task = this.refreshHolidayCalendar(now, proxyUrl, ctrl.signal)
+      .catch(() => this.holidayCalendar)
+      .finally(() => {
+        if (this.holidayRefreshInFlight?.task === task) this.holidayRefreshInFlight = null;
+      });
+    this.holidayRefreshInFlight = { task, ctrl };
+  }
+
   async refreshSources(signal?: AbortSignal): Promise<{ external: VoiceExternalSnapshot; news: VoiceNewsSnapshot }> {
     signal?.throwIfAborted();
     const seq = ++this.sourceRefreshSeq;
     const cfg = this.storage.getConfig();
+    if (cfg.schedules.some(r => r.enabled && (r.calendarMode === 'cn_workday' || r.calendarMode === 'cn_offday'))) {
+      this.maybeRefreshHolidaysInBackground(new Date(), cfg.proxyUrl);
+    }
     const [external, news] = await Promise.all([
       this.sources.refreshExternal(cfg.sources.external, this.storage.getSecret('externalSourceToken'), signal),
       this.sources.refreshNews(cfg.sources, cfg.proxyUrl, signal)
@@ -1604,7 +1647,7 @@ export class VoiceAssistant {
   }
 
   private buildScheduleFallbackReply(rule: VoiceScheduleRule, cfg: VoiceConfig, isSnoozeRetry: boolean): VoiceBrainReply {
-    const isWake = rule.sound?.scene === 'wake' || rule.id === 'morning-wakeup';
+    const isWake = rule.sound?.scene === 'wake' || rule.id === 'morning-wakeup' || rule.id === 'offday-wakeup';
     const isBedtime = rule.sound?.scene === 'bedtime' || rule.id === 'bedtime-reminder';
     const text = isSnoozeRetry
       ? (isWake
@@ -1914,10 +1957,20 @@ export class VoiceAssistant {
       return;
     }
     const cfg = this.storage.getConfig();
+    const needsHolidayCalendar = cfg.schedules.some(
+      r => r.enabled && (r.calendarMode === 'cn_workday' || r.calendarMode === 'cn_offday')
+    );
+    if (needsHolidayCalendar && (
+      !this.holidayCalendar.years.includes(now.getFullYear()) ||
+      (now.getMonth() === 11 && !this.holidayCalendar.years.includes(now.getFullYear() + 1)) ||
+      this.sources.needsHolidayRefresh(now)
+    )) {
+      this.maybeRefreshHolidaysInBackground(now, cfg.proxyUrl);
+    }
     if (this.waking && this.wakeAttempt) {
       const rule = cfg.schedules.find(r => r.id === this.waking?.id);
       const target = new Date(this.wakeAttempt.target);
-      if (!cfg.enabled || !rule?.enabled || rule.sound?.scene !== 'wake' || !rule.daysOfWeek.includes(target.getDay()) ||
+      if (!cfg.enabled || !rule?.enabled || rule.sound?.scene !== 'wake' || !matchesVoiceScheduleDay(rule, target, this.holidayCalendar) ||
           target.getHours() !== rule.hour || target.getMinutes() !== rule.minute ||
           now.getTime() >= target.getTime() + (rule.graceMinutes + 1) * 60_000) this.cancelSession();
     }
@@ -1930,7 +1983,7 @@ export class VoiceAssistant {
       if (rule) await this.checkReviewInvite(rule, now, retry);
       return;
     }
-    const lead = evaluateDueWakeSound(cfg.schedules, now, (id, day) => this.storage.hasTriggered(id, day));
+    const lead = evaluateDueWakeSound(cfg.schedules, now, (id, day) => this.storage.hasTriggered(id, day), this.holidayCalendar);
     if (lead && (this.wakeAttempt?.id !== lead.rule.id || this.wakeAttempt.target !== lead.target.getTime())) {
       await this.startWakeSound(lead.rule, lead.dayKey, lead.target);
       if (this.disposed) return;
@@ -1939,7 +1992,8 @@ export class VoiceAssistant {
       cfg.schedules,
       now,
       (id, dayKey) => this.storage.hasPrewarmed(id, dayKey),
-      (id, dayKey) => this.storage.hasTriggered(id, dayKey)
+      (id, dayKey) => this.storage.hasTriggered(id, dayKey),
+      this.holidayCalendar
     );
     if (!due || this.disposed) return;
     if (due.action === 'prewarm') {
