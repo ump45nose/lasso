@@ -5,6 +5,7 @@ import type {
   VoiceGeminiCatalog,
   VoiceLanguage,
   VoiceScheduleBrain,
+  VoiceScheduleCalendarMode,
   VoiceScheduleRule,
   VoiceScheduleSound,
   VoiceSoundCatalog,
@@ -72,6 +73,12 @@ const SCHEDULE_BRAIN_OPTIONS: readonly (readonly [VoiceScheduleBrain, string])[]
   ['auto', '自动（优先 Gemini 网页，失败回退接口）'],
   ['gemini_web', '仅 Gemini 网页端'],
   ['api', '仅开放模型接口']
+];
+
+const SCHEDULE_CALENDAR_MODES: readonly (readonly [VoiceScheduleCalendarMode, string])[] = [
+  ['weekdays', '按星期'],
+  ['cn_workday', '中国工作日'],
+  ['cn_offday', '双休与节假日']
 ];
 
 const WEEKDAYS = [
@@ -926,6 +933,7 @@ export function VoiceSettingsPane(props: {
         )}
         {config.schedules.map(rule => {
           const isReviewInvite = rule.actionKind === 'review_invite';
+          const calendarMode: VoiceScheduleCalendarMode = rule.calendarMode ?? 'weekdays';
           const patchRule = (fn: (r: VoiceScheduleRule) => void) =>
             updateConfig(d => {
               const target = d.schedules.find(s => s.id === rule.id);
@@ -1031,24 +1039,48 @@ export function VoiceSettingsPane(props: {
                       />
                     </div>
                     <div className="vs-pills">
-                      {WEEKDAYS.map(w => {
-                        const on = rule.daysOfWeek.includes(w.day);
+                      {SCHEDULE_CALENDAR_MODES.map(([mode, label]) => {
+                        const on = calendarMode === mode;
                         return (
                           <button
-                            key={w.day}
+                            key={mode}
                             type="button"
-                            className={`vs-pill vs-weekday ${on ? 'on' : ''}`}
+                            className={`vs-pill ${on ? 'on' : ''}`}
                             onClick={() =>
                               patchRule(r => {
-                                r.daysOfWeek = on ? r.daysOfWeek.filter(d => d !== w.day) : [...r.daysOfWeek, w.day];
+                                r.calendarMode = mode;
+                                if (mode === 'cn_workday' && !r.daysOfWeek.length) r.daysOfWeek = [1, 2, 3, 4, 5];
+                                else if (mode === 'cn_offday' && !r.daysOfWeek.length) r.daysOfWeek = [0, 6];
                               })
                             }
                           >
-                            {w.label}
+                            {label}
                           </button>
                         );
                       })}
                     </div>
+                  </div>
+                  {calendarMode !== 'weekdays' && (
+                    <div className="l-set-row-sub">按中国法定节假日与调休自动判断（离线缺日历时按下方星期兜底）</div>
+                  )}
+                  <div className="vs-pills">
+                    {WEEKDAYS.map(w => {
+                      const on = rule.daysOfWeek.includes(w.day);
+                      return (
+                        <button
+                          key={w.day}
+                          type="button"
+                          className={`vs-pill vs-weekday ${on ? 'on' : ''}`}
+                          onClick={() =>
+                            patchRule(r => {
+                              r.daysOfWeek = on ? r.daysOfWeek.filter(d => d !== w.day) : [...r.daysOfWeek, w.day];
+                            })
+                          }
+                        >
+                          {w.label}
+                        </button>
+                      );
+                    })}
                   </div>
 
                   {isReviewInvite ? (
@@ -1157,6 +1189,7 @@ export function VoiceSettingsPane(props: {
                 name: '周末晚起叫醒',
                 enabled: true,
                 daysOfWeek: [0, 6],
+                calendarMode: 'cn_offday',
                 hour: 9,
                 minute: 30,
                 prewarmMinutes: 5,

@@ -20,6 +20,12 @@ export interface VoicePronunciationRule {
   enabled: boolean;
 }
 
+export type VoiceScheduleCalendarMode = 'weekdays' | 'cn_workday' | 'cn_offday';
+export interface VoiceHolidayCalendar {
+  years: number[];
+  overrides: Record<string, boolean>;
+}
+
 export type VoiceSoundScene = 'bedtime' | 'night' | 'wake';
 export interface VoiceSoundEntry {
   id: string;
@@ -118,6 +124,21 @@ export function defaultScheduleSound(scene: 'wake' | 'bedtime', id: string): Voi
     : { scene, id, volume: 30, durationMinutes: 45, fadeInSeconds: 10, fadeOutSeconds: 600 };
 }
 
+function normalizeScheduleRule(rule: VoiceScheduleRule): VoiceScheduleRule {
+  let normalized = rule;
+  if ('calendarMode' in rule) {
+    const { calendarMode, ...rest } = rule;
+    if (calendarMode === 'weekdays' || calendarMode === 'cn_workday' || calendarMode === 'cn_offday') {
+      normalized = { ...rest, calendarMode };
+    } else if (calendarMode === undefined) {
+      normalized = rest;
+    } else {
+      normalized = { ...rest, calendarMode: 'weekdays' };
+    }
+  }
+  return normalizeScheduleSound(normalized);
+}
+
 function normalizeScheduleSound(rule: VoiceScheduleRule): VoiceScheduleRule {
   if (!('sound' in rule)) return rule;
   const { sound, ...rest } = rule;
@@ -157,6 +178,7 @@ export interface VoiceScheduleRule {
   enabled: boolean;
   /** 0 = Sunday ... 6 = Saturday */
   daysOfWeek: number[];
+  calendarMode?: VoiceScheduleCalendarMode;
   hour: number;
   minute: number;
   prewarmMinutes: number;
@@ -594,7 +616,7 @@ export function normalizeVoiceConfig(raw: unknown): VoiceConfig {
       },
       pronunciationRules: Array.isArray(incoming.pronunciationRules) ? incoming.pronunciationRules : [],
       schedules: Array.isArray(incoming.schedules)
-        ? [...incoming.schedules.map(normalizeScheduleSound), ...base.schedules.filter(s => s.id === 'evening-review-invite' && !incoming.schedules!.some(x => x.id === s.id))]
+        ? [...incoming.schedules.map(normalizeScheduleRule), ...base.schedules.filter(s => s.id === 'evening-review-invite' && !incoming.schedules!.some(x => x.id === s.id))]
         : base.schedules,
       sources: {
         newsEnabled: incoming.sources?.newsEnabled ?? base.sources.newsEnabled,
@@ -900,16 +922,51 @@ export function formatVoiceDayKey(date: Date): string {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
 
+export function isChinaOffDay(date: Date, calendar?: VoiceHolidayCalendar | null): boolean | null {
+  const dayKey = formatVoiceDayKey(date);
+  const year = date.getFullYear();
+  if (calendar?.overrides && Object.prototype.hasOwnProperty.call(calendar.overrides, dayKey)) {
+    return calendar.overrides[dayKey];
+  }
+  if (calendar?.years.includes(year)) {
+    const day = date.getDay();
+    return day === 0 || day === 6;
+  }
+  return null;
+}
+
+export function matchesVoiceScheduleDay(
+  rule: Pick<VoiceScheduleRule, 'daysOfWeek' | 'calendarMode'>,
+  date: Date,
+  calendar?: VoiceHolidayCalendar | null
+): boolean {
+  const mode = rule.calendarMode ?? 'weekdays';
+  if (mode === 'cn_workday') {
+    const off = isChinaOffDay(date, calendar);
+    if (off !== null) return !off;
+    return rule.daysOfWeek.length ? rule.daysOfWeek.includes(date.getDay()) : (date.getDay() >= 1 && date.getDay() <= 5);
+  }
+  if (mode === 'cn_offday') {
+    const off = isChinaOffDay(date, calendar);
+    if (off !== null) return off;
+    return rule.daysOfWeek.length ? rule.daysOfWeek.includes(date.getDay()) : (date.getDay() === 0 || date.getDay() === 6);
+  }
+  return rule.daysOfWeek.includes(date.getDay());
+}
+
 /** The lead-in belongs to the alarm date, which can be tomorrow. Prewarm stays independent. */
 export function evaluateDueWakeSound(
-  rules: VoiceScheduleRule[], now: Date, hasTriggered: (id: string, dayKey: string) => boolean
+  rules: VoiceScheduleRule[],
+  now: Date,
+  hasTriggered: (id: string, dayKey: string) => boolean,
+  calendar?: VoiceHolidayCalendar | null
 ): { rule: VoiceScheduleRule; target: Date; dayKey: string } | null {
   for (const rule of rules) {
     if (!rule.enabled || rule.actionKind === 'review_invite' || rule.sound?.scene !== 'wake') continue;
     const target = new Date(now);
     target.setHours(rule.hour, rule.minute, 0, 0);
     if (target <= now) target.setDate(target.getDate() + 1);
-    if (!rule.daysOfWeek.includes(target.getDay()) || target.getTime() - now.getTime() > rule.sound.leadMinutes * 60_000) continue;
+    if (!matchesVoiceScheduleDay(rule, target, calendar) || target.getTime() - now.getTime() > rule.sound.leadMinutes * 60_000) continue;
     const dayKey = formatVoiceDayKey(target);
     if (!hasTriggered(rule.id, dayKey)) return { rule, target, dayKey };
   }
@@ -935,14 +992,14 @@ export function evaluateDueVoiceSchedules(
   rules: VoiceScheduleRule[],
   now: Date,
   hasPrewarmed: (scheduleId: string, dayKey: string) => boolean,
-  hasTriggered: (scheduleId: string, dayKey: string) => boolean
+  hasTriggered: (scheduleId: string, dayKey: string) => boolean,
+  calendar?: VoiceHolidayCalendar | null
 ): { action: 'prewarm' | 'trigger'; rule: VoiceScheduleRule; dayKey: string } | null {
-  const dayOfWeek = now.getDay();
   const nowMinutes = now.getHours() * 60 + now.getMinutes();
   const dayKey = formatVoiceDayKey(now);
 
   for (const rule of rules) {
-    if (!rule.enabled || !rule.daysOfWeek.includes(dayOfWeek)) continue;
+    if (!rule.enabled || !matchesVoiceScheduleDay(rule, now, calendar)) continue;
     const targetMinutes = rule.hour * 60 + rule.minute;
     const prewarmLead = Math.max(0, Math.min(60, rule.prewarmMinutes));
     const prewarmStart = Math.max(0, targetMinutes - prewarmLead);
