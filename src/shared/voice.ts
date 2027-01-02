@@ -1175,3 +1175,51 @@ export async function runWithProxyFallback<T>(opts: {
     }
   }
 }
+
+const K_IOPM_SYSTEM_CAPABILITY_AUDIO = 0x04;
+
+export function parseSystemAudioCapable(ioregOutput: string): boolean | null {
+  if (typeof ioregOutput !== 'string') return null;
+  const match = ioregOutput.match(/"System Capabilities"\s*=\s*(0x[\da-f]+|\d+)(?=\s|$)/im);
+  if (!match) return null;
+  const value = Number(match[1]);
+  if (!Number.isSafeInteger(value) || value < 0) return null;
+  return (value & K_IOPM_SYSTEM_CAPABILITY_AUDIO) !== 0;
+}
+
+export function estimateAudioDurationMs(buffer: Uint8Array, mimeType?: string): number {
+  const fallback = () => {
+    const estimatedMs = Math.round((buffer.byteLength / 16_000) * 1000);
+    return Math.max(5_000, Math.min(180_000, estimatedMs));
+  };
+  if (buffer.byteLength < 12) return fallback();
+  const isWavHint = !mimeType || /wav/i.test(mimeType);
+  const tagAt = (pos: number) =>
+    String.fromCharCode(buffer[pos], buffer[pos + 1], buffer[pos + 2], buffer[pos + 3]);
+
+  if (isWavHint && tagAt(0) === 'RIFF' && tagAt(8) === 'WAVE') {
+    const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+    let offset = 12;
+    let byteRate = 0;
+    let dataBytes: number | null = null;
+    while (offset + 8 <= buffer.byteLength) {
+      const id = tagAt(offset);
+      const chunkSize = view.getUint32(offset + 4, true);
+      const payloadStart = offset + 8;
+      if (id === 'fmt ' && chunkSize >= 12 && payloadStart + 12 <= buffer.byteLength) {
+        byteRate = view.getUint32(payloadStart + 8, true);
+      } else if (id === 'data') {
+        const available = Math.max(0, buffer.byteLength - payloadStart);
+        dataBytes = Math.min(chunkSize, available);
+        if (byteRate > 0) break;
+      }
+      const next = payloadStart + chunkSize + (chunkSize & 1);
+      if (next <= offset) break;
+      offset = next;
+    }
+    if (byteRate > 0 && dataBytes !== null && dataBytes > 0) {
+      return Math.round((dataBytes / byteRate) * 1000);
+    }
+  }
+  return fallback();
+}

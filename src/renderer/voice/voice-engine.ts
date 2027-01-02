@@ -64,13 +64,22 @@ function base64ToArrayBuffer(b64: string): ArrayBuffer {
   return bytes.buffer;
 }
 
+export interface LassoVoiceAudioEngineOptions {
+  clockStallMs?: number;
+  chunkTimeoutBaseMs?: number;
+  chunkTimeoutPaddingMs?: number;
+  resumeTimeoutMs?: number;
+  getUserMediaTimeoutMs?: number;
+}
+
 export class LassoVoiceAudioEngine {
   private recCtx: AudioContext | null = null;
   private recStream: MediaStream | null = null;
   private recProcessor: ScriptProcessorNode | null = null;
   private recChunks: Float32Array[] = [];
   private activeListenId: string | null = null;
-  private listenTimer: number | null = null;
+  private listenTimer: ReturnType<typeof setInterval> | null = null;
+  private gumTimer: ReturnType<typeof setTimeout> | null = null;
   private heardSpeech = false;
   private listenStartedAt = 0;
   private lastVoiceAt = 0;
@@ -87,9 +96,14 @@ export class LassoVoiceAudioEngine {
   private currentSource: AudioBufferSourceNode | null = null;
   private playQueue: VoicePlayChunkPayload[] = [];
   private isPlaying = false;
+  private playbackRunId = 0;
+  private cancelActiveChunk: (() => void) | null = null;
   private meterRaf: number | null = null;
 
-  constructor(private readonly onLevel?: (level: number) => void) {}
+  constructor(
+    private readonly onLevel?: (level: number) => void,
+    private readonly options: LassoVoiceAudioEngineOptions = {}
+  ) {}
 
   async startListening(payload: VoiceStartListenPayload): Promise<void> {
     this.stopListening(false);
@@ -99,10 +113,41 @@ export class LassoVoiceAudioEngine {
     this.listenStartedAt = performance.now();
     this.lastVoiceAt = this.listenStartedAt;
 
+    const gumTimeoutMs = this.options.getUserMediaTimeoutMs ?? Math.max(3000, Math.min(payload.maxInitialWaitMs, 10_000));
+    let timedOut = false;
+    let localGumTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearLocalGumTimer = () => {
+      if (localGumTimer !== null) {
+        globalThis.clearTimeout(localGumTimer);
+        if (this.gumTimer === localGumTimer) this.gumTimer = null;
+        localGumTimer = null;
+      }
+    };
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
+      const gumPromise = navigator.mediaDevices.getUserMedia({
         audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
       });
+      void gumPromise.then(
+        lateStream => {
+          if (timedOut || this.activeListenId !== payload.requestId) {
+            lateStream.getTracks().forEach(t => t.stop());
+          }
+        },
+        () => {}
+      );
+      const stream = await Promise.race([
+        gumPromise,
+        new Promise<never>((_, reject) => {
+          localGumTimer = globalThis.setTimeout(() => {
+            timedOut = true;
+            if (this.gumTimer === localGumTimer) this.gumTimer = null;
+            localGumTimer = null;
+            reject(new Error('getUserMedia timeout'));
+          }, gumTimeoutMs);
+          this.gumTimer = localGumTimer;
+        })
+      ]);
+      clearLocalGumTimer();
       if (this.activeListenId !== payload.requestId) {
         stream.getTracks().forEach(t => t.stop());
         return;
@@ -143,7 +188,7 @@ export class LassoVoiceAudioEngine {
       this.recCtx = ctx;
       this.recProcessor = processor;
 
-      this.listenTimer = window.setInterval(() => {
+      this.listenTimer = globalThis.setInterval(() => {
         if (this.activeListenId !== payload.requestId) return;
         const now = performance.now();
         if (this.heardSpeech && now - this.lastVoiceAt >= payload.trailingSilenceMs) {
@@ -155,15 +200,22 @@ export class LassoVoiceAudioEngine {
         }
       }, 60);
     } catch {
-      this.stopListening(false);
+      clearLocalGumTimer();
+      if (this.activeListenId === payload.requestId) {
+        this.stopListening(false);
+      }
     }
   }
 
   stopListening(keepAudio: boolean): void {
     const reqId = this.activeListenId;
     this.activeListenId = null;
+    if (this.gumTimer !== null) {
+      globalThis.clearTimeout(this.gumTimer);
+      this.gumTimer = null;
+    }
     if (this.listenTimer !== null) {
-      window.clearInterval(this.listenTimer);
+      globalThis.clearInterval(this.listenTimer);
       this.listenTimer = null;
     }
     const sampleRate = this.recCtx?.sampleRate ?? 48000;
@@ -178,7 +230,7 @@ export class LassoVoiceAudioEngine {
       this.recStream = null;
     }
     if (this.recCtx) {
-      void this.recCtx.close().catch(() => {});
+      void Promise.resolve(this.recCtx.close()).catch(() => {});
       this.recCtx = null;
     }
     if (reqId) {
@@ -253,12 +305,18 @@ export class LassoVoiceAudioEngine {
   }
 
   stopPlayback(): void {
+    this.playbackRunId += 1;
     this.sound?.duck(false);
     this.playQueue = [];
     this.isPlaying = false;
     if (this.meterRaf !== null) {
-      cancelAnimationFrame(this.meterRaf);
+      if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.meterRaf);
       this.meterRaf = null;
+    }
+    if (this.cancelActiveChunk) {
+      const cancel = this.cancelActiveChunk;
+      this.cancelActiveChunk = null;
+      cancel();
     }
     if (this.currentSource) {
       try {
@@ -274,7 +332,7 @@ export class LassoVoiceAudioEngine {
     this.stopListening(false);
     this.stopPlayback();
     if (this.playCtx) {
-      void this.playCtx.close().catch(() => {});
+      void Promise.resolve(this.playCtx.close()).catch(() => {});
       this.playCtx = null;
       this.analyser = null;
     }
@@ -287,12 +345,12 @@ export class LassoVoiceAudioEngine {
       this.analyser.fftSize = 256;
       this.analyser.connect(this.playCtx.destination);
     }
-    if (this.playCtx.state === 'suspended') void this.playCtx.resume();
+    if (this.playCtx.state === 'suspended') void Promise.resolve(this.playCtx.resume()).catch(() => {});
     return this.playCtx;
   }
 
   private startMeter(): void {
-    if (this.meterRaf !== null || !this.analyser) return;
+    if (this.meterRaf !== null || !this.analyser || typeof requestAnimationFrame !== 'function') return;
     const data = new Uint8Array(this.analyser.fftSize);
     const loop = () => {
       if (!this.isPlaying || !this.analyser) {
@@ -313,17 +371,95 @@ export class LassoVoiceAudioEngine {
 
   private async drainQueue(): Promise<void> {
     if (this.isPlaying) return;
+    const runId = ++this.playbackRunId;
     this.isPlaying = true;
     const ctx = this.ensurePlayCtx();
     this.startMeter();
+    const isCurrentRun = () => this.playbackRunId === runId && this.isPlaying;
+    const raceWithStop = <T>(promise: Promise<T>): Promise<T | 'stopped'> =>
+      new Promise<T | 'stopped'>((resolve, reject) => {
+        if (!isCurrentRun()) { resolve('stopped'); return; }
+        let settled = false;
+        const cancel = () => {
+          if (settled) return;
+          settled = true;
+          if (this.cancelActiveChunk === cancel) this.cancelActiveChunk = null;
+          resolve('stopped');
+        };
+        this.cancelActiveChunk = cancel;
+        promise.then(
+          val => {
+            if (settled) return;
+            settled = true;
+            if (this.cancelActiveChunk === cancel) this.cancelActiveChunk = null;
+            resolve(val);
+          },
+          err => {
+            if (settled) return;
+            settled = true;
+            if (this.cancelActiveChunk === cancel) this.cancelActiveChunk = null;
+            reject(err);
+          }
+        );
+      });
+
     try {
-      while (this.playQueue.length > 0 && this.isPlaying) {
+      if (ctx.state === 'suspended') {
+        const resumeTimeoutMs = this.options.resumeTimeoutMs ?? 2500;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        await raceWithStop(
+          Promise.race([
+            Promise.resolve(ctx.resume()).catch(() => {}),
+            new Promise<void>(resolve => {
+              timer = globalThis.setTimeout(resolve, resumeTimeoutMs);
+            })
+          ]).finally(() => {
+            if (timer !== null) globalThis.clearTimeout(timer);
+          })
+        );
+        if (!isCurrentRun()) return;
+      }
+
+      while (this.playQueue.length > 0 && isCurrentRun()) {
         const next = this.playQueue.shift()!;
+        let abortedByWatchdog = false;
         try {
-          const buf = await ctx.decodeAudioData(base64ToArrayBuffer(next.audioBase64).slice(0));
-          if (!this.isPlaying) break;
+          const decoded = await raceWithStop(
+            ctx.decodeAudioData(base64ToArrayBuffer(next.audioBase64).slice(0))
+          );
+          if (decoded === 'stopped' || !isCurrentRun()) break;
+          const buf = decoded;
           await new Promise<void>(resolve => {
+            let settled = false;
+            let stallTimer: ReturnType<typeof setTimeout> | null = null;
+            let durationTimer: ReturnType<typeof setTimeout> | null = null;
             const src = ctx.createBufferSource();
+            const cleanup = () => {
+              if (settled) return false;
+              settled = true;
+              if (stallTimer !== null) { globalThis.clearTimeout(stallTimer); stallTimer = null; }
+              if (durationTimer !== null) { globalThis.clearTimeout(durationTimer); durationTimer = null; }
+              if (this.cancelActiveChunk === onStop) this.cancelActiveChunk = null;
+              src.onended = null;
+              if (this.currentSource === src) this.currentSource = null;
+              return true;
+            };
+            const resetDamagedContext = () => {
+              abortedByWatchdog = true;
+              this.playQueue = [];
+              try { src.stop(); } catch {}
+              if (this.playCtx === ctx) {
+                void Promise.resolve(ctx.close()).catch(() => {});
+                this.playCtx = null;
+                this.analyser = null;
+              }
+            };
+            const onStop = () => {
+              if (!cleanup()) return;
+              try { src.stop(); } catch {}
+              resolve();
+            };
+
             src.buffer = buf;
             const channels = Array.from({ length: buf.numberOfChannels }, (_, i) => buf.getChannelData(i));
             const gainNode = ctx.createGain();
@@ -331,26 +467,58 @@ export class LassoVoiceAudioEngine {
             src.connect(gainNode);
             gainNode.connect(this.analyser || ctx.destination);
             src.onended = () => {
-              if (this.currentSource === src) this.currentSource = null;
+              if (!cleanup()) return;
               resolve();
             };
+            this.cancelActiveChunk = onStop;
             this.currentSource = src;
             this.sound?.duck(true);
-            src.start();
+
+            const startCtxTime = ctx.currentTime;
+            const clockStallMs = this.options.clockStallMs ?? 4000;
+            const baseTimeoutMs = this.options.chunkTimeoutBaseMs ?? 15_000;
+            const paddingMs = this.options.chunkTimeoutPaddingMs ?? 15_000;
+            const maxChunkMs = Math.max(baseTimeoutMs, Math.ceil((Number.isFinite(buf.duration) ? buf.duration : 0) * 1000) + paddingMs);
+
+            stallTimer = globalThis.setTimeout(() => {
+              if (settled) return;
+              if (ctx.currentTime - startCtxTime < 0.05) {
+                if (!cleanup()) return;
+                resetDamagedContext();
+                resolve();
+              }
+            }, clockStallMs);
+
+            durationTimer = globalThis.setTimeout(() => {
+              if (!cleanup()) return;
+              resetDamagedContext();
+              resolve();
+            }, maxChunkMs);
+
+            try {
+              src.start();
+            } catch {
+              if (cleanup()) resolve();
+            }
           });
+          if (!isCurrentRun()) break;
           window.voiceCapsule.sendPlaybackChunkDone(next.chunkId);
+          if (abortedByWatchdog) break;
         } catch {
+          if (!isCurrentRun()) break;
           window.voiceCapsule.sendPlaybackChunkDone(next.chunkId);
         }
       }
     } finally {
-      this.isPlaying = false;
-      if (this.meterRaf !== null) {
-        cancelAnimationFrame(this.meterRaf);
-        this.meterRaf = null;
+      if (this.playbackRunId === runId) {
+        this.isPlaying = false;
+        if (this.meterRaf !== null) {
+          if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.meterRaf);
+          this.meterRaf = null;
+        }
+        this.sound?.duck(false);
+        window.voiceCapsule.sendPlaybackQueueEmpty();
       }
-      this.sound?.duck(false);
-      window.voiceCapsule.sendPlaybackQueueEmpty();
     }
   }
 }
