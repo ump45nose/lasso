@@ -3,17 +3,39 @@ import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import type { VoiceAudioOutput, VoiceScheduleRule } from '../../shared/voice';
+import { parseSystemAudioCapable, type VoiceAudioOutput, type VoiceScheduleRule } from '../../shared/voice';
 import { isIsolatedShotsEnv } from './storage';
 
 const execFileAsync = promisify(execFile);
 
+export interface VoiceHardwareOptions {
+  audioWakePollIntervalMs?: number;
+  audioWakeTimeoutMs?: number;
+}
+
+function waitWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(signal.reason);
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export class VoiceHardwareController {
-  constructor(private readonly log: (message: string) => void) {}
+  constructor(private readonly log: (message: string) => void, private readonly opts: VoiceHardwareOptions = {}) {}
 
   private savedDeviceVolumes = new Map<string, { volume: number | null; muted: boolean | null }>();
   private savedOutputName: string | null = null;
   private caffeinateProc: ChildProcess | null = null;
+  private darkWakePromoteProc: ChildProcess | null = null;
   private sessionActive = false;
 
   private routerBinaryPath(): string {
@@ -115,6 +137,58 @@ export class VoiceHardwareController {
   releaseWakeAssertion(): void {
     if (this.caffeinateProc && !this.caffeinateProc.killed) this.caffeinateProc.kill('SIGTERM');
     this.caffeinateProc = null;
+    if (this.darkWakePromoteProc && !this.darkWakePromoteProc.killed) this.darkWakePromoteProc.kill('SIGTERM');
+    this.darkWakePromoteProc = null;
+  }
+
+  async isSystemAudioCapable(): Promise<boolean | null> {
+    if (process.platform !== 'darwin' || isIsolatedShotsEnv()) return true;
+    try {
+      const { stdout } = await execFileAsync('/usr/sbin/ioreg', ['-r', '-c', 'IOPMrootDomain', '-d', '1'], { timeout: 2000 });
+      return parseSystemAudioCapable(stdout);
+    } catch {
+      return null;
+    }
+  }
+
+  promoteFromDarkWake(): void {
+    if (isIsolatedShotsEnv()) return;
+    if (this.darkWakePromoteProc && !this.darkWakePromoteProc.killed) this.darkWakePromoteProc.kill('SIGTERM');
+    this.darkWakePromoteProc = null;
+    try {
+      const proc = spawn('/usr/bin/caffeinate', ['-u', '-t', '2'], { stdio: 'ignore' });
+      proc.on('error', error => this.log(`暗唤醒临时唤醒失败 ${error}`));
+      proc.on('exit', () => {
+        if (this.darkWakePromoteProc === proc) this.darkWakePromoteProc = null;
+      });
+      this.darkWakePromoteProc = proc;
+    } catch (error) {
+      this.log(`暗唤醒临时唤醒失败 ${error}`);
+      this.darkWakePromoteProc = null;
+    }
+  }
+
+  private async ensureAudioWakeReady(scene?: 'wake' | 'bedtime', signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    const initial = await this.isSystemAudioCapable();
+    signal?.throwIfAborted();
+    if (initial !== false) return;
+
+    if (scene === 'bedtime') {
+      this.log('检测到系统处于暗唤醒（无音频能力），临时唤醒以恢复蓝牙与音频');
+      this.promoteFromDarkWake();
+    }
+
+    const intervalMs = this.opts.audioWakePollIntervalMs ?? 250;
+    const timeoutMs = this.opts.audioWakeTimeoutMs ?? 3000;
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      await waitWithAbort(Math.min(intervalMs, Math.max(1, deadline - Date.now())), signal);
+      const ready = await this.isSystemAudioCapable();
+      signal?.throwIfAborted();
+      if (ready !== false) return;
+    }
+    this.log('等待系统音频唤醒超时，继续尝试初始化音频会话');
   }
 
   private async readCurrentVolume(): Promise<{ volume: number | null; muted: boolean | null }> {
@@ -141,17 +215,23 @@ export class VoiceHardwareController {
     }
   }
 
-  private async setSystemVolume(volume: number, unmute: boolean): Promise<void> {
+  private async setSystemVolume(volume: number, unmute: boolean, signal?: AbortSignal): Promise<void> {
     if (isIsolatedShotsEnv()) return;
+    signal?.throwIfAborted();
     const clamped = Math.max(0, Math.min(100, Math.round(volume)));
     await execFileAsync('/usr/bin/osascript', ['-e', `set volume output volume ${clamped}`], { timeout: 3000 }).catch(error => this.log(`设置系统音量失败 ${error}`));
+    signal?.throwIfAborted();
     if (unmute) {
       await execFileAsync('/usr/bin/osascript', ['-e', 'set volume output muted false'], { timeout: 3000 }).catch(error => this.log(`设置系统音量失败 ${error}`));
     }
   }
 
-  async prepareScheduledAudioSession(rule: VoiceScheduleRule): Promise<string> {
+  async prepareScheduledAudioSession(rule: VoiceScheduleRule, signal?: AbortSignal): Promise<string> {
+    signal?.throwIfAborted();
     this.holdWakeAssertion(rule.sound?.scene);
+    await this.ensureAudioWakeReady(rule.sound?.scene, signal);
+    signal?.throwIfAborted();
+
     if (!this.sessionActive) {
       this.savedOutputName = await this.getCurrentOutputName();
       this.savedDeviceVolumes.clear();
@@ -164,23 +244,27 @@ export class VoiceHardwareController {
 
     if (btTarget) {
       const connected = await this.connectBluetooth(btTarget, rule.connectTimeoutSeconds || 7);
+      signal?.throwIfAborted();
       if (!connected) this.log(`蓝牙连接失败 ${btTarget}`);
       if (connected) {
         const hint = wantDevice || btTarget;
         for (let i = 0; i < 6; i++) {
+          signal?.throwIfAborted();
           const switched = await this.switchOutputDevice(hint);
           if (switched) {
             chosenOutput = switched;
             break;
           }
-          await new Promise(r => setTimeout(r, 700));
+          await waitWithAbort(700, signal);
         }
       }
     } else if (wantDevice) {
+      signal?.throwIfAborted();
       const switched = await this.switchOutputDevice(wantDevice);
       if (switched) chosenOutput = switched;
     }
 
+    signal?.throwIfAborted();
     const matched = !wantDevice || chosenOutput.toLowerCase().includes(wantDevice.slice(0, 7).toLowerCase());
     if (!matched) this.log(`切换音频输出失败，目标 ${wantDevice}，当前 ${chosenOutput}`);
     if (!matched && rule.fallbackOutputName.trim()) {
@@ -188,6 +272,7 @@ export class VoiceHardwareController {
       if (fallback) chosenOutput = fallback;
     }
 
+    signal?.throwIfAborted();
     // macOS stores volume per output. Snapshot each output device right before adjusting it.
     const activeOutput = (await this.getCurrentOutputName()) || chosenOutput;
     if (activeOutput && !this.savedDeviceVolumes.has(activeOutput)) {
@@ -196,7 +281,8 @@ export class VoiceHardwareController {
         this.savedDeviceVolumes.set(activeOutput, state);
       }
     }
-    if (rule.targetVolume >= 0) await this.setSystemVolume(rule.targetVolume, true);
+    signal?.throwIfAborted();
+    if (rule.targetVolume >= 0) await this.setSystemVolume(rule.targetVolume, true, signal);
     return activeOutput || chosenOutput;
   }
 

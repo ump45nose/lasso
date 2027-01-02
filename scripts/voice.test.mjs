@@ -4,9 +4,10 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, utimesSync, writeFil
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import esbuild from 'esbuild';
 import { createRequire } from 'node:module';
+import { promisify } from 'node:util';
 
 const require = createRequire(import.meta.url);
 const realFetch = globalThis.fetch;
@@ -81,11 +82,18 @@ after(() => {
   execFileSync('python3', ['-c', 'import shutil,sys; shutil.rmtree(sys.argv[1])', testRoot]);
 });
 const electronMock = { app: { getPath: () => currentDataRoot }, session: {}, BrowserWindow: class {}, ipcMain: {}, screen: {} };
-function loadVoiceModule(path) {
+function loadVoiceModuleWith(path, overrides = {}) {
   const result = esbuild.buildSync({ entryPoints: [path], bundle: true, platform: 'node', format: 'cjs', write: false, external: ['electron'] });
   const module = { exports: {} };
-  new Function('exports', 'require', 'module', result.outputFiles[0].text)(module.exports, name => name === 'electron' ? electronMock : require(name), module);
+  new Function('exports', 'require', 'module', result.outputFiles[0].text)(
+    module.exports,
+    name => (name in overrides ? overrides[name] : name === 'electron' ? electronMock : require(name)),
+    module
+  );
   return module.exports;
+}
+function loadVoiceModule(path) {
+  return loadVoiceModuleWith(path);
 }
 const { VoiceSourcesClient, callVoiceApiBrain, summarizeVoiceReview, transcribeVoiceWav, synthesizeVoiceAudio, generateEnglishPolish, buildApiSystemPrompt } = loadVoiceModule('src/main/voice/clients.ts');
 const { VoiceStorage } = loadVoiceModule('src/main/voice/storage.ts');
@@ -2354,5 +2362,576 @@ test('holiday refresh stays non-blocking, prevents stale concurrent overwrites, 
     await assistant.refreshSources();
     assert.ok(Date.now() - t1 < 500, 'holiday refreshSources should not block on stalled holiday fetch');
     assert.equal(holidayStarted, true);
+  }
+});
+
+function buildWavBuffer({ byteRate = 32000, dataBytes = 32000, extraChunk } = {}) {
+  const extraSize = extraChunk ? 8 + extraChunk.length + (extraChunk.length & 1) : 0;
+  const total = 12 + extraSize + 24 + 8 + dataBytes;
+  const buf = Buffer.alloc(total);
+  buf.write('RIFF', 0);
+  buf.writeUInt32LE(total - 8, 4);
+  buf.write('WAVE', 8);
+  let pos = 12;
+  if (extraChunk) {
+    buf.write('JUNK', pos);
+    buf.writeUInt32LE(extraChunk.length, pos + 4);
+    Buffer.from(extraChunk).copy(buf, pos + 8);
+    pos += extraSize;
+  }
+  buf.write('fmt ', pos);
+  buf.writeUInt32LE(16, pos + 4);
+  buf.writeUInt16LE(1, pos + 8);
+  buf.writeUInt16LE(1, pos + 10);
+  buf.writeUInt32LE(16000, pos + 12);
+  buf.writeUInt32LE(byteRate, pos + 16);
+  buf.writeUInt16LE(2, pos + 20);
+  buf.writeUInt16LE(16, pos + 22);
+  pos += 24;
+  buf.write('data', pos);
+  buf.writeUInt32LE(dataBytes, pos + 4);
+  return buf;
+}
+
+test('parseSystemAudioCapable and estimateAudioDurationMs handle DarkWake ioreg and audio durations', () => {
+  const darkWakeIoreg = `+-o IOPMrootDomain  <class IOPMrootDomain, id 0x100000264>\n  {\n    "System Capabilities" = 9\n  }`;
+  const fullWakeIoreg = `+-o IOPMrootDomain  <class IOPMrootDomain, id 0x100000264>\n  {\n    "System Capabilities" = 13\n  }`;
+  assert.equal(voice.parseSystemAudioCapable(darkWakeIoreg), false);
+  assert.equal(voice.parseSystemAudioCapable(fullWakeIoreg), true);
+  assert.equal(voice.parseSystemAudioCapable('"System Capabilities" = 4'), true);
+  assert.equal(voice.parseSystemAudioCapable('"System Capabilities" = 0x04'), true);
+  assert.equal(voice.parseSystemAudioCapable('"System Capabilities" = 9.5'), null);
+  assert.equal(voice.parseSystemAudioCapable('"System Capabilities" = bad'), null);
+  assert.equal(voice.parseSystemAudioCapable(''), null);
+
+  const wav2s = buildWavBuffer({ byteRate: 32000, dataBytes: 64000 });
+  assert.equal(voice.estimateAudioDurationMs(wav2s, 'audio/wav'), 2000);
+
+  // Non-zero byteOffset + odd-sized JUNK chunk padding must still parse accurately.
+  const padded = Buffer.concat([Buffer.from([0xaa, 0xbb, 0xcc]), buildWavBuffer({ byteRate: 48000, dataBytes: 72000, extraChunk: 'odd' })]);
+  assert.equal(voice.estimateAudioDurationMs(padded.subarray(3)), 1500);
+
+  // Non-WAV & malformed inputs use 16KB/s clamped to [5_000, 180_000].
+  assert.equal(voice.estimateAudioDurationMs(Buffer.alloc(320_000), 'audio/mpeg'), 20_000);
+  assert.equal(voice.estimateAudioDurationMs(Buffer.alloc(100), 'audio/mpeg'), 5_000);
+  assert.equal(voice.estimateAudioDurationMs(Buffer.alloc(5_000_000), 'audio/mpeg'), 180_000);
+  assert.equal(voice.estimateAudioDurationMs(Buffer.from('RIFF\x00\x00\x00\x00WAVEbad')), 5_000);
+});
+
+test('VoiceHardwareController detects DarkWake, temporarily promotes bedtime only, and cleans up on abort', async t => {
+  const prevShots = globalThis.uiShotsNode;
+  globalThis.uiShotsNode = false;
+  t.after(() => { globalThis.uiShotsNode = prevShots; });
+
+  const spawned = [];
+  let ioregResult = '"System Capabilities" = 9\n';
+  let ioregShouldFail = false;
+
+  const mockChildProcess = {
+    execFile: Object.assign(
+      (_cmd, args, _opts, cb) => {
+        const callback = typeof _opts === 'function' ? _opts : cb;
+        if (args.includes('IOPMrootDomain')) {
+          if (ioregShouldFail) callback(new Error('ioreg failed'), '', '');
+          else callback(null, ioregResult, '');
+          return;
+        }
+        callback(null, '', '');
+      },
+      {
+        [promisify.custom]: async (_cmd, args) => {
+          if (args.includes('IOPMrootDomain')) {
+            if (ioregShouldFail) throw new Error('ioreg failed');
+            return { stdout: ioregResult, stderr: '' };
+          }
+          return { stdout: '', stderr: '' };
+        }
+      }
+    ),
+    spawn(cmd, args) {
+      const proc = new EventEmitter();
+      proc.cmd = cmd;
+      proc.args = args;
+      proc.killed = false;
+      proc.kill = sig => {
+        proc.killed = true;
+        proc.killSignal = sig;
+      };
+      spawned.push(proc);
+      return proc;
+    }
+  };
+
+  const { VoiceHardwareController } = loadVoiceModuleWith('src/main/voice/hardware.ts', {
+    'node:child_process': mockChildProcess
+  });
+
+  const logs = [];
+  const createHw = (opts = {}) => {
+    const hw = new VoiceHardwareController(msg => logs.push(msg), { audioWakePollIntervalMs: 10, audioWakeTimeoutMs: 60, ...opts });
+    hw.getCurrentOutputName = async () => 'Mac';
+    hw.switchOutputDevice = async name => name;
+    hw.connectBluetooth = async () => true;
+    hw.readCurrentVolume = async () => ({ volume: 30, muted: false });
+    hw.setSystemVolume = async () => {};
+    hw.applyVolumeState = async () => {};
+    return hw;
+  };
+
+  // 1. holdWakeAssertion keeps bedtime without -d and wake with -u -d -i
+  {
+    spawned.length = 0;
+    const hw = createHw();
+    hw.holdWakeAssertion('bedtime');
+    assert.deepEqual(spawned[0].args, ['-i', '-w', String(process.pid)]);
+    hw.holdWakeAssertion('wake');
+    assert.deepEqual(spawned[1].args, ['-u', '-d', '-i', '-w', String(process.pid)]);
+    assert.equal(spawned[0].killed, true);
+    hw.releaseWakeAssertion();
+    assert.equal(spawned[1].killed, true);
+  }
+
+  // 2. isSystemAudioCapable reads ioreg and returns null on failure
+  if (process.platform === 'darwin') {
+    const hw = createHw();
+    ioregResult = '"System Capabilities" = 9\n';
+    assert.equal(await hw.isSystemAudioCapable(), false);
+    ioregResult = '"System Capabilities" = 13\n';
+    assert.equal(await hw.isSystemAudioCapable(), true);
+    ioregShouldFail = true;
+    assert.equal(await hw.isSystemAudioCapable(), null);
+    ioregShouldFail = false;
+  }
+
+  // 3. FullWake (true or null) never calls promoteFromDarkWake
+  {
+    const hw = createHw();
+    let promoted = 0;
+    hw.promoteFromDarkWake = () => { promoted++; };
+    hw.isSystemAudioCapable = async () => true;
+    await hw.prepareScheduledAudioSession({ audioOutputName: 'Mac', bluetoothTarget: '', fallbackOutputName: '', targetVolume: -1, sound: { scene: 'bedtime' } });
+    hw.isSystemAudioCapable = async () => null;
+    await hw.prepareScheduledAudioSession({ audioOutputName: 'Mac', bluetoothTarget: '', fallbackOutputName: '', targetVolume: -1, sound: { scene: 'bedtime' } });
+    assert.equal(promoted, 0);
+    hw.releaseWakeAssertion();
+  }
+
+  // 4. DarkWake on bedtime calls promoteFromDarkWake, polls until audio ready, and releaseWakeAssertion cleans up both procs
+  {
+    spawned.length = 0;
+    logs.length = 0;
+    const hw = createHw();
+    let checks = 0;
+    hw.isSystemAudioCapable = async () => (++checks >= 3 ? true : false);
+    await hw.prepareScheduledAudioSession({ audioOutputName: 'Mac', bluetoothTarget: '', fallbackOutputName: '', targetVolume: -1, sound: { scene: 'bedtime' } });
+    assert.ok(logs.some(l => l.includes('检测到系统处于暗唤醒（无音频能力）')));
+    assert.equal(spawned.length, 2);
+    assert.deepEqual(spawned[1].args, ['-u', '-t', '2']);
+    assert.ok(checks >= 3);
+    hw.releaseWakeAssertion();
+    assert.equal(spawned[0].killed, true);
+    assert.equal(spawned[1].killed, true);
+  }
+
+  // 5. DarkWake on wake scene does NOT call promoteFromDarkWake; timeout logs and continues without throwing
+  {
+    logs.length = 0;
+    const hw = createHw({ audioWakePollIntervalMs: 10, audioWakeTimeoutMs: 30 });
+    let promoted = 0;
+    hw.promoteFromDarkWake = () => { promoted++; };
+    hw.isSystemAudioCapable = async () => false;
+    await hw.prepareScheduledAudioSession({ audioOutputName: 'Mac', bluetoothTarget: '', fallbackOutputName: '', targetVolume: -1, sound: { scene: 'wake' } });
+    assert.equal(promoted, 0);
+    assert.ok(logs.some(l => l.includes('超时')));
+    hw.releaseWakeAssertion();
+  }
+
+  // 6. AbortSignal aborts immediately during polling without changing output or volume
+  {
+    spawned.length = 0;
+    const hw = createHw({ audioWakePollIntervalMs: 50, audioWakeTimeoutMs: 500 });
+    let switched = 0;
+    let volSet = 0;
+    hw.isSystemAudioCapable = async () => false;
+    hw.switchOutputDevice = async () => { switched++; return 'Mac'; };
+    hw.setSystemVolume = async () => { volSet++; };
+    const ctrl = new AbortController();
+    const pending = hw.prepareScheduledAudioSession(
+      { audioOutputName: 'Mac', bluetoothTarget: '', fallbackOutputName: '', targetVolume: 50, sound: { scene: 'bedtime' } },
+      ctrl.signal
+    );
+    setTimeout(() => ctrl.abort(new DOMException('Aborted', 'AbortError')), 15);
+    await assert.rejects(pending, { name: 'AbortError' });
+    assert.equal(switched, 0);
+    assert.equal(volSet, 0);
+    hw.releaseWakeAssertion();
+    assert.ok(spawned.every(p => p.killed));
+  }
+});
+
+test('LassoVoiceAudioEngine guards against stalled audio clock, duration timeout, interruption re-entry, and getUserMedia hang', async t => {
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevAudioContext = Object.getOwnPropertyDescriptor(globalThis, 'AudioContext');
+  const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  t.after(() => {
+    for (const [key, desc] of [['window', prevWindow], ['AudioContext', prevAudioContext], ['navigator', prevNavigator]]) {
+      if (desc) Object.defineProperty(globalThis, key, desc);
+      else delete globalThis[key];
+    }
+  });
+
+  const sent = { chunkDone: [], queueEmpty: 0, recorded: [] };
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      voiceCapsule: {
+        sendPlaybackChunkDone: id => sent.chunkDone.push(id),
+        sendPlaybackQueueEmpty: () => { sent.queueEmpty += 1; },
+        sendRecordedAudio: (id, wav) => sent.recorded.push({ id, wav }),
+        sendAudioLevel: () => {},
+        soundEnded: () => {}
+      }
+    }
+  });
+
+  const contexts = [];
+  let ctxBehavior = { state: 'running', resumeNever: false, stallClock: true, advanceClockTo: 0, autoEndMs: null, decodeGate: null, duration: 0.2 };
+
+  class FakeAudioContext {
+    constructor() {
+      this.state = ctxBehavior.state;
+      this.currentTime = 0;
+      this.destination = {};
+      this.closed = false;
+      this.sources = [];
+      contexts.push(this);
+    }
+    createAnalyser() { return { fftSize: 256, connect() {}, getByteTimeDomainData() {} }; }
+    createGain() { return { gain: { value: 1 }, connect() {} }; }
+    resume() {
+      if (ctxBehavior.resumeNever) return new Promise(() => {});
+      this.state = 'running';
+      return Promise.resolve();
+    }
+    close() {
+      this.closed = true;
+      this.state = 'closed';
+      return Promise.resolve();
+    }
+    async decodeAudioData() {
+      if (ctxBehavior.decodeGate) await ctxBehavior.decodeGate;
+      return { duration: ctxBehavior.duration ?? 0.2, numberOfChannels: 1, getChannelData: () => new Float32Array(16) };
+    }
+    createBufferSource() {
+      const ctx = this;
+      const src = {
+        buffer: null,
+        onended: null,
+        stopped: false,
+        connect() {},
+        start() {
+          if (ctxBehavior.advanceClockTo > 0) ctx.currentTime = ctxBehavior.advanceClockTo;
+          if (ctxBehavior.autoEndMs !== null) {
+            setTimeout(() => { if (!src.stopped) src.onended?.(); }, ctxBehavior.autoEndMs);
+          }
+        },
+        stop() { src.stopped = true; }
+      };
+      this.sources.push(src);
+      return src;
+    }
+  }
+
+  Object.defineProperty(globalThis, 'AudioContext', { configurable: true, value: FakeAudioContext });
+  const { LassoVoiceAudioEngine } = loadVoiceModule('src/renderer/voice/voice-engine.ts');
+  const dummyB64 = Buffer.from('0123').toString('base64');
+
+  // 1. Stalled audio clock resets damaged AudioContext, clears queue, sends queueEmpty, and next play uses a fresh context
+  {
+    sent.chunkDone.length = 0; sent.queueEmpty = 0; contexts.length = 0;
+    ctxBehavior = { state: 'suspended', resumeNever: true, stallClock: true, advanceClockTo: 0, autoEndMs: null, decodeGate: null, duration: 0.2 };
+    const engine = new LassoVoiceAudioEngine(undefined, { resumeTimeoutMs: 20, clockStallMs: 30, chunkTimeoutBaseMs: 200, chunkTimeoutPaddingMs: 50 });
+    t.after(() => engine.dispose());
+    engine.enqueueChunk({ chunkId: 'c1', audioBase64: dummyB64, mimeType: 'audio/wav', subtitle: '1' });
+    engine.enqueueChunk({ chunkId: 'c2', audioBase64: dummyB64, mimeType: 'audio/wav', subtitle: '2' });
+    await new Promise(r => setTimeout(r, 100));
+    assert.equal(contexts.length, 1);
+    assert.equal(contexts[0].closed, true);
+    assert.equal(contexts[0].sources[0].stopped, true);
+    assert.deepEqual(sent.chunkDone, ['c1']);
+    assert.equal(sent.queueEmpty, 1);
+
+    // Subsequent playback creates a brand-new AudioContext and finishes normally
+    ctxBehavior = { state: 'running', resumeNever: false, stallClock: false, advanceClockTo: 0.2, autoEndMs: 10, decodeGate: null, duration: 0.2 };
+    engine.enqueueChunk({ chunkId: 'c3', audioBase64: dummyB64, mimeType: 'audio/wav', subtitle: '3' });
+    await new Promise(r => setTimeout(r, 50));
+    assert.equal(contexts.length, 2);
+    assert.equal(contexts[1].closed, false);
+    assert.deepEqual(sent.chunkDone, ['c1', 'c3']);
+    assert.equal(sent.queueEmpty, 2);
+    engine.dispose();
+  }
+
+  // 2. Duration cap timeout catches when clock advances past 0.05s but onended never fires
+  {
+    sent.chunkDone.length = 0; sent.queueEmpty = 0; contexts.length = 0;
+    ctxBehavior = { state: 'running', resumeNever: false, stallClock: false, advanceClockTo: 0.5, autoEndMs: null, decodeGate: null, duration: 0.02 };
+    const engine = new LassoVoiceAudioEngine(undefined, { clockStallMs: 20, chunkTimeoutBaseMs: 60, chunkTimeoutPaddingMs: 10 });
+    t.after(() => engine.dispose());
+    engine.enqueueChunk({ chunkId: 'd1', audioBase64: dummyB64, mimeType: 'audio/wav', subtitle: 'd1' });
+    await new Promise(r => setTimeout(r, 110));
+    assert.equal(contexts[0].closed, true);
+    assert.equal(sent.queueEmpty, 1);
+    engine.dispose();
+  }
+
+  // 3. stopPlayback() + immediate re-enqueue: old run settles without clobbering new run or emitting stale queueEmpty
+  {
+    sent.chunkDone.length = 0; sent.queueEmpty = 0; contexts.length = 0;
+    ctxBehavior = { state: 'running', resumeNever: false, stallClock: false, advanceClockTo: 0.2, autoEndMs: null, decodeGate: null, duration: 0.2 };
+    const engine = new LassoVoiceAudioEngine(undefined, { clockStallMs: 300, chunkTimeoutBaseMs: 500, chunkTimeoutPaddingMs: 100 });
+    t.after(() => engine.dispose());
+    engine.enqueueChunk({ chunkId: 'old', audioBase64: dummyB64, mimeType: 'audio/wav', subtitle: 'old' });
+    await new Promise(r => setTimeout(r, 15));
+    engine.stopPlayback();
+    ctxBehavior.autoEndMs = 30;
+    engine.enqueueChunk({ chunkId: 'new', audioBase64: dummyB64, mimeType: 'audio/wav', subtitle: 'new' });
+    await new Promise(r => setTimeout(r, 70));
+    assert.deepEqual(sent.chunkDone, ['new']);
+    assert.equal(sent.queueEmpty, 1);
+    engine.dispose();
+  }
+
+  // 4. getUserMedia timeout calls stopListening(false) and stops tracks if stream resolves late
+  {
+    sent.recorded.length = 0;
+    let resolveGum;
+    let trackStopped = false;
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        mediaDevices: {
+          getUserMedia: () => new Promise(resolve => { resolveGum = resolve; })
+        }
+      }
+    });
+    const engine = new LassoVoiceAudioEngine(undefined, { getUserMediaTimeoutMs: 25 });
+    t.after(() => engine.dispose());
+    await engine.startListening({ requestId: 'req-1', maxInitialWaitMs: 5000, trailingSilenceMs: 1000, maxTotalDurationMs: 10_000 });
+    assert.deepEqual(sent.recorded, [{ id: 'req-1', wav: null }]);
+    resolveGum({ getTracks: () => [{ stop: () => { trackStopped = true; } }] });
+    await new Promise(r => setImmediate(r));
+    assert.equal(trackStopped, true);
+    engine.dispose();
+  }
+
+  // 5. Late resolution of an older getUserMedia request does not cancel the newer request's timeout
+  {
+    sent.recorded.length = 0;
+    const resolvers = [];
+    let staleTrackStopped = false;
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        mediaDevices: {
+          getUserMedia: () => new Promise(resolve => { resolvers.push(resolve); })
+        }
+      }
+    });
+    const engine = new LassoVoiceAudioEngine(undefined, { getUserMediaTimeoutMs: 35 });
+    t.after(() => engine.dispose());
+    const p1 = engine.startListening({ requestId: 'req-old', maxInitialWaitMs: 5000, trailingSilenceMs: 1000, maxTotalDurationMs: 10_000 });
+    const p2 = engine.startListening({ requestId: 'req-new', maxInitialWaitMs: 5000, trailingSilenceMs: 1000, maxTotalDurationMs: 10_000 });
+    assert.equal(resolvers.length, 2);
+    // Resolve the superseded first request while req-new is still waiting
+    resolvers[0]({ getTracks: () => [{ stop: () => { staleTrackStopped = true; } }] });
+    await p1;
+    await p2;
+    assert.equal(staleTrackStopped, true);
+    assert.deepEqual(sent.recorded, [{ id: 'req-old', wav: null }, { id: 'req-new', wav: null }]);
+    engine.dispose();
+  }
+});
+
+test('VoiceAssistant main-process timeouts, capsule loss cleanup, and next-day offday-wakeup recovery', async t => {
+  // 1. waitForPlaybackDrain timeout unblocks triggerScheduleNow and allows next-day offday-wakeup
+  {
+    const { assistant, rule, logs } = scheduleHarness(t);
+    assistant.deps.playbackDrainTimeoutMs = 35;
+    const sent = [];
+    const win = { isDestroyed: () => false, destroy() {}, webContents: { send: (ch, ...args) => sent.push({ ch, args }) } };
+    assistant.capsuleWindow = win;
+    assistant.ensureCapsuleWindow = () => win;
+    // Use real enqueueAudio (not scheduleHarness mock) so isPlayingAudio & pendingPlaybackDurationMs are set without capsule reply
+    delete assistant.enqueueAudio;
+    assistant.updateShell = () => {};
+
+    const cfg = assistant.storage.getConfig();
+    const bedtimeIdx = cfg.schedules.findIndex(s => s.id === 'bedtime-reminder');
+    cfg.schedules[bedtimeIdx] = {
+      ...rule,
+      id: 'bedtime-reminder',
+      name: '睡前提醒',
+      enabled: true,
+      calendarMode: 'weekdays',
+      daysOfWeek: [0, 1, 2, 3, 4, 5, 6],
+      hour: 23,
+      minute: 30,
+      prewarmMinutes: 5,
+      listenAfterSpeak: false,
+      sound: undefined
+    };
+    cfg.schedules.push({
+      ...rule,
+      id: 'offday-wakeup',
+      name: '节假日叫醒',
+      enabled: true,
+      calendarMode: 'cn_offday',
+      daysOfWeek: [0, 6],
+      hour: 9,
+      minute: 30,
+      prewarmMinutes: 5,
+      listenAfterSpeak: false,
+      sound: undefined
+    });
+    assistant.storage.saveConfig(cfg);
+    assistant.holidayCalendar = { years: [2027], overrides: { '2027-01-01': true, '2027-01-02': true } };
+
+    // Simulate 2027-01-01 23:30 bedtime reminder where capsule never replies queue-empty
+    await assistant.tickSchedule(new Date(2027, 0, 1, 23, 30));
+    assert.equal(assistant.scheduleTickActive, false);
+    assert.equal(assistant.isPlayingAudio, false);
+    assert.equal(assistant.pendingPlaybackDurationMs, 0);
+    assert.ok(logs.some(l => l.includes('Voice playback drain timeout')));
+    assert.ok(sent.some(m => m.ch === 'voice:stop-playback'));
+
+    // Next morning 2027-01-02 09:30 offday-wakeup must not be blocked and triggers normally
+    await assistant.tickSchedule(new Date(2027, 0, 2, 9, 30));
+    assert.equal(assistant.storage.hasTriggered('offday-wakeup', '2027-01-02'), true);
+    assert.equal(assistant.scheduleTickActive, false);
+    assistant.dispose();
+  }
+
+  // 2. requestRecording timeout clears pendingListen, sends voice:stop-listen(false), and returns null
+  {
+    const { assistant } = harness({ recordingTimeoutMs: 30 });
+    const sent = [];
+    assistant.ensureCapsuleWindow = () => ({ isDestroyed: () => false, webContents: { send: (ch, ...args) => sent.push({ ch, args }) } });
+    const wav = await assistant.requestRecording(5000, new AbortController().signal);
+    assert.equal(wav, null);
+    assert.equal(assistant.pendingListen, null);
+    assert.ok(sent.some(m => m.ch === 'voice:stop-listen' && m.args[0] === false));
+    assistant.dispose();
+  }
+
+  // 3. stopSound timeout & playSound endAt fallback timer clean up sound and release hardware
+  {
+    const { assistant } = harness({ stopSoundTimeoutMs: 30, soundEndGraceMs: 25 });
+    const storage = assistant.storage;
+    writeFileSync(join(storage.soundsDir, 'rain.wav'), '');
+    writeFileSync(join(storage.soundsDir, 'catalog.json'), JSON.stringify({
+      version: 1,
+      sounds: [{ id: 'rain', title: 'Rain', file: 'rain.wav', scene: 'night', source: 'https://example.org', license: 'CC0' }]
+    }));
+    assistant.ensureCapsuleWindow = () => ({ isDestroyed: () => false, webContents: { send() {} } });
+
+    // stopSound timeout when renderer never replies voice:sound-ended
+    const p1 = assistant.playSound('r1', 'night', { id: 'rain', volume: 40 }, { fadeInMs: 0 });
+    await assistant.stopSound(10);
+    assert.equal(await p1, true);
+    assert.equal(assistant.sound, null);
+
+    // playSound endAt fallback timer settles sound when endAt passes
+    const p2 = assistant.playSound('r1', 'night', { id: 'rain', volume: 40 }, { fadeInMs: 0, endAt: Date.now() + 10 });
+    assert.equal(await p2, true);
+    assert.equal(assistant.sound, null);
+    assistant.dispose();
+  }
+
+  // 4. ensureCapsuleWindow render-process-gone and closed clean up sound, playback resolvers, and pendingListen
+  {
+    const prevBW = electronMock.BrowserWindow;
+    const prevScreen = electronMock.screen;
+    t.after(() => {
+      electronMock.BrowserWindow = prevBW;
+      electronMock.screen = prevScreen;
+    });
+    electronMock.screen = {
+      getCursorScreenPoint: () => ({ x: 0, y: 0 }),
+      getDisplayNearestPoint: () => ({ workArea: { x: 0, y: 0, width: 1200, height: 800 } })
+    };
+    const createdWindows = [];
+    electronMock.BrowserWindow = class MockWindow extends EventEmitter {
+      constructor() {
+        super();
+        this.destroyed = false;
+        this.sent = [];
+        const wc = new EventEmitter();
+        wc.send = (ch, ...args) => this.sent.push({ ch, args });
+        wc.setWindowOpenHandler = () => {};
+        this.webContents = wc;
+        createdWindows.push(this);
+      }
+      setVisibleOnAllWorkspaces() {}
+      setAlwaysOnTop() {}
+      getSize() { return [420, 176]; }
+      setPosition() {}
+      isDestroyed() { return this.destroyed; }
+      isVisible() { return false; }
+      loadFile() { return Promise.resolve(); }
+      destroy() {
+        if (this.destroyed) return;
+        this.destroyed = true;
+        this.emit('closed');
+      }
+    };
+
+    for (const eventName of ['render-process-gone', 'closed']) {
+      createdWindows.length = 0;
+      const { assistant } = harness({ playbackDrainTimeoutMs: 5000, recordingTimeoutMs: 5000 });
+      delete assistant.ensureCapsuleWindow;
+      writeFileSync(join(assistant.storage.soundsDir, 'rain.wav'), '');
+      writeFileSync(join(assistant.storage.soundsDir, 'catalog.json'), JSON.stringify({
+        version: 1,
+        sounds: [
+          { id: 'rain', title: 'Rain', file: 'rain.wav', scene: 'night', source: 'https://example.org', license: 'CC0' },
+          { id: 'garden', title: 'Garden', file: 'rain.wav', scene: 'bedtime', source: 'https://example.org', license: 'CC0' }
+        ]
+      }));
+
+      const soundDone = assistant.playSound('r1', 'night', { id: 'rain', volume: 40 }, { fadeInMs: 0 });
+      const win = assistant.capsuleWindow;
+      assistant.enqueueAudio({ buffer: Buffer.alloc(16000), mimeType: 'audio/wav', extension: 'wav' }, 'sub');
+      const drainDone = assistant.waitForPlaybackDrain(new AbortController().signal);
+      const recDone = assistant.requestRecording(5000, new AbortController().signal);
+
+      if (eventName === 'render-process-gone') win.webContents.emit('render-process-gone');
+      else win.emit('closed');
+
+      assert.equal(await soundDone, false);
+      await drainDone;
+      assert.equal(await recDone, null);
+      assert.equal(assistant.isPlayingAudio, false);
+      assert.equal(assistant.pendingPlaybackDurationMs, 0);
+      assert.equal(assistant.pendingListen, null);
+      assert.equal(assistant.capsuleWindow, null);
+      if (eventName === 'render-process-gone') assert.equal(win.isDestroyed(), true);
+
+      // Subsequent bedtime/night sound playback must create a fresh capsule window and send voice:sound to it
+      const nextSound = assistant.playSound('bedtime-reminder', 'bedtime', { id: 'garden', volume: 32 }, { fadeInMs: 0 });
+      const freshWin = assistant.capsuleWindow;
+      assert.equal(createdWindows.length, 2);
+      assert.notEqual(freshWin, win);
+      const markMounted = assistant.capsuleShellMounted;
+      assistant.capsuleShellMounted = null;
+      markMounted?.();
+      await assistant.capsuleReady;
+      await new Promise(r => setImmediate(r));
+      assert.ok(freshWin.sent.some(m => m.ch === 'voice:sound' && m.args[0]?.kind === 'play' && m.args[0]?.volume === 32));
+      assert.equal(win.sent.some(m => m.ch === 'voice:sound' && m.args[0]?.volume === 32), false);
+      assistant.endSound(assistant.sound.token);
+      assert.equal(await nextSound, true);
+      assistant.dispose();
+    }
   }
 });

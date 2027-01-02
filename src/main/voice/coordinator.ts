@@ -6,6 +6,7 @@ import type { Appearance } from '../../shared/contracts';
 import {
   StreamingSentenceSplitter,
   advanceVoiceReviewStep,
+  estimateAudioDurationMs,
   extractRememberCommand,
   parseLassoVoiceUrl,
   voiceReviewCommand,
@@ -77,6 +78,10 @@ export interface VoiceAssistantDeps {
   onSettingsChanged?: () => void;
   escapeShortcuts?: Pick<typeof globalShortcut, 'register' | 'unregister'>;
   capsuleIdleMs?: number;
+  playbackDrainTimeoutMs?: number;
+  recordingTimeoutMs?: number;
+  stopSoundTimeoutMs?: number;
+  soundEndGraceMs?: number;
 }
 
 const DEFAULT_CAPSULE_IDLE_MS = Number(process.env.LASSO_SUITE_IDLE_MS) > 0 ? Number(process.env.LASSO_SUITE_IDLE_MS) : 90_000;
@@ -122,6 +127,7 @@ export class VoiceAssistant {
     done: Promise<boolean>;
     finish: (ok: boolean) => void;
     sent: boolean;
+    endTimer: ReturnType<typeof setTimeout> | null;
   } | null = null;
   private audioRestore: Promise<void> = Promise.resolve();
   private audioPreparation: Promise<string> | null = null;
@@ -138,6 +144,7 @@ export class VoiceAssistant {
   private pendingListen: PendingListen | null = null;
   private playbackEmptyResolvers: Array<() => void> = [];
   private isPlayingAudio = false;
+  private pendingPlaybackDurationMs = 0;
   private scheduledSessionActive = false;
 
   private snoozeDeadline: Date | null = null;
@@ -241,6 +248,7 @@ export class VoiceAssistant {
       this.schedulerTimer = null;
     }
     this.cancelSession();
+    if (this.sound) this.endSound(this.sound.token);
     this.hardware.releaseWakeAssertion();
     for (const job of this.polishJobs.values()) job.controller.abort();
     this.geminiWeb.dispose();
@@ -313,19 +321,38 @@ export class VoiceAssistant {
     win.on('show', () => this.capsuleIdle.sync());
     win.on('hide', () => this.capsuleIdle.sync());
     win.webContents.on('render-process-gone', () => {
-      if (this.capsuleWindow === win && this.sound) this.endSound(this.sound.token, '播放进程已退出');
-    });
-    win.on('closed', () => {
       if (this.capsuleWindow === win) {
-        if (this.sound) this.endSound(this.sound.token, '播放窗口已关闭');
         this.capsuleWindow = null;
         this.capsuleReady = null;
         if (this.capsuleShellMounted === markMounted) this.capsuleShellMounted = null;
         this.capsuleIdle.cancel();
+        this.handleCapsuleLost('播放进程已退出');
+        if (!win.isDestroyed()) win.destroy();
+      }
+    });
+    win.on('closed', () => {
+      if (this.capsuleWindow === win) {
+        this.capsuleWindow = null;
+        this.capsuleReady = null;
+        if (this.capsuleShellMounted === markMounted) this.capsuleShellMounted = null;
+        this.capsuleIdle.cancel();
+        this.handleCapsuleLost('播放窗口已关闭');
       }
     });
     this.capsuleWindow = win;
     return win;
+  }
+
+  private handleCapsuleLost(reason: string): void {
+    if (this.sound) this.endSound(this.sound.token, reason);
+    this.isPlayingAudio = false;
+    this.pendingPlaybackDurationMs = 0;
+    for (const fn of this.playbackEmptyResolvers.splice(0)) fn();
+    if (this.pendingListen) {
+      const p = this.pendingListen;
+      this.pendingListen = null;
+      p.resolve(null);
+    }
   }
 
   private positionCapsule(win: BrowserWindow): void {
@@ -597,7 +624,20 @@ export class VoiceAssistant {
       const win = this.ensureCapsuleWindow();
       let finish!: (ok: boolean) => void;
       const done = new Promise<boolean>(resolve => { finish = resolve; });
-      this.sound = { token, info: { ruleId, scene, id: choice.id, preview }, done, finish, sent: false };
+      let endTimer: ReturnType<typeof setTimeout> | null = null;
+      if (timing.endAt !== undefined) {
+        const graceMs = this.deps.soundEndGraceMs;
+        const timeoutMs = graceMs !== undefined
+          ? Math.max(20, timing.endAt - Date.now() + graceMs)
+          : Math.max(1000, timing.endAt - Date.now() + 5_000);
+        endTimer = setTimeout(() => {
+          if (this.sound?.token === token) {
+            this.storage.log(`Scene sound endAt timeout (${scene}/${choice.id})`);
+            this.endSound(token);
+          }
+        }, timeoutMs);
+      }
+      this.sound = { token, info: { ruleId, scene, id: choice.id, preview }, done, finish, sent: false, endTimer };
       this.notifyAll();
       const play = () => {
         if (this.sound?.token !== token) return;
@@ -617,6 +657,10 @@ export class VoiceAssistant {
 
   private endSound(token: string, error?: string): void {
     if (this.sound && this.sound.token !== token) return;
+    if (this.sound?.endTimer) {
+      clearTimeout(this.sound.endTimer);
+      this.sound.endTimer = null;
+    }
     if (error) {
       this.storage.log(`场景声音播放失败 ${error}`);
       this.soundError = '场景声音播放失败，请检查清单和音频文件。';
@@ -634,7 +678,21 @@ export class VoiceAssistant {
     if (!sound.sent || !win || win.isDestroyed()) { this.endSound(sound.token); return; }
     const command: VoiceSoundCommand = { kind: 'stop', token: sound.token, fadeMs };
     win.webContents.send('voice:sound', command);
-    await sound.done;
+    const timeoutMs = this.deps.stopSoundTimeoutMs ?? Math.max(2000, fadeMs + 3000);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    await Promise.race([
+      sound.done,
+      new Promise<void>(resolve => {
+        timer = setTimeout(() => {
+          if (this.sound?.token === sound.token) {
+            this.storage.log(`Stop sound timeout (${timeoutMs}ms)`);
+            this.endSound(sound.token);
+          }
+          resolve();
+        }, timeoutMs);
+      })
+    ]);
+    if (timer !== null) clearTimeout(timer);
   }
 
   private async playBedtime(ruleId: string, sound: Extract<VoiceScheduleSound, { scene: 'bedtime' }>, ctrl: AbortController) {
@@ -702,7 +760,7 @@ export class VoiceAssistant {
   private async prepareScheduledAudio(rule: VoiceScheduleRule, signal: AbortSignal): Promise<string> {
     await this.audioRestore;
     signal.throwIfAborted();
-    const preparation = this.hardware.prepareScheduledAudioSession(rule);
+    const preparation = this.hardware.prepareScheduledAudioSession(rule, signal);
     this.audioPreparation = preparation;
     try { return await preparation; }
     finally { if (this.audioPreparation === preparation) this.audioPreparation = null; }
@@ -720,17 +778,46 @@ export class VoiceAssistant {
       p.resolve(null);
     }
     this.isPlayingAudio = false;
+    this.pendingPlaybackDurationMs = 0;
     this.capsuleWindow?.webContents.send('voice:stop-playback');
     for (const fn of this.playbackEmptyResolvers.splice(0)) fn();
   }
 
-  private waitForPlaybackDrain(signal: AbortSignal): Promise<void> {
+  private waitForPlaybackDrain(signal: AbortSignal, maxWaitMs?: number): Promise<void> {
     if (signal.aborted || !this.isPlayingAudio) return Promise.resolve();
+    const timeoutMs = maxWaitMs
+      ?? this.deps.playbackDrainTimeoutMs
+      ?? Math.max(45_000, Math.min(300_000, this.pendingPlaybackDurationMs + 25_000));
     return new Promise(resolve => {
-      const done = () => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const cleanup = () => {
+        if (settled) return false;
+        settled = true;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
         signal.removeEventListener('abort', done);
+        const idx = this.playbackEmptyResolvers.indexOf(done);
+        if (idx >= 0) this.playbackEmptyResolvers.splice(idx, 1);
+        return true;
+      };
+      const done = () => {
+        if (!cleanup()) return;
         resolve();
       };
+      timer = setTimeout(() => {
+        if (!cleanup()) return;
+        this.storage.log(`Voice playback drain timeout (${timeoutMs}ms)`);
+        this.isPlayingAudio = false;
+        this.pendingPlaybackDurationMs = 0;
+        if (this.capsuleWindow && !this.capsuleWindow.isDestroyed()) {
+          this.capsuleWindow.webContents.send('voice:stop-playback');
+        }
+        for (const fn of this.playbackEmptyResolvers.splice(0)) fn();
+        resolve();
+      }, timeoutMs);
       signal.addEventListener('abort', done, { once: true });
       this.playbackEmptyResolvers.push(done);
     });
@@ -740,27 +827,46 @@ export class VoiceAssistant {
     const win = this.ensureCapsuleWindow();
     if (signal.aborted || win.isDestroyed()) return Promise.resolve(null);
     const requestId = randomUUID();
+    const maxTotalDurationMs = 35_000;
+    const timeoutMs = this.deps.recordingTimeoutMs ?? (maxInitialWaitMs + maxTotalDurationMs + 10_000);
     return new Promise(resolve => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const finish = (buf: Buffer | null) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        signal.removeEventListener('abort', onAbort);
+        resolve(buf);
+      };
       const onAbort = () => {
         if (this.pendingListen?.requestId === requestId) {
           this.pendingListen = null;
-          win.webContents.send('voice:stop-listen', false);
+          if (!win.isDestroyed()) win.webContents.send('voice:stop-listen', false);
         }
-        resolve(null);
+        finish(null);
       };
+      timer = setTimeout(() => {
+        if (this.pendingListen?.requestId === requestId) {
+          this.pendingListen = null;
+          if (!win.isDestroyed()) win.webContents.send('voice:stop-listen', false);
+        }
+        this.storage.log(`Voice recording timeout (${timeoutMs}ms)`);
+        finish(null);
+      }, timeoutMs);
       signal.addEventListener('abort', onAbort, { once: true });
       this.pendingListen = {
         requestId,
-        resolve: buf => {
-          signal.removeEventListener('abort', onAbort);
-          resolve(buf);
-        }
+        resolve: finish
       };
       const payload: VoiceStartListenPayload = {
         requestId,
         maxInitialWaitMs,
         trailingSilenceMs: this.shellState.sessionLanguage === 'en' ? 2500 : this.review ? 1800 : 1250,
-        maxTotalDurationMs: 35_000
+        maxTotalDurationMs
       };
       if (this.capsuleReady) {
         void this.capsuleReady.then(() => {
@@ -777,6 +883,7 @@ export class VoiceAssistant {
   private enqueueAudio(audio: SynthesizedVoiceAudio, subtitle: string): void {
     const win = this.ensureCapsuleWindow();
     this.isPlayingAudio = true;
+    this.pendingPlaybackDurationMs += estimateAudioDurationMs(audio.buffer, audio.mimeType);
     this.updateShell({
       phase: 'speaking',
       level: 0.3,
@@ -2231,6 +2338,7 @@ export class VoiceAssistant {
     ipcMain.on('voice:capsule:queue-empty', ev => {
       if (!this.ownsCapsule(ev)) return;
       this.isPlayingAudio = false;
+      this.pendingPlaybackDurationMs = 0;
       for (const fn of this.playbackEmptyResolvers.splice(0)) fn();
     });
   }
